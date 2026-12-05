@@ -216,6 +216,9 @@ fn register_page<'a>(
 #[derive(Deserialize, Default)]
 pub struct Next {
     next: Option<String>,
+    /// A username to prefill, from a Solid-OIDC `login_hint` relayed by the
+    /// authorize redirect. Untrusted until `validate_username` passes.
+    username: Option<String>,
 }
 
 /// `GET /login`
@@ -232,7 +235,16 @@ pub async fn login_form(
         return Redirect::to("/account").into_response();
     }
     let action = login_action(query.next.as_deref());
-    render(&login_page(&state, None, "", &action))
+    // The prefill is a convenience, never a reflection primitive: only a value
+    // that is already a well-formed username is echoed into the page, so
+    // anything else (markup, overlong junk, `xn--` lookalikes) renders as the
+    // plain empty form, exactly as if no hint had been sent.
+    let username = query
+        .username
+        .as_deref()
+        .filter(|u| validate_username(u).is_ok())
+        .unwrap_or("");
+    render(&login_page(&state, None, username, &action))
 }
 
 /// `GET /` on the apex.

@@ -12,14 +12,17 @@
 
 use axum::Json;
 use axum::Router;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Query, State};
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, JsonRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use brolly_identity::db::{self, DbError, User};
 use brolly_identity::subject::Credential;
 use brolly_identity::{extract, routing, webid};
+use brolly_store::StoreError;
+use brolly_store::resources::{Content, PodRead};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -48,6 +51,17 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route(
             "/internal/v1/accounts/{username}/verify-password",
             post(verify_password),
+        )
+        .route(
+            "/internal/v1/accounts/{username}/files/{*path}",
+            get(get_file)
+                .put(put_file)
+                .delete(delete_file)
+                .layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
+        )
+        .route(
+            "/internal/v1/accounts/{username}/acl/{*path}",
+            put(put_acl).layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
         )
         .route(
             "/internal/v1/usernames/{username}",
@@ -485,6 +499,229 @@ async fn provision_agent(
     }
 }
 
+/// The most one file may hold: 10 MiB, over which the answer is `413`.
+const MAX_FILE_BYTES: usize = brolly_domain::media::MAX_UPLOAD_BYTES;
+
+/// The types the service may write: images, JSON for the feed document, and
+/// Turtle for the pod's RDF records (stored as a document, not a blob).
+const FILE_TYPES: &[&str] = &[
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "application/json",
+    "text/turtle",
+];
+
+/// The container the service writes under, relative to the storage root.
+const FILE_ROOT: &str = "bt/";
+
+/// Is `path` (relative to the storage root, no leading slash) one the service
+/// may write: under `bt/`, plain segments, no auxiliary resource, no container?
+fn valid_file_path(path: &str, container_ok: bool) -> Result<(), &'static str> {
+    if !path.starts_with(FILE_ROOT) {
+        return Err("The path must start with bt/.");
+    }
+    let mut named = path;
+    if path.ends_with('/') {
+        if !container_ok {
+            return Err("The path must name a file, not a container.");
+        }
+        named = &path[..path.len() - 1];
+    }
+    for segment in named.split('/') {
+        if segment.is_empty() {
+            return Err("The path cannot contain an empty segment.");
+        }
+        if segment == "." || segment == ".." {
+            return Err("The path cannot contain a dot segment.");
+        }
+        if !segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err("Path segments may use only letters, digits, '.', '_' and '-'.");
+        }
+        if segment.ends_with(".acl") || segment.ends_with(".meta") {
+            return Err("The path cannot name an auxiliary resource.");
+        }
+    }
+    Ok(())
+}
+
+/// Where a file lives, and who the service writes as: the member, who holds
+/// every mode in their own storage (so the write needs no grant of its own,
+/// and an ACL under `bt/` cannot refuse it).
+struct FileTarget {
+    user: User,
+    base: String,
+    /// `/~/bt/...`, the path the LDP functions take.
+    path: String,
+    root: String,
+    subject: brolly_identity::Subject,
+}
+
+/// The account and path a file route names, or the response that refuses it.
+async fn file_target(
+    state: &AppState,
+    username: &str,
+    path: &str,
+) -> Result<FileTarget, Box<Response>> {
+    target_for(state, username, path, false).await
+}
+
+/// [`file_target`], optionally accepting a container path (trailing slash).
+async fn target_for(
+    state: &AppState,
+    username: &str,
+    path: &str,
+    container_ok: bool,
+) -> Result<FileTarget, Box<Response>> {
+    let user = match db::find_by_username(&state.pool, username).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return Err(Box::new(not_found())),
+        Err(e) => {
+            tracing::error!(error = %e, "account lookup failed before a file write");
+            return Err(Box::new(server_error()));
+        }
+    };
+    if let Err(reason) = valid_file_path(path, container_ok) {
+        return Err(Box::new(validation("path", reason)));
+    }
+    let subject = brolly_identity::Subject::local(
+        user.id,
+        user.did_plc.clone().unwrap_or_default(),
+        webid::webid(&user.username, &state.base_domain),
+        brolly_identity::Scope::parse(""),
+        brolly_identity::Via::ServiceAuth,
+    );
+    Ok(FileTarget {
+        base: format!("https://{}.{}", user.username, state.base_domain),
+        path: format!("/~/{path}"),
+        root: routing::storage_root(&user.username, &state.base_domain),
+        subject,
+        user,
+    })
+}
+
+/// `PUT /internal/v1/accounts/{username}/files/{*path}`
+///
+/// The member's own write, made by the service on their behalf: the same
+/// `prepare` and `put_in` an LDP `PUT` of a binary goes through, so metadata,
+/// container membership, intermediate containers and the allow-list are
+/// identical, and the quota is the one every write is held to.
+async fn put_file(
+    State(state): State<AppState>,
+    Path((username, path)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let target = match file_target(&state, &username, &path).await {
+        Ok(target) => target,
+        Err(response) => return *response,
+    };
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let bare_type = brolly_domain::syntax::media_type_of(content_type);
+    if !FILE_TYPES.contains(&bare_type) {
+        return validation(
+            "content_type",
+            &format!("Content-Type must be one of: {}.", FILE_TYPES.join(", ")),
+        );
+    }
+    let bytes = match body {
+        Ok(bytes) => bytes,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "too_large", "max_bytes": MAX_FILE_BYTES })),
+            )
+                .into_response();
+        }
+        Err(rejection) => return validation("body", &rejection.body_text()),
+    };
+    if bytes.is_empty() {
+        return validation("body", "The body cannot be empty.");
+    }
+    // `put_in` parses RDF and reports a syntax error as a backend failure.
+    // Check here so bad Turtle is a 422, not a 500.
+    if bare_type == "text/turtle" {
+        let iri = format!("{}{}", target.base, target.path);
+        if brolly_domain::syntax::parse(&bytes, brolly_domain::syntax::ReadFormat::Turtle, &iri)
+            .is_err()
+        {
+            return validation("body", "The body must be valid Turtle.");
+        }
+    }
+    if !crate::pod::within_quota(&state, &target.user, bytes.len()) {
+        return (
+            StatusCode::INSUFFICIENT_STORAGE,
+            Json(json!({ "error": "quota_exceeded" })),
+        )
+            .into_response();
+    }
+
+    let (Ok(pod), blobs) = (
+        state.stores.pod(target.user.id),
+        state.stores.blobs(target.user.id).ok(),
+    ) else {
+        return server_error();
+    };
+    let write = || -> Result<brolly_solid::ldp::Written, brolly_solid::ldp::LdpError> {
+        let body = brolly_solid::ldp::prepare(blobs.as_ref(), &bytes, content_type)?;
+        let container = format!("{}{FILE_ROOT}", target.root);
+        pod.write(|w| {
+            let written = brolly_solid::ldp::put_in(
+                w,
+                &target.base,
+                &target.path,
+                &target.subject,
+                &body,
+                &target.root,
+                &brolly_solid::conditional::Preconditions::NONE,
+            )
+            .map_err(|e| match e {
+                brolly_solid::ldp::LdpError::BlobMissing => StoreError::BlobMissing,
+                e => StoreError::Backend(e.to_string()),
+            })?;
+            // The put has made `bt/` if it was missing. Its ACL is made once
+            // and never overwritten: if the member has one, it stands.
+            let acl = format!("{container}.acl");
+            if w.meta(&acl)?.is_none() {
+                let member = webid::webid(&target.user.username, &state.base_domain);
+                let grant = crate::provision::public_read_container_acl(&container, &member);
+                w.put(&acl, Content::Auxiliary(&grant))?;
+            }
+            Ok(written)
+        })
+        .map_err(brolly_solid::ldp::LdpError::from)
+    };
+    // Identical bytes released by a delete between the two steps: write them
+    // again and retry once (spec 5a, R12).
+    let stored = match write() {
+        Err(brolly_solid::ldp::LdpError::BlobMissing) => write(),
+        other => other,
+    };
+    match stored {
+        Ok(brolly_solid::ldp::Written::Created) => (
+            StatusCode::CREATED,
+            Json(json!({ "url": format!("{}{}", target.base, target.path) })),
+        )
+            .into_response(),
+        Ok(brolly_solid::ldp::Written::Replaced) => StatusCode::NO_CONTENT.into_response(),
+        Err(brolly_solid::ldp::LdpError::ContentTypeNotAllowed(_)) => {
+            validation("content_type", "That content type is not allowed.")
+        }
+        Err(brolly_solid::ldp::LdpError::KindChange { .. }) => conflict("kind_change"),
+        Err(e) => {
+            tracing::error!(error = %e, "service file write failed");
+            server_error()
+        }
+    }
+}
+
 /// Remove an agent account this call created, after a later step failed.
 /// The link and any credentials cascade with it.
 async fn undo(state: &AppState, user: &User) {
@@ -493,5 +730,155 @@ async fn undo(state: &AppState, user: &User) {
         .is_err()
     {
         tracing::error!(user = %user.id, "an agent account was left behind by a failed provisioning");
+    }
+}
+
+/// `GET /internal/v1/accounts/{username}/files/{*path}`
+///
+/// The member's own read, made by the service on their behalf: the same
+/// `read` an LDP `GET` goes through, as the member, so it answers with the
+/// stored bytes and the stored `Content-Type`.
+async fn get_file(
+    State(state): State<AppState>,
+    Path((username, path)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let target = match target_for(&state, &username, &path, true).await {
+        Ok(target) => target,
+        Err(response) => return *response,
+    };
+    let (Ok(pod), blobs) = (
+        state.stores.pod(target.user.id),
+        state.stores.blobs(target.user.id).ok(),
+    ) else {
+        return server_error();
+    };
+    match brolly_solid::ldp::read(
+        &pod,
+        blobs.as_ref(),
+        &target.base,
+        &target.path,
+        &target.subject,
+        accept,
+    ) {
+        Ok(outcome) => ([(header::CONTENT_TYPE, outcome.media_type)], outcome.body).into_response(),
+        Err(brolly_solid::ldp::LdpError::NotFound) => not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, "service file read failed");
+            server_error()
+        }
+    }
+}
+
+/// `DELETE /internal/v1/accounts/{username}/files/{*path}`
+async fn delete_file(
+    State(state): State<AppState>,
+    Path((username, path)): Path<(String, String)>,
+) -> Response {
+    let target = match file_target(&state, &username, &path).await {
+        Ok(target) => target,
+        Err(response) => return *response,
+    };
+    let Ok(pod) = state.stores.pod(target.user.id) else {
+        return server_error();
+    };
+    match brolly_solid::ldp::delete(
+        &pod,
+        &target.base,
+        &target.path,
+        &target.subject,
+        &target.root,
+    ) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(brolly_solid::ldp::LdpError::NotFound) => not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, "service file delete failed");
+            server_error()
+        }
+    }
+}
+
+/// `PUT /internal/v1/accounts/{username}/acl/{*path}`
+///
+/// Stores the Turtle body as the auxiliary ACL of the resource the path names
+/// (`<file>.acl`, or `<container>/.acl` for a trailing slash), through the same
+/// `put_in` an LDP `PUT` of an ACL goes through. A missing file is `404`; a
+/// missing container is made first, as a write under it would.
+async fn put_acl(
+    State(state): State<AppState>,
+    Path((username, path)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let target = match target_for(&state, &username, &path, true).await {
+        Ok(target) => target,
+        Err(response) => return *response,
+    };
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if brolly_domain::syntax::media_type_of(content_type) != "text/turtle" {
+        return validation("content_type", "Content-Type must be text/turtle.");
+    }
+    let bytes = match body {
+        Ok(bytes) => bytes,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "too_large", "max_bytes": MAX_FILE_BYTES })),
+            )
+                .into_response();
+        }
+        Err(rejection) => return validation("body", &rejection.body_text()),
+    };
+    if bytes.is_empty() {
+        return validation("body", "The body cannot be empty.");
+    }
+    let Ok(pod) = state.stores.pod(target.user.id) else {
+        return server_error();
+    };
+    // `prepare` does not parse; `put_in` does, and reports a syntax error as a
+    // backend failure. Check here so bad Turtle is a 422, not a 500.
+    let iri = format!("{}{}.acl", target.base, target.path);
+    if brolly_domain::syntax::parse(&bytes, brolly_domain::syntax::ReadFormat::Turtle, &iri)
+        .is_err()
+    {
+        return validation("body", "The body must be valid Turtle.");
+    }
+    let body = match brolly_solid::ldp::prepare(None, &bytes, "text/turtle") {
+        Ok(body) => body,
+        Err(_) => return validation("body", "The body must be valid Turtle."),
+    };
+    let is_container = path.ends_with('/');
+    let resource = format!("{}{}", target.base, target.path);
+    let acl_path = format!("{}.acl", target.path);
+    let stored = pod.write(|w| {
+        if w.meta(&resource)?.is_none() {
+            if !is_container {
+                return Ok(None);
+            }
+            w.put(&resource, Content::Container(&[]))?;
+        }
+        brolly_solid::ldp::put_in(
+            w,
+            &target.base,
+            &acl_path,
+            &target.subject,
+            &body,
+            &target.root,
+            &brolly_solid::conditional::Preconditions::NONE,
+        )
+        .map(Some)
+        .map_err(|e| StoreError::Backend(e.to_string()))
+    });
+    match stored {
+        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, "service ACL write failed");
+            server_error()
+        }
     }
 }

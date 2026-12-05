@@ -270,6 +270,29 @@ impl tracing::field::Visit for Fields<'_> {
 }
 
 #[tokio::test]
+async fn the_login_form_prefills_a_valid_username_hint() {
+    let (_db, _dir, router) = harness().await;
+    let (status, body) = get(&router, "/login?username=alice").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains(r#"value="alice""#), "{body}");
+}
+
+#[tokio::test]
+async fn the_login_form_never_echoes_an_invalid_username_hint() {
+    let (_db, _dir, router) = harness().await;
+    let long = "a".repeat(40);
+    for hint in ["XN--x", "a%20b", "xn--pple-43d", "%3Cscript%3E", long.as_str()] {
+        let (status, body) = get(&router, &format!("/login?username={hint}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(r#"name="username""#));
+        assert!(!body.contains(r#"value="XN--x""#) && !body.contains(r#"value="a b""#));
+        assert!(!body.contains(&long), "40-char hint echoed");
+        assert!(!body.contains("xn--pple"), "xn-- hint echoed");
+        assert!(!body.contains("<script>"), "markup echoed");
+    }
+}
+
+#[tokio::test]
 async fn the_login_page_renders_a_real_form() {
     let (_db, _dir, router) = harness().await;
     let (status, body) = get(&router, "/login").await;
