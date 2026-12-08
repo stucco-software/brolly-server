@@ -1,4 +1,5 @@
-//! Records into the pod: faithful always, canonical where the type is mapped.
+//! Records into the pod: each record **is** a resource, faithful always,
+//! canonical where the type is mapped.
 //!
 //! This is D7's two layers at the ATProtocol edge, and the reason **any**
 //! lexicon can be ingested without anyone writing a mapping first.
@@ -8,7 +9,10 @@
 //!   space. The predecessor flattened all of them into
 //!   `urn:atproto:field:text`, which silently merged `app.bsky.feed.post#text`
 //!   with `site.standard.doc#text` — two unrelated lexicons writing over each
-//!   other in one pod.
+//!   other in one pod. They are the content of the resource
+//!   `{root}{collection}/{rkey}` (ADR 0022; stage 4b, H1): `at://{did}/{c}/{r}`
+//!   maps to it by the identity function on `{c}/{r}`, so a Solid app reads,
+//!   lists and governs records like any other document.
 //! * **Canonical** triples are asserted onto the member's WebID for the handful
 //!   of types in the mapping table (D8), so a profile written through
 //!   ATProtocol lands on the same node the Solid and ActivityPub writers use.
@@ -17,10 +21,10 @@
 //! we have never seen, and the point of the faithful layer is that they cost
 //! nothing to accept.
 
-use brolly_domain::{canonical, faithful};
+use brolly_domain::{canonical, faithful, vocab};
 use brolly_store::StoreError;
-use brolly_store::resources::{PodRead, PodWrite};
-use oxigraph::model::NamedNode;
+use brolly_store::resources::{Content, Pod, PodRead, PodWrite};
+use oxigraph::model::{NamedNode, Quad};
 use serde_json::Value;
 
 #[derive(Debug)]
@@ -28,6 +32,9 @@ pub enum IngestError {
     /// A record with no `$type` cannot name its own term space, so its fields
     /// have nowhere to land that would not collide with another lexicon's.
     NoType,
+    /// The IRI is not `{root}{collection}/{rkey}`: nothing above it to be its
+    /// collection container.
+    NotARecordResource(String),
     Encode(faithful::FaithfulError),
     Store(StoreError),
 }
@@ -36,6 +43,7 @@ impl std::fmt::Display for IngestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             IngestError::NoType => write!(f, "record has no $type"),
+            IngestError::NotARecordResource(r) => write!(f, "{r} is not a record's resource"),
             IngestError::Encode(e) => write!(f, "encode: {e}"),
             IngestError::Store(e) => write!(f, "store: {e}"),
         }
@@ -56,13 +64,48 @@ impl From<StoreError> for IngestError {
     }
 }
 
-/// The AT-URI naming a record: `at://<did>/<collection>/<rkey>`.
+/// Run `f` in one pod write that commits **only if `f` succeeds**, and give
+/// back `f`'s own error.
+///
+/// `Pod::write` commits whenever its closure returns `Ok`, so a closure that
+/// returned `Ok(ingest(…))` committed whatever `ingest` had done before it
+/// failed — a record put without its new container's ACL, after which the ACL
+/// is never created (the container exists). Every ingest goes through here:
+/// the error aborts the transaction, and the caller still sees which
+/// `IngestError` it was.
+pub fn in_one_write<T>(
+    pod: &Pod,
+    f: impl FnOnce(&mut PodWrite<'_>) -> Result<T, IngestError>,
+) -> Result<T, IngestError> {
+    let mut refused = None;
+    let written = pod.write(|w| {
+        f(w).map_err(|e| {
+            let abort = StoreError::Invalid(e.to_string());
+            refused = Some(e);
+            abort
+        })
+    });
+    match (written, refused) {
+        (Ok(value), _) => Ok(value),
+        (Err(_), Some(e)) => Err(e),
+        (Err(e), None) => Err(IngestError::Store(e)),
+    }
+}
+
+/// The AT-URI naming a record on the wire: `at://<did>/<collection>/<rkey>`.
 ///
 /// **The DID, not the handle** (D11): handles are rented and change, and an
 /// AT-URI built on one stops resolving the moment its owner renames. Every wire
 /// format gets `did:plc:` from the first commit so there is no migration later.
+/// Nothing in the pod is named by it any more (stage 4b, H1).
 pub fn at_uri(did: &str, collection: &str, rkey: &str) -> String {
     format!("at://{did}/{collection}/{rkey}")
+}
+
+/// The resource a record is: `{root}{collection}/{rkey}` (ADR 0022; stage 4b,
+/// H1). `root` is the member's storage root, ending in `/`.
+pub fn resource_iri(root: &str, collection: &str, rkey: &str) -> String {
+    format!("{root}{collection}/{rkey}")
 }
 
 /// The record type, which is also its term space.
@@ -70,79 +113,167 @@ pub fn record_type(record: &Value) -> Option<&str> {
     record.get("$type")?.as_str()
 }
 
-/// Write a record into the pod.
+/// The collection container holding `resource`: everything up to its last `/`.
+fn container_of(resource: &str) -> Result<&str, IngestError> {
+    resource
+        .rfind('/')
+        .map(|cut| resource.split_at(cut + 1).0)
+        .filter(|container| container.len() < resource.len())
+        .ok_or_else(|| IngestError::NotARecordResource(resource.to_string()))
+}
+
+/// Write a record into the pod as its resource, with the canonical triples.
 ///
 /// Returns the number of quads stored.
 ///
 /// The two layers land in **different graphs**, and that separation is the
 /// whole of D8 working:
 ///
-/// * Faithful quads go in the record's own graph, so a delete clears exactly
-///   one record and an export can name it.
+/// * Faithful quads are the resource `resource`'s content ([`write_resource`]),
+///   so a delete removes exactly one record and a Solid app can GET it.
 /// * Canonical quads go in the member's **profile document** graph, asserted
 ///   onto their WebID — because that is where `profile::read` looks, and
 ///   `profile::read` is what the ActivityPub actor builder and the Mastodon
-///   account projection both call. Writing them into the record's graph
-///   instead would be tidy, correct-looking, and invisible to every reader
-///   that matters.
+///   account projection both call.
 pub fn ingest(
     w: &mut PodWrite<'_>,
     record: &Value,
-    at_uri: &str,
+    resource: &str,
     webid: &str,
     profile_document: &str,
 ) -> Result<usize, IngestError> {
-    let lexicon = record_type(record).ok_or(IngestError::NoType)?.to_string();
-
-    let subject = NamedNode::new_unchecked(at_uri);
-    let graph = NamedNode::new_unchecked(at_uri);
-
-    // Faithful: always, whatever the lexicon.
-    let mut quads = faithful::encode(record, &subject, &graph, &lexicon)?;
-
+    let stored = write_resource(w, record, resource, webid)?;
+    let lexicon = record_type(record).ok_or(IngestError::NoType)?;
     // Canonical: only for mapped types, onto the WebID, in the profile
-    // document — a *shared* node in the graph every protocol already reads.
-    quads.extend(canonical::assert_onto(
+    // document — a *shared* node in the graph every protocol already reads,
+    // outside the storage root.
+    let canonical = canonical::assert_onto(
         record,
-        &lexicon,
+        lexicon,
         &NamedNode::new_unchecked(webid),
         &NamedNode::new_unchecked(profile_document),
-    ));
+    );
+    w.insert(&canonical)?;
+    Ok(stored + canonical.len())
+}
 
-    // Both graphs are protocol state outside the storage root: the record's
-    // `at://` graph and the profile document.
-    w.insert(&quads)?;
+/// Put a record's faithful encoding as the resource `resource` — and, when
+/// its collection container is new, the container's ACL (stage 4b, H1, H3).
+/// No canonical triples: what `brolly-admin atproto resync` writes (H7),
+/// which must not re-assert a profile onto a WebID the member has since
+/// changed.
+///
+/// `put` replaces the content, records the kind, a new modified time and
+/// version, and creates `{root}{collection}/` and its containment if missing.
+/// A `.acl`/`.meta` the member made for the record is untouched.
+///
+/// The ACL rule: if the container did not exist before this write, put
+/// [`collection_acl`] beside it. An existing container keeps whatever ACL it
+/// has, or none; brolly never rewrites an ACL (Decision E).
+pub fn write_resource(
+    w: &mut PodWrite<'_>,
+    record: &Value,
+    resource: &str,
+    webid: &str,
+) -> Result<usize, IngestError> {
+    let lexicon = record_type(record).ok_or(IngestError::NoType)?;
+    let container = container_of(resource)?;
+    let new_collection = w.meta(container)?.is_none();
+    let (subject, graph) = faithful::resource_nodes(resource);
+    let quads = faithful::encode(record, &subject, &graph, lexicon)?;
+    w.put(resource, Content::Rdf(&quads))?;
+    if new_collection {
+        let acl = format!("{container}.acl");
+        w.put(&acl, Content::Auxiliary(&collection_acl(container, webid)))?;
+    }
     Ok(quads.len())
 }
 
+/// A new collection container's ACL (stage 4b, H3): the owner may read, write
+/// and control; anyone may read. Both grants carry `acl:accessTo` and
+/// `acl:default`, so they reach every record. The owner grant must be here:
+/// WAC's closest ACL governs alone (`authz/src/wac.rs`). Absolute IRIs, in
+/// the graph `{container}.acl`.
+pub fn collection_acl(container: &str, webid: &str) -> Vec<Quad> {
+    let acl = format!("{container}.acl");
+    let graph = NamedNode::new_unchecked(acl.as_str());
+    let term = |local: &str| NamedNode::new_unchecked(format!("{}{local}", vocab::ACL));
+    let mut quads = Vec::new();
+    for (name, who, agent, modes) in [
+        ("owner", "agent", webid, &["Read", "Write", "Control"][..]),
+        ("public", "agentClass", vocab::FOAF_AGENT, &["Read"][..]),
+    ] {
+        let auth = NamedNode::new_unchecked(format!("{acl}#{name}"));
+        let mut add = |predicate: NamedNode, object: NamedNode| {
+            quads.push(Quad::new(auth.clone(), predicate, object, graph.clone()));
+        };
+        add(
+            NamedNode::new_unchecked(vocab::RDF_TYPE),
+            term("Authorization"),
+        );
+        add(term(who), NamedNode::new_unchecked(agent));
+        add(term("accessTo"), NamedNode::new_unchecked(container));
+        add(term("default"), NamedNode::new_unchecked(container));
+        for &mode in modes {
+            add(term("mode"), term(mode));
+        }
+    }
+    quads
+}
+
 /// Read a record back out of the pod, as the wire format it arrived in.
-pub fn read(store: &impl PodRead, at_uri: &str) -> Option<Value> {
-    brolly_store::collection::read_record(store, at_uri)
+pub fn read(store: &impl PodRead, resource: &str) -> Option<Value> {
+    brolly_store::collection::read_record(store, resource)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brolly_store::resources::Pod;
+    use brolly_store::resources::Kind;
+    use oxigraph::model::{GraphNameRef, NamedNodeRef, NamedOrBlankNodeRef, TermRef};
     use serde_json::json;
 
     const DID: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+    const ROOT: &str = "https://alice.brolly.test/~/";
     const WEBID: &str = "https://alice.brolly.test/profile#me";
     const PROFILE: &str = "https://alice.brolly.test/profile";
 
+    /// A pod with a storage root: `put` writes nothing under none.
     fn store() -> (tempfile::TempDir, std::sync::Arc<Pod>) {
         let dir = tempfile::tempdir().unwrap();
         let manager = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
         let store = manager.pod(uuid::Uuid::new_v4()).unwrap();
+        store.write(|w| w.create_root(ROOT)).unwrap();
         (dir, store)
     }
 
+    fn resource(collection: &str, rkey: &str) -> String {
+        resource_iri(ROOT, collection, rkey)
+    }
+
     /// Ingest in one write, as `xrpc.rs` does.
-    fn put(store: &Pod, record: &Value, uri: &str) -> Result<usize, IngestError> {
+    fn put(store: &Pod, record: &Value, resource: &str) -> Result<usize, IngestError> {
+        in_one_write(store, |w| ingest(w, record, resource, WEBID, PROFILE))
+    }
+
+    /// Is this exact IRI-valued triple in `graph`?
+    fn holds(store: &Pod, s: &str, p: &str, o: &str, graph: &str) -> bool {
         store
-            .write(|w| Ok(ingest(w, record, uri, WEBID, PROFILE)))
-            .map_err(IngestError::from)
-            .flatten()
+            .read_store()
+            .quads_for_pattern(
+                Some(NamedOrBlankNodeRef::NamedNode(NamedNodeRef::new_unchecked(
+                    s,
+                ))),
+                Some(NamedNodeRef::new_unchecked(p)),
+                Some(TermRef::NamedNode(NamedNodeRef::new_unchecked(o))),
+                Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(graph))),
+            )
+            .next()
+            .is_some()
+    }
+
+    fn acl(term: &str) -> String {
+        format!("{}{term}", vocab::ACL)
     }
 
     #[test]
@@ -155,7 +286,7 @@ mod tests {
             "text": "from a lexicon nobody mapped",
             "createdAt": "2026-08-26T12:00:00Z",
         });
-        let uri = at_uri(DID, "site.standard.doc", "3kaaa");
+        let uri = resource("site.standard.doc", "3kaaa");
 
         let written = put(&store, &record, &uri).expect("ingest");
         assert!(written > 0);
@@ -168,28 +299,28 @@ mod tests {
         // and one silently overwrote the other.
         let (_dir, store) = store();
 
-        let bsky_uri = at_uri(DID, "app.bsky.feed.post", "3kaaa");
-        let doc_uri = at_uri(DID, "site.standard.doc", "3kbbb");
+        let bsky = resource("app.bsky.feed.post", "3kaaa");
+        let doc = resource("site.standard.doc", "3kbbb");
 
         put(
             &store,
             &json!({"$type": "app.bsky.feed.post", "text": "the bsky one"}),
-            &bsky_uri,
+            &bsky,
         )
         .unwrap();
         put(
             &store,
             &json!({"$type": "site.standard.doc", "text": "the other one"}),
-            &doc_uri,
+            &doc,
         )
         .unwrap();
 
         assert_eq!(
-            read(&store.read_store(), &bsky_uri).unwrap()["text"],
+            read(&store.read_store(), &bsky).unwrap()["text"],
             "the bsky one"
         );
         assert_eq!(
-            read(&store.read_store(), &doc_uri).unwrap()["text"],
+            read(&store.read_store(), &doc).unwrap()["text"],
             "the other one"
         );
     }
@@ -216,7 +347,7 @@ mod tests {
             "empty_list": [],
             "null_field": null,
         });
-        let uri = at_uri(DID, "site.standard.doc", "3kaaa");
+        let uri = resource("site.standard.doc", "3kaaa");
 
         put(&store, &record, &uri).unwrap();
         assert_eq!(read(&store.read_store(), &uri), Some(record));
@@ -228,11 +359,12 @@ mod tests {
         // land somewhere shared — which is the collision this design exists to
         // prevent.
         let (_dir, store) = store();
-        let uri = at_uri(DID, "site.standard.doc", "3kaaa");
+        let uri = resource("site.standard.doc", "3kaaa");
         assert!(matches!(
             put(&store, &json!({"text": "orphan"}), &uri),
             Err(IngestError::NoType)
         ));
+        assert_eq!(store.read_store().meta(&uri).unwrap(), None);
     }
 
     #[test]
@@ -244,7 +376,7 @@ mod tests {
             "$type": "app.bsky.actor.profile",
             "displayName": "Alice Example",
         });
-        let uri = at_uri(DID, "app.bsky.actor.profile", "self");
+        let uri = resource("app.bsky.actor.profile", "self");
 
         put(&store, &record, &uri).unwrap();
 
@@ -267,7 +399,7 @@ mod tests {
     #[test]
     fn an_unmapped_type_asserts_nothing_canonical_and_that_is_fine() {
         let (_dir, store) = store();
-        let uri = at_uri(DID, "site.standard.doc", "3kaaa");
+        let uri = resource("site.standard.doc", "3kaaa");
         put(
             &store,
             &json!({"$type": "site.standard.doc", "displayName": "not a profile"}),
@@ -301,10 +433,11 @@ mod tests {
 
     #[test]
     fn each_record_lands_in_its_own_graph() {
-        // So a delete clears exactly one record, and an export can name it.
+        // So a delete clears exactly one record — and each is a member of its
+        // collection container, which lists both (H1).
         let (_dir, store) = store();
-        let first = at_uri(DID, "app.bsky.feed.post", "3kaaa");
-        let second = at_uri(DID, "app.bsky.feed.post", "3kbbb");
+        let first = resource("app.bsky.feed.post", "3kaaa");
+        let second = resource("app.bsky.feed.post", "3kbbb");
 
         put(
             &store,
@@ -321,5 +454,220 @@ mod tests {
 
         assert_eq!(read(&store.read_store(), &first).unwrap()["text"], "one");
         assert_eq!(read(&store.read_store(), &second).unwrap()["text"], "two");
+        assert_eq!(
+            store
+                .read_store()
+                .members(&format!("{ROOT}app.bsky.feed.post/"))
+                .unwrap(),
+            vec![first, second]
+        );
+    }
+
+    #[test]
+    fn a_record_is_a_resource_and_no_at_graph() {
+        let (_dir, store) = store();
+        let record = json!({"$type": "app.bsky.feed.post", "text": "hi"});
+        let uri = resource("app.bsky.feed.post", "3kaaa");
+        put(&store, &record, &uri).unwrap();
+
+        let meta = store
+            .read_store()
+            .meta(&uri)
+            .unwrap()
+            .expect("recorded as a resource");
+        assert_eq!(meta.kind, Kind::RdfSource);
+        assert_eq!(
+            read(
+                &store.read_store(),
+                &at_uri(DID, "app.bsky.feed.post", "3kaaa")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_update_replaces_the_resource_under_a_new_version() {
+        let (_dir, store) = store();
+        let uri = resource("app.bsky.feed.post", "3kaaa");
+        put(
+            &store,
+            &json!({"$type": "app.bsky.feed.post", "text": "old", "gone": true}),
+            &uri,
+        )
+        .unwrap();
+        let before = store.read_store().meta(&uri).unwrap().unwrap().version;
+
+        let replacement = json!({"$type": "app.bsky.feed.post", "text": "new"});
+        put(&store, &replacement, &uri).unwrap();
+        assert_eq!(
+            read(&store.read_store(), &uri),
+            Some(replacement),
+            "replaced, not merged"
+        );
+        assert_ne!(
+            store.read_store().meta(&uri).unwrap().unwrap().version,
+            before
+        );
+    }
+
+    #[test]
+    fn a_new_collection_gets_an_owner_grant_and_a_public_read_once() {
+        let (_dir, store) = store();
+        let container = format!("{ROOT}app.bsky.feed.post/");
+        let acl_iri = format!("{container}.acl");
+        put(
+            &store,
+            &json!({"$type": "app.bsky.feed.post", "text": "one"}),
+            &resource("app.bsky.feed.post", "3kaaa"),
+        )
+        .unwrap();
+
+        let meta = store
+            .read_store()
+            .meta(&acl_iri)
+            .unwrap()
+            .expect("the collection's ACL");
+        assert_eq!(meta.kind, Kind::Auxiliary);
+        let owner = format!("{acl_iri}#owner");
+        let public = format!("{acl_iri}#public");
+        assert!(holds(&store, &owner, &acl("agent"), WEBID, &acl_iri));
+        for mode in ["Read", "Write", "Control"] {
+            assert!(
+                holds(&store, &owner, &acl("mode"), &acl(mode), &acl_iri),
+                "{mode}"
+            );
+        }
+        assert!(holds(
+            &store,
+            &public,
+            &acl("agentClass"),
+            vocab::FOAF_AGENT,
+            &acl_iri
+        ));
+        assert!(holds(&store, &public, &acl("mode"), &acl("Read"), &acl_iri));
+        assert!(!holds(
+            &store,
+            &public,
+            &acl("mode"),
+            &acl("Write"),
+            &acl_iri
+        ));
+        for auth in [&owner, &public] {
+            assert!(holds(&store, auth, &acl("accessTo"), &container, &acl_iri));
+            assert!(holds(&store, auth, &acl("default"), &container, &acl_iri));
+        }
+
+        // A second record leaves the ACL alone: created once (Decision E).
+        put(
+            &store,
+            &json!({"$type": "app.bsky.feed.post", "text": "two"}),
+            &resource("app.bsky.feed.post", "3kbbb"),
+        )
+        .unwrap();
+        assert_eq!(
+            store.read_store().meta(&acl_iri).unwrap().unwrap().version,
+            meta.version
+        );
+    }
+
+    #[test]
+    fn a_container_that_already_existed_keeps_its_own_acl_or_none() {
+        // The member made the folder first: brolly adds no ACL to it.
+        let (_dir, store) = store();
+        store
+            .write(|w| w.put(&format!("{ROOT}com.example.notes/mine"), Content::Rdf(&[])))
+            .unwrap();
+        put(
+            &store,
+            &json!({"$type": "com.example.notes", "x": 1}),
+            &resource("com.example.notes", "3kaaa"),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .read_store()
+                .meta(&format!("{ROOT}com.example.notes/.acl"))
+                .unwrap(),
+            None
+        );
+
+        // The member rewrote the ACL brolly made: the next write keeps theirs.
+        put(
+            &store,
+            &json!({"$type": "app.bsky.feed.post", "text": "one"}),
+            &resource("app.bsky.feed.post", "3kaaa"),
+        )
+        .unwrap();
+        let acl_iri = format!("{ROOT}app.bsky.feed.post/.acl");
+        let theirs: Vec<Quad> = collection_acl(&format!("{ROOT}app.bsky.feed.post/"), WEBID)
+            .into_iter()
+            .filter(|q| q.subject.to_string().contains("#owner"))
+            .collect();
+        store
+            .write(|w| w.put(&acl_iri, Content::Auxiliary(&theirs)))
+            .unwrap();
+        put(
+            &store,
+            &json!({"$type": "app.bsky.feed.post", "text": "two"}),
+            &resource("app.bsky.feed.post", "3kbbb"),
+        )
+        .unwrap();
+        assert!(!holds(
+            &store,
+            &format!("{acl_iri}#public"),
+            &acl("agentClass"),
+            vocab::FOAF_AGENT,
+            &acl_iri
+        ));
+    }
+
+    #[test]
+    fn write_resource_asserts_nothing_canonical() {
+        // H7's entry point: the resource and the ACL rule, never the WebID.
+        let (_dir, store) = store();
+        let record = json!({"$type": "app.bsky.actor.profile", "displayName": "From the repo"});
+        let uri = resource("app.bsky.actor.profile", "self");
+        in_one_write(&store, |w| write_resource(w, &record, &uri, WEBID)).unwrap();
+        assert_eq!(read(&store.read_store(), &uri), Some(record));
+        assert_eq!(
+            brolly_store::collection::literal_in(
+                &store.read_store(),
+                WEBID,
+                vocab::FOAF_NAME,
+                PROFILE
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failed_ingest_commits_nothing_it_did_before_failing() {
+        // H3 depends on it: a record put whose ACL put then failed must not
+        // commit, or the container exists without its ACL for good. The ACL
+        // put cannot be made to fail through the public API (its IRI, kind
+        // and graph are all derived, and valid, by construction), so this
+        // pins the mechanism every ingest goes through: a put, then an error.
+        let (_dir, store) = store();
+        let uri = resource("app.bsky.feed.post", "3kaaa");
+        let refused = in_one_write(&store, |w| {
+            w.put(&uri, Content::Rdf(&[]))?;
+            Err::<(), _>(IngestError::NoType)
+        });
+        assert!(
+            matches!(refused, Err(IngestError::NoType)),
+            "the caller sees its own error"
+        );
+        assert_eq!(
+            store.read_store().meta(&uri).unwrap(),
+            None,
+            "the put was rolled back"
+        );
+        assert_eq!(
+            store
+                .read_store()
+                .meta(&format!("{ROOT}app.bsky.feed.post/"))
+                .unwrap(),
+            None
+        );
     }
 }

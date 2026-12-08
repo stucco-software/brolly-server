@@ -1406,36 +1406,50 @@ async fn announce(state: &AppState, did: &str, landed: &Landed) {
     }
 }
 
-/// And into the pod, faithfully, so the other protocols can see it (D7).
+/// And into the pod: each op is its resource, `/~/{collection}/{rkey}`
+/// (stage 4b, H1–H3).
 ///
-/// One op per non-delete write, from the record as committed (stage 4a,
-/// H1), so the pod never says something the repo does not; a delete leaves
-/// the pod copy alone, exactly as the single delete always has. Best effort
-/// and explicitly so — the repo is the source of truth the network syncs, and
-/// a pod hiccup must not fail a landed write.
+/// A create or update puts the committed record (stage 4a, H1) as the
+/// resource — with the collection's ACL if its container is new, and the
+/// canonical triples in the profile document; a delete removes the resource,
+/// its own `.acl`/`.meta` and its containment, and a resource the member
+/// already deleted over Solid is no error. One `pod.write` per op. Best
+/// effort until part c: the repo is what the network syncs, so a failure is
+/// logged, and `brolly-admin atproto resync` repairs it (H7).
 async fn ingest_written(state: &AppState, user: &User, ops: &[brolly_atproto::repo::AppliedOp]) {
     let Ok(pod) = state.stores.pod(user.id) else {
         tracing::error!(user = %user.id, "the pod is unavailable after a repo write");
         return;
     };
-    let did = did_of(user, state);
+    let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
     let webid = webid::webid(&user.username, &state.base_domain);
     let document = webid::profile_document(&user.username, &state.base_domain);
     for op in ops {
-        let Some(committed) = op.record.as_ref() else {
-            continue; // a delete leaves the pod copy alone, as always
-        };
-        let record = brolly_atproto::data_model::to_json(committed);
         let Some((collection, rkey)) = op.path.split_once('/') else {
             continue;
         };
-        let uri = ingest::at_uri(&did, collection, rkey);
-        if let Err(e) = pod
-            .write(|w| Ok(ingest::ingest(w, &record, &uri, &webid, &document)))
-            .map_err(ingest::IngestError::from)
-            .flatten()
-        {
-            tracing::error!(error = %e, "faithful ingest failed after a repo write");
+        let resource = ingest::resource_iri(&root, collection, rkey);
+        let written = match (op.action, op.record.as_ref()) {
+            (brolly_atproto::firehose::Action::Delete, _) => pod
+                .write(|w| w.remove(&resource))
+                .map(|_| ())
+                .map_err(ingest::IngestError::from),
+            (_, Some(committed)) => {
+                let record = brolly_atproto::data_model::to_json(committed);
+                // One transaction that commits only whole: the record and, for a
+                // new collection, its ACL — or neither.
+                ingest::in_one_write(&pod, |w| {
+                    ingest::ingest(w, &record, &resource, &webid, &document)
+                })
+                .map(|_| ())
+            }
+            (_, None) => {
+                tracing::error!(%resource, "a create or update landed without its record");
+                continue;
+            }
+        };
+        if let Err(e) = written {
+            tracing::error!(error = %e, %resource, "the pod copy did not follow a repo write");
         }
     }
 }

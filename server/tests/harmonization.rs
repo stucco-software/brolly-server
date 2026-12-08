@@ -130,20 +130,22 @@ async fn an_atproto_profile_write_is_visible_to_activitypub() {
     let pod = h.stores.pod(user.id).unwrap();
     brolly_server::provision::pod(&pod, "alice", BASE).unwrap();
 
-    let did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
-    pod.write(|w| {
-        Ok(brolly_atproto::ingest::ingest(
+    brolly_atproto::ingest::in_one_write(&pod, |w| {
+        brolly_atproto::ingest::ingest(
             w,
             &json!({
                 "$type": "app.bsky.actor.profile",
                 "displayName": "Alice Example",
             }),
-            &brolly_atproto::ingest::at_uri(did, "app.bsky.actor.profile", "self"),
+            &brolly_atproto::ingest::resource_iri(
+                &brolly_identity::routing::storage_root("alice", BASE),
+                "app.bsky.actor.profile",
+                "self",
+            ),
             &webid::webid("alice", BASE),
             &webid::profile_document("alice", BASE),
-        ))
+        )
     })
-    .unwrap()
     .expect("ingest");
 
     let actor = get_json(&h, &format!("alice.{BASE}"), "/actor").await;
@@ -208,20 +210,23 @@ async fn an_unmapped_lexicon_does_not_touch_the_shared_profile() {
     })
     .unwrap();
 
-    let did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
-    pod.write(|w| {
-        Ok(brolly_atproto::ingest::ingest(
+    let record_iri = brolly_atproto::ingest::resource_iri(
+        &brolly_identity::routing::storage_root("alice", BASE),
+        "site.standard.doc",
+        "3kaaa",
+    );
+    brolly_atproto::ingest::in_one_write(&pod, |w| {
+        brolly_atproto::ingest::ingest(
             w,
             &json!({
                 "$type": "site.standard.doc",
                 "displayName": "An Impostor",
             }),
-            &brolly_atproto::ingest::at_uri(did, "site.standard.doc", "3kaaa"),
+            &record_iri,
             &webid::webid("alice", BASE),
             &webid::profile_document("alice", BASE),
-        ))
+        )
     })
-    .unwrap()
     .expect("an unmapped lexicon still ingests");
 
     let actor = get_json(&h, &format!("alice.{BASE}"), "/actor").await;
@@ -231,9 +236,6 @@ async fn an_unmapped_lexicon_does_not_touch_the_shared_profile() {
     );
 
     // But it is still stored, faithfully, in its own space.
-    let stored = brolly_atproto::ingest::read(
-        &pod.read_store(),
-        &brolly_atproto::ingest::at_uri(did, "site.standard.doc", "3kaaa"),
-    );
+    let stored = brolly_atproto::ingest::read(&pod.read_store(), &record_iri);
     assert_eq!(stored.unwrap()["displayName"], "An Impostor");
 }

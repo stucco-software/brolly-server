@@ -12,10 +12,13 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use brolly_domain::syntax::{self, ReadFormat};
 use brolly_identity::db;
 use brolly_server::{AppState, app};
+use brolly_store::resources::PodRead;
 use brolly_test_support::atproto::{CREATED_AT, post, tid};
 use http_body_util::BodyExt;
+use oxigraph::model::{GraphName, GraphNameRef, NamedNodeRef};
 use p256::ecdsa::signature::Signer;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -317,11 +320,17 @@ async fn a_write_lands_in_both_the_repo_and_the_pod() {
     assert_eq!(fetched.status, StatusCode::OK, "{}", fetched.text());
     assert_eq!(fetched.json()["value"]["text"], "in both places");
 
-    // And in the pod, faithfully.
+    // And in the pod, as the resource the record is (stage 4b, H1) — and
+    // nowhere under its AT-URI.
     let pod = h.stores.pod(user_id).unwrap();
-    let uri = created.json()["uri"].as_str().unwrap().to_string();
-    let stored = brolly_atproto::ingest::read(&pod.read_store(), &uri).expect("the pod copy");
+    let stored = brolly_atproto::ingest::read(
+        &pod.read_store(),
+        &resource("app.bsky.feed.post", "3kaaaaaaaaaaa"),
+    )
+    .expect("the pod copy");
     assert_eq!(stored["text"], "in both places");
+    let uri = created.json()["uri"].as_str().unwrap().to_string();
+    assert_eq!(brolly_atproto::ingest::read(&pod.read_store(), &uri), None);
 }
 
 #[tokio::test]
@@ -343,8 +352,11 @@ async fn an_unmapped_lexicon_writes_through_xrpc_too() {
     assert_eq!(created.status, StatusCode::OK, "{}", created.text());
 
     let pod = h.stores.pod(user_id).unwrap();
-    let uri = created.json()["uri"].as_str().unwrap().to_string();
-    let stored = brolly_atproto::ingest::read(&pod.read_store(), &uri).unwrap();
+    let stored = brolly_atproto::ingest::read(
+        &pod.read_store(),
+        &resource("site.standard.doc", "3kbbbbbbbbbbb"),
+    )
+    .unwrap();
     assert_eq!(stored["n"]["deep"], json!([1, 2]));
 }
 
@@ -369,9 +381,12 @@ async fn a_record_without_a_type_is_given_its_collection() {
     assert_eq!(created.status, StatusCode::OK, "{}", created.text());
 
     let pod = h.stores.pod(user_id).unwrap();
-    let uri = created.json()["uri"].as_str().unwrap().to_string();
     assert_eq!(
-        brolly_atproto::ingest::read(&pod.read_store(), &uri).unwrap()["$type"],
+        brolly_atproto::ingest::read(
+            &pod.read_store(),
+            &resource("app.bsky.feed.post", "3kccccccccccc")
+        )
+        .unwrap()["$type"],
         "app.bsky.feed.post"
     );
 }
@@ -405,8 +420,11 @@ async fn the_pod_copy_is_what_was_committed_not_the_request() {
     .await
     .json();
     let pod = h.stores.pod(user_id).unwrap();
-    let uri = created.json()["uri"].as_str().unwrap().to_string();
-    let stored = brolly_atproto::ingest::read(&pod.read_store(), &uri).expect("the pod copy");
+    let stored = brolly_atproto::ingest::read(
+        &pod.read_store(),
+        &resource("com.example.thing", "3kaaaaaaaaaab"),
+    )
+    .expect("the pod copy");
     assert_eq!(stored, fetched["value"]);
     assert_eq!(stored["n"], 1000);
     assert_eq!(stored["$type"], "com.example.thing");
@@ -1229,13 +1247,109 @@ async fn record_value(h: &Harness, collection: &str, rkey: &str) -> serde_json::
     fetched.json()["value"].clone()
 }
 
+/// The resource a record is, in alice's pod (stage 4b, H1).
+fn resource(collection: &str, rkey: &str) -> String {
+    brolly_atproto::ingest::resource_iri(
+        &brolly_identity::routing::storage_root("alice", BASE),
+        collection,
+        rkey,
+    )
+}
+
+/// That resource's path on alice's host.
+fn path_of(collection: &str, rkey: &str) -> String {
+    format!("/~/{collection}/{rkey}")
+}
+
+/// `createRecord` as alice, asserting it landed.
+async fn create(
+    h: &Harness,
+    cookie: &str,
+    collection: &str,
+    rkey: &str,
+    record: serde_json::Value,
+) -> Reply {
+    let r = post_json(
+        h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": collection, "rkey": rkey, "record": record}),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r
+}
+
+/// A request to alice's pod — as `cookie`, or anonymously — with extra
+/// headers and an optional typed body.
+async fn pod_request(
+    h: &Harness,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    headers: &[(&str, &str)],
+    body: Option<(&str, &str)>,
+) -> Reply {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, format!("alice.{BASE}"));
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    if let Some((content_type, _)) = body {
+        request = request.header(header::CONTENT_TYPE, content_type);
+    }
+    let body = body.map_or(Body::empty(), |(_, text)| Body::from(text.to_string()));
+    send(h, request.body(body).unwrap()).await
+}
+
+/// What a Solid client with no credentials reads at `path` as Turtle,
+/// parsed and decoded back to the record's JSON.
+async fn served_record(h: &Harness, path: &str) -> serde_json::Value {
+    let r = pod_request(h, "GET", path, None, &[("accept", "text/turtle")], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
+    let iri = format!("https://alice.{BASE}{path}");
+    let quads = syntax::parse(&r.body, ReadFormat::Turtle, &iri).unwrap();
+    brolly_domain::faithful::decode(&quads, &brolly_domain::faithful::resource_nodes(&iri).0)
+        .unwrap()
+}
+
+/// An ACL granting alice everything on a container and nobody anything else.
+const OWNER_ONLY_ACL: &str = "@prefix acl: <http://www.w3.org/ns/auth/acl#> .
+<#owner> a acl:Authorization ;
+    acl:agent <https://alice.brolly.test/profile#me> ;
+    acl:accessTo <./> ; acl:default <./> ;
+    acl:mode acl:Read, acl:Write, acl:Control .";
+
+/// A record exercising every corner of the data model the faithful layer
+/// must carry (stage 4b, H4's fidelity requirement).
+fn a_hard_record() -> serde_json::Value {
+    const CID: &str = "bafkreig7fderwgqduywg2x3jlygcgszsozt4xcctjkykzkdxvxdvhxrdvy";
+    json!({
+        "$type": "com.example.thing",
+        "link": {"$link": CID},
+        "bytes": {"$bytes": "aGVsbG8gd29ybGQ"},
+        "image": {"$type": "blob", "ref": {"$link": CID}, "mimeType": "image/png", "size": 1234},
+        "nested": [[1, [2, []]], {"a": {"b": [{}]}}],
+        "ключ": "значение ☂",
+        "with space": "and #hash",
+        "max": i64::MAX,
+        "min": i64::MIN,
+        "flag": false,
+        "nothing": null,
+    })
+}
+
 #[tokio::test]
-#[ignore = "until Task 2.1 of the stage 4b plan: ingest only inserts into the record's at:// graph, so two puts leave both values there and the decode's pick is arbitrary, lock or no lock; the resource put replaces"]
 async fn racing_puts_leave_the_pod_copy_equal_to_the_repo() {
     // H6: one member's writes reach the pod in commit order, so after two
     // puts to one rkey race, the pod holds the one the repo kept.
     let h = harness().await;
-    let (user_id, cookie) = a_member(&h, "alice").await;
+    let (_, cookie) = a_member(&h, "alice").await;
     for round in 0..10u64 {
         let rkey = tid(round);
         let put = |text: String| {
@@ -1251,12 +1365,10 @@ async fn racing_puts_leave_the_pod_copy_equal_to_the_repo() {
         assert_eq!(b.status, StatusCode::OK, "{}", b.text());
 
         let value = record_value(&h, "app.bsky.feed.post", &rkey).await;
-        let uri = a.json()["uri"].as_str().unwrap().to_string();
-        let pod = h.stores.pod(user_id).unwrap();
         assert_eq!(
-            brolly_atproto::ingest::read(&pod.read_store(), &uri),
-            Some(value),
-            "round {round}: the pod copy is not the record the repo kept"
+            served_record(&h, &path_of("app.bsky.feed.post", &rkey)).await,
+            value,
+            "round {round}: the resource is not the record the repo kept"
         );
     }
 }
@@ -5791,4 +5903,575 @@ async fn a_member_at_quota_cannot_write_a_record_but_can_delete_one() {
         "a delete is never refused for quota: {}",
         deleted.text()
     );
+}
+
+#[tokio::test]
+async fn racing_creates_and_deletes_leave_the_resource_equal_to_the_repo() {
+    // H6 with H2: whichever order a create and a delete of one rkey commit
+    // in, the resource ends as getRecord says — present and equal, or gone.
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    for round in 0..10u64 {
+        let rkey = tid(round);
+        let _ = tokio::join!(
+            post_json(
+                &h,
+                "/xrpc/com.atproto.repo.createRecord",
+                json!({"collection": "app.bsky.feed.post", "rkey": &rkey, "record": post("racing")}),
+                Some(&cookie),
+            ),
+            post_json(
+                &h,
+                "/xrpc/com.atproto.repo.deleteRecord",
+                json!({"collection": "app.bsky.feed.post", "rkey": &rkey}),
+                Some(&cookie),
+            ),
+        );
+        let path = path_of("app.bsky.feed.post", &rkey);
+        let in_repo = get(
+            &h,
+            &format!("/xrpc/com.atproto.repo.getRecord?repo=alice.{BASE}&collection=app.bsky.feed.post&rkey={rkey}"),
+        )
+        .await;
+        if in_repo.status == StatusCode::OK {
+            assert_eq!(
+                served_record(&h, &path).await,
+                in_repo.json()["value"],
+                "round {round}"
+            );
+        } else {
+            let served = pod_request(&h, "GET", &path, None, &[], None).await;
+            assert_eq!(
+                served.status,
+                StatusCode::NOT_FOUND,
+                "round {round}: a deleted post is still served"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_post_is_a_public_resource_in_a_public_collection() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    create(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        &tid(1),
+        post("hello, Solid"),
+    )
+    .await;
+    let path = path_of("app.bsky.feed.post", &tid(1));
+
+    // GETtable with no credentials, as Turtle that decodes to getRecord's value.
+    assert_eq!(
+        served_record(&h, &path).await,
+        record_value(&h, "app.bsky.feed.post", &tid(1)).await
+    );
+
+    // The collection container lists it, unauthenticated.
+    let listing = pod_request(
+        &h,
+        "GET",
+        "/~/app.bsky.feed.post/",
+        None,
+        &[("accept", "text/turtle")],
+        None,
+    )
+    .await;
+    assert_eq!(listing.status, StatusCode::OK, "{}", listing.text());
+    assert!(
+        listing
+            .text()
+            .contains(&resource("app.bsky.feed.post", &tid(1))),
+        "{}",
+        listing.text()
+    );
+
+    // Read is all the public gets.
+    let doc = Some(("text/turtle", "<> <https://example.org/p> \"x\" ."));
+    for (method, target, body) in [
+        ("PUT", path.as_str(), doc),
+        ("DELETE", path.as_str(), None),
+        ("POST", "/~/app.bsky.feed.post/", doc),
+        ("PUT", "/~/app.bsky.feed.post/.acl", doc),
+    ] {
+        let r = pod_request(&h, method, target, None, &[], body).await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNAUTHORIZED,
+            "anonymous {method} {target}: {}",
+            r.text()
+        );
+    }
+    // The storage root stays private.
+    let root = pod_request(&h, "GET", "/~/", None, &[], None).await;
+    assert_eq!(root.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn put_record_over_an_existing_rkey_replaces_the_resource() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("first")).await;
+    let path = path_of("app.bsky.feed.post", &tid(1));
+    let first = pod_request(&h, "GET", &path, None, &[], None).await;
+
+    let put = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.putRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(1), "record": post("second")}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+
+    let second = pod_request(&h, "GET", &path, None, &[], None).await;
+    assert_ne!(
+        first.header("etag"),
+        second.header("etag"),
+        "a new version, a new ETag"
+    );
+    assert_eq!(served_record(&h, &path).await["text"], "second");
+}
+
+#[tokio::test]
+async fn deleting_a_record_deletes_its_resource() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    for n in 1..=3 {
+        create(&h, &cookie, "app.bsky.feed.post", &tid(n), post("doomed")).await;
+    }
+
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(1)}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let gone = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(1)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+
+    let r = post_json(&h, "/xrpc/com.atproto.repo.applyWrites", json!({"writes": [
+        {"$type": "com.atproto.repo.applyWrites#delete", "collection": "app.bsky.feed.post", "rkey": tid(2)},
+    ]}), Some(&cookie)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let gone = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(2)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+
+    // Already deleted over Solid: the repo delete still succeeds (H2).
+    let r = pod_request(
+        &h,
+        "DELETE",
+        &path_of("app.bsky.feed.post", &tid(3)),
+        Some(&cookie),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(3)}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    // The emptied container stays.
+    let container = pod_request(
+        &h,
+        "GET",
+        "/~/app.bsky.feed.post/",
+        Some(&cookie),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(container.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_container_the_member_made_first_keeps_their_acl() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let doc = Some(("text/turtle", "<> <https://example.org/p> \"mine\" ."));
+    let r = pod_request(
+        &h,
+        "PUT",
+        "/~/com.example.thing/mine",
+        Some(&cookie),
+        &[],
+        doc,
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let r = pod_request(
+        &h,
+        "PUT",
+        "/~/com.example.thing/.acl",
+        Some(&cookie),
+        &[],
+        Some(("text/turtle", OWNER_ONLY_ACL)),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.text());
+
+    create(
+        &h,
+        &cookie,
+        "com.example.thing",
+        &tid(1),
+        json!({"$type": "com.example.thing", "x": 1}),
+    )
+    .await;
+    let r = pod_request(
+        &h,
+        "GET",
+        &path_of("com.example.thing", &tid(1)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::UNAUTHORIZED,
+        "the member's private ACL governs"
+    );
+    let acl = pod_request(
+        &h,
+        "GET",
+        "/~/com.example.thing/.acl",
+        Some(&cookie),
+        &[],
+        None,
+    )
+    .await;
+    assert!(!acl.text().contains("agentClass"), "{}", acl.text());
+}
+
+#[tokio::test]
+async fn a_members_edit_to_brollys_acl_survives_the_next_write() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    create(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        &tid(1),
+        post("public at first"),
+    )
+    .await;
+    let r = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(1)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    let r = pod_request(
+        &h,
+        "PUT",
+        "/~/app.bsky.feed.post/.acl",
+        Some(&cookie),
+        &[],
+        Some(("text/turtle", OWNER_ONLY_ACL)),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.text());
+    create(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        &tid(2),
+        post("after the edit"),
+    )
+    .await;
+
+    let r = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(2)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::UNAUTHORIZED,
+        "brolly never rewrites an ACL (Decision E)"
+    );
+}
+
+#[tokio::test]
+async fn an_emptied_and_deleted_collection_comes_back_public() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    create(
+        &h,
+        &cookie,
+        "com.example.gone",
+        &tid(1),
+        json!({"$type": "com.example.gone", "x": 1}),
+    )
+    .await;
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"collection": "com.example.gone", "rkey": tid(1)}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = pod_request(
+        &h,
+        "DELETE",
+        "/~/com.example.gone/",
+        Some(&cookie),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+
+    create(
+        &h,
+        &cookie,
+        "com.example.gone",
+        &tid(2),
+        json!({"$type": "com.example.gone", "x": 2}),
+    )
+    .await;
+    let r = pod_request(
+        &h,
+        "GET",
+        &path_of("com.example.gone", &tid(2)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "a fresh public ACL with the fresh container"
+    );
+}
+
+#[tokio::test]
+async fn an_rkey_with_a_colon_and_a_tilde_is_one_resource_however_it_is_spelled() {
+    // H5: the rkey grammar allows `:` and `~`; both are path characters.
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    create(
+        &h,
+        &cookie,
+        "com.example.thing",
+        "a:b~c",
+        json!({"$type": "com.example.thing", "x": 1}),
+    )
+    .await;
+    let raw = pod_request(
+        &h,
+        "GET",
+        "/~/com.example.thing/a:b~c",
+        None,
+        &[("accept", "text/turtle")],
+        None,
+    )
+    .await;
+    let encoded = pod_request(
+        &h,
+        "GET",
+        "/~/com.example.thing/a%3Ab%7Ec",
+        None,
+        &[("accept", "text/turtle")],
+        None,
+    )
+    .await;
+    assert_eq!(raw.status, StatusCode::OK, "{}", raw.text());
+    assert_eq!(encoded.status, StatusCode::OK, "{}", encoded.text());
+    assert_eq!(raw.body, encoded.body);
+    assert_eq!(
+        served_record(&h, "/~/com.example.thing/a:b~c").await,
+        record_value(&h, "com.example.thing", "a:b~c").await
+    );
+}
+
+#[tokio::test]
+async fn a_collection_named_like_an_auxiliary_suffix_is_an_ordinary_container() {
+    // H5: `com.example.meta` is an NSID, and `/~/com.example.meta/` a container.
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    create(
+        &h,
+        &cookie,
+        "com.example.meta",
+        &tid(1),
+        json!({"$type": "com.example.meta", "x": 1}),
+    )
+    .await;
+    let listing = pod_request(
+        &h,
+        "GET",
+        "/~/com.example.meta/",
+        None,
+        &[("accept", "text/turtle")],
+        None,
+    )
+    .await;
+    assert_eq!(listing.status, StatusCode::OK, "{}", listing.text());
+    assert!(listing.text().contains(&tid(1)));
+    let path = path_of("com.example.meta", &tid(1));
+    assert_eq!(
+        served_record(&h, &path).await,
+        record_value(&h, "com.example.meta", &tid(1)).await
+    );
+
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"collection": "com.example.meta", "rkey": tid(1)}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(
+        pod_request(&h, "GET", &path, None, &[], None).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn a_crafted_field_name_serves_as_exactly_its_own_triples() {
+    // H0, over the wire: the served Turtle of a record with hostile keys
+    // parses to the triples stored, and to nothing the member never wrote.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let mut record = serde_json::Map::new();
+    record.insert("$type".into(), json!("com.example.thing"));
+    record.insert(
+        "x> <https://evil.example/p> \"injected\" .\n<https://alice.brolly.test/~/x> <at://com.example.thing#y".into(),
+        json!("v"),
+    );
+    for key in [
+        "\u{85}", "\u{E000}", "\u{FDD0}", "\u{FFFE}", "a\nb", "#", "%", ">",
+    ] {
+        record.insert(key.into(), json!(key));
+    }
+    create(
+        &h,
+        &cookie,
+        "com.example.thing",
+        &tid(1),
+        serde_json::Value::Object(record),
+    )
+    .await;
+
+    let path = path_of("com.example.thing", &tid(1));
+    let iri = resource("com.example.thing", &tid(1));
+    let served = pod_request(&h, "GET", &path, None, &[("accept", "text/turtle")], None).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.text());
+    let parsed = syntax::parse(&served.body, ReadFormat::Turtle, &iri).unwrap();
+    let stored = h
+        .stores
+        .pod(user_id)
+        .unwrap()
+        .read_store()
+        .quads_for_pattern(
+            None,
+            None,
+            None,
+            Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(&iri))),
+        )
+        .count();
+    assert_eq!(parsed.len(), stored);
+    assert!(
+        parsed
+            .iter()
+            .all(|q| q.predicate.as_str() != "https://evil.example/p")
+    );
+    assert_eq!(
+        served_record(&h, &path).await,
+        record_value(&h, "com.example.thing", &tid(1)).await
+    );
+}
+
+#[tokio::test]
+async fn a_hard_record_reads_back_through_turtle_as_get_record_answers() {
+    // H4's fidelity requirement, the Turtle half (the JSON half is Task 3.2).
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, "com.example.thing", &tid(1), a_hard_record()).await;
+    assert_eq!(
+        served_record(&h, &path_of("com.example.thing", &tid(1))).await,
+        record_value(&h, "com.example.thing", &tid(1)).await
+    );
+}
+
+#[tokio::test]
+async fn no_graph_is_named_at_after_xrpc_writes() {
+    // Behavioural, not a grep: nothing writes an `at://` graph any more.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("one")).await;
+    create(
+        &h,
+        &cookie,
+        "app.bsky.actor.profile",
+        "self",
+        json!({"$type": "app.bsky.actor.profile", "displayName": "Alice"}),
+    )
+    .await;
+    let r = post_json(&h, "/xrpc/com.atproto.repo.applyWrites", json!({"writes": [
+        {"$type": "com.atproto.repo.applyWrites#create", "collection": "com.example.thing", "value": {"x": 1}},
+        {"$type": "com.atproto.repo.applyWrites#update", "collection": "app.bsky.feed.post", "rkey": tid(1), "value": post("two")},
+    ]}), Some(&cookie)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(1)}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let pod = h.stores.pod(user_id).unwrap();
+    let at_graphs: std::collections::BTreeSet<String> = pod
+        .read_store()
+        .quads_for_pattern(None, None, None, None)
+        .filter_map(Result::ok)
+        .filter_map(|q| match q.graph_name {
+            GraphName::NamedNode(g) if g.as_str().starts_with("at://") => Some(g.into_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(at_graphs.is_empty(), "{at_graphs:?}");
 }
