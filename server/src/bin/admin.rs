@@ -21,6 +21,7 @@ USAGE:
     brolly-admin demote <username>
     brolly-admin plc-retry [--dry-run]
     brolly-admin blob-sweep [--apply]
+    brolly-admin atproto resync <username>|--all
     brolly-admin whoami <username>
     brolly-admin quota <username> [<size>|default]
     brolly-admin agent-account <handle> [--email <address>]
@@ -42,6 +43,12 @@ COMMANDS:
                  it with --apply (ADR 0013's promised orphan sweep; spec 4,
                  H7). Read-only without it. Runs with the server STOPPED:
                  a running server holds the stores' locks.
+    atproto resync
+                 Rebuild a member's record resources (/~/{collection}/{rkey})
+                 from their ATProto repo, repairing a logged pod-write
+                 failure; touches nothing a record write did not make. --all
+                 does every active member with a repo. Runs with the server
+                 STOPPED. A taken-down member is refused.
     whoami       Print what a member's identity resolves to.
     quota        Print a member's quota, or set it: a size like 5G, 512M
                  or 1.5G (binary units; plain digits are bytes), or the
@@ -77,8 +84,9 @@ COMMANDS:
 ENVIRONMENT:
     DATABASE_URL            required
     BROLLY_BASE_DOMAIN      defaults to brolly.test
-    BROLLY_DATA_DIR         blob-sweep and agent-account; defaults to data,
-                            as the server does. agent-account opens the
+    BROLLY_DATA_DIR         blob-sweep, atproto resync and agent-account;
+                            defaults to data, as the server does.
+                            agent-account opens the
                             stores the way the server does — run it with the
                             server STOPPED on a single-host deployment, or
                             use the console's Agents page instead, which
@@ -133,6 +141,7 @@ async fn main() -> ExitCode {
         "demote" => set_role(&pool, &args, "member").await,
         "plc-retry" => plc_retry(&pool, &args).await,
         "blob-sweep" => blob_sweep(&pool, &args).await,
+        "atproto" => atproto(&pool, &base_domain, &args).await,
         "whoami" => whoami(&pool, &base_domain, &args).await,
         "quota" => quota(&pool, &args).await,
         "agent-account" => agent_account(&pool, &base_domain, &args).await,
@@ -532,6 +541,78 @@ async fn blob_sweep(pool: &sqlx::PgPool, args: &[String]) -> ExitCode {
     );
     if failed > 0 {
         eprintln!("{failed} pod(s) could not be swept");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// `atproto resync <username>|--all` (stage 4b, H7).
+async fn atproto(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> ExitCode {
+    const USAGE: &str = "usage: brolly-admin atproto resync <username>|--all";
+    let (Some("resync"), Some(target)) = (args.get(1).map(String::as_str), args.get(2)) else {
+        eprintln!("{USAGE}");
+        return ExitCode::FAILURE;
+    };
+    let all = target == "--all";
+    let usernames: Vec<String> = if all {
+        match brolly_identity::db::list_users(pool).await {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|row| row.status == "active")
+                .map(|row| row.username)
+                .collect(),
+            Err(e) => {
+                eprintln!("could not list members: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        vec![target.clone()]
+    };
+
+    let data_dir = std::env::var("BROLLY_DATA_DIR").unwrap_or_else(|_| "data".to_string());
+    let stores = match brolly_store::StoreManager::open(&data_dir, 4, 60) {
+        Ok(stores) => stores,
+        Err(e) => {
+            eprintln!("could not open the stores under {data_dir}: {e}");
+            eprintln!("is the server running? it holds the stores' locks; stop it first");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut failed = 0usize;
+    for username in usernames {
+        let user = match member(pool, &username).await {
+            Ok(user) => user,
+            Err(_) => {
+                failed += 1;
+                continue;
+            }
+        };
+        // --all skips a member with no pod rather than creating one.
+        if all && !stores.pod_exists(user.id) {
+            continue;
+        }
+        match brolly_atproto::resync::resync(pool, &stores, &user, base_domain).await {
+            Ok(report) => {
+                println!(
+                    "{username}\t{} written\t{} unchanged\t{} removed",
+                    report.written, report.unchanged, report.removed
+                );
+                for (resource, error) in &report.failed {
+                    eprintln!("{username}: {resource}: {error}");
+                    failed += 1;
+                }
+            }
+            Err(brolly_atproto::resync::ResyncError::NoRepo(_)) if all => {}
+            Err(e) => {
+                eprintln!("{username}: {e}");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        eprintln!("{failed} failure(s)");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

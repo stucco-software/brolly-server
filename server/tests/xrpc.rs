@@ -6553,3 +6553,367 @@ async fn no_graph_is_named_at_after_xrpc_writes() {
         .collect();
     assert!(at_graphs.is_empty(), "{at_graphs:?}");
 }
+
+// --- stage 4b, H7: resync ---------------------------------------------------
+
+/// Resync alice, as `brolly-admin atproto resync alice` does.
+async fn resync_alice(h: &Harness) -> brolly_atproto::resync::Report {
+    let user = db::find_by_username(&h.db.pool, "alice")
+        .await
+        .unwrap()
+        .unwrap();
+    brolly_atproto::resync::resync(&h.db.pool, &h.stores, &user, BASE)
+        .await
+        .unwrap()
+}
+
+/// Delete a record from the repo alone — a commit, and no pod write — as a
+/// pod write that failed after its commit leaves things.
+async fn delete_from_the_repo_only(h: &Harness, user_id: uuid::Uuid, collection: &str, rkey: &str) {
+    let head = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let (private, _) = db::load_key(&h.db.pool, user_id, brolly_atproto::keys::ATPROTO_SIGNING)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = brolly_atproto::keys::SigningKey::from_bytes(&private).unwrap();
+    let blocks = brolly_atproto::blocks::PodBlocks::new(h.stores.repo_blocks(user_id).unwrap());
+    let applied = brolly_atproto::repo::apply(
+        blocks,
+        head.root_cid.parse().unwrap(),
+        &key,
+        vec![brolly_atproto::repo::PlannedWrite::delete(collection, rkey).unwrap()],
+        &head.rev,
+    )
+    .await
+    .unwrap();
+    brolly_atproto::state::advance(
+        &h.db.pool,
+        user_id,
+        &head.root_cid,
+        &applied.commit.to_string(),
+        &applied.rev,
+    )
+    .await
+    .unwrap();
+}
+
+async fn post_etags(h: &Harness, n: u64) -> Vec<Option<String>> {
+    let mut tags = Vec::new();
+    for i in 1..=n {
+        let r = pod_request(
+            h,
+            "GET",
+            &path_of("app.bsky.feed.post", &tid(i)),
+            None,
+            &[],
+            None,
+        )
+        .await;
+        tags.push(r.header("etag").map(str::to_string));
+    }
+    tags
+}
+
+#[tokio::test]
+async fn a_resync_restores_a_record_resource_deleted_over_solid_and_a_second_changes_nothing() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("one")).await;
+    create(&h, &cookie, "app.bsky.feed.post", &tid(2), post("two")).await;
+    let path = path_of("app.bsky.feed.post", &tid(1));
+    let r = pod_request(&h, "DELETE", &path, Some(&cookie), &[], None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+
+    let first = resync_alice(&h).await;
+    assert_eq!(
+        (first.written, first.unchanged, first.removed),
+        (1, 1, 0),
+        "{first:?}"
+    );
+    assert_eq!(
+        served_record(&h, &path).await,
+        record_value(&h, "app.bsky.feed.post", &tid(1)).await
+    );
+
+    let before = post_etags(&h, 2).await;
+    let second = resync_alice(&h).await;
+    assert_eq!((second.written, second.removed), (0, 0), "{second:?}");
+    assert_eq!(
+        post_etags(&h, 2).await,
+        before,
+        "a second resync changes no ETag"
+    );
+}
+
+#[tokio::test]
+async fn a_resync_removes_a_record_resource_the_repo_no_longer_holds() {
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        &tid(1),
+        post("left behind"),
+    )
+    .await;
+    create(&h, &cookie, "app.bsky.feed.post", &tid(2), post("kept")).await;
+    delete_from_the_repo_only(&h, user_id, "app.bsky.feed.post", &tid(1)).await;
+    let left = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(1)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        left.status,
+        StatusCode::OK,
+        "the setup left the resource behind"
+    );
+
+    let report = resync_alice(&h).await;
+    assert_eq!(report.removed, 1, "{report:?}");
+    let gone = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(1)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    let kept = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(2)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(kept.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_resync_never_touches_a_members_own_files_in_an_nsid_folder() {
+    // Only a direct member carrying *this* collection's faithful marker is a
+    // record resource; a plain file, a subfolder, and a faithful resource of
+    // another lexicon are the member's.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let doc = Some(("text/turtle", "<> <https://example.org/p> \"mine\" ."));
+    for path in ["/~/com.example.notes/mine", "/~/com.example.notes/sub/deep"] {
+        let r = pod_request(&h, "PUT", path, Some(&cookie), &[], doc).await;
+        assert!(r.status.is_success(), "{path}: {}", r.text());
+    }
+    let foreign = resource("com.example.notes", "foreign");
+    let webid = brolly_identity::webid::webid("alice", BASE);
+    let other = json!({"$type": "com.example.other", "x": 1});
+    let pod = h.stores.pod(user_id).unwrap();
+    brolly_atproto::ingest::in_one_write(&pod, |w| {
+        brolly_atproto::ingest::write_resource(w, &other, &foreign, &webid)
+    })
+    .unwrap();
+
+    let report = resync_alice(&h).await;
+    assert_eq!(report.removed, 0, "{report:?}");
+    for path in [
+        "/~/com.example.notes/mine",
+        "/~/com.example.notes/sub/deep",
+        "/~/com.example.notes/foreign",
+    ] {
+        let r = pod_request(&h, "GET", path, Some(&cookie), &[], None).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_resync_leaves_the_webid_name_as_the_member_last_set_it() {
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(
+        &h,
+        &cookie,
+        "app.bsky.actor.profile",
+        "self",
+        json!({"$type": "app.bsky.actor.profile", "displayName": "From Bluesky"}),
+    )
+    .await;
+    let webid = brolly_identity::webid::webid("alice", BASE);
+    let document = brolly_identity::webid::profile_document("alice", BASE);
+    let pod = h.stores.pod(user_id).unwrap();
+    pod.write(|w| {
+        brolly_solid::profile::write(
+            w,
+            &webid,
+            &document,
+            &brolly_solid::profile::Profile {
+                display_name: "Set Over Solid".into(),
+                ..brolly_solid::profile::Profile::blank()
+            },
+        )
+    })
+    .unwrap();
+    let r = pod_request(
+        &h,
+        "DELETE",
+        "/~/app.bsky.actor.profile/self",
+        Some(&cookie),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+
+    let report = resync_alice(&h).await;
+    assert_eq!(report.written, 1, "{report:?}");
+    let names: Vec<String> = pod
+        .read_store()
+        .quads_for_pattern(
+            Some(NamedNodeRef::new_unchecked(&webid).into()),
+            Some(NamedNodeRef::new_unchecked(brolly_domain::vocab::FOAF_NAME)),
+            None,
+            Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
+                &document,
+            ))),
+        )
+        .filter_map(Result::ok)
+        .map(|q| q.object.to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["\"Set Over Solid\"".to_string()],
+        "one name, the member's"
+    );
+}
+
+#[tokio::test]
+async fn a_taken_down_member_is_not_resynced() {
+    let h = harness().await;
+    let _ = a_member(&h, "alice").await;
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE username = 'alice'")
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let user = db::find_by_username(&h.db.pool, "alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let refused = brolly_atproto::resync::resync(&h.db.pool, &h.stores, &user, BASE).await;
+    assert!(
+        matches!(
+            refused,
+            Err(brolly_atproto::resync::ResyncError::Inactive(_))
+        ),
+        "{refused:?}"
+    );
+}
+
+/// Run the real `brolly-admin` against the harness's database and the stores
+/// under `dir`, as `server/tests/solid_oidc_flow.rs`'s `run_admin` does:
+/// (exit success, stdout, stderr).
+async fn run_admin(h: &Harness, dir: &std::path::Path, args: &[&str]) -> (bool, String, String) {
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_brolly-admin"))
+        .env("DATABASE_URL", &h.db.url)
+        .env("BROLLY_BASE_DOMAIN", BASE)
+        .env("BROLLY_DATA_DIR", dir)
+        .args(args)
+        .output()
+        .await
+        .expect("run brolly-admin");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    (
+        output.status.success(),
+        text(&output.stdout),
+        text(&output.stderr),
+    )
+}
+
+#[tokio::test]
+async fn the_admin_cli_resyncs_a_member_and_all_of_them() {
+    // The CLI opens the stores itself: set up, close, run it, reopen to look.
+    let h = harness().await;
+    let dir = tempfile::tempdir().unwrap();
+    let rkey = tid(1);
+    let user_id = {
+        let stores = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+        let user = db::create_user(&h.db.pool, "alice", None, "correct-horse-battery", "member")
+            .await
+            .unwrap();
+        brolly_server::provision::pod(&stores.pod(user.id).unwrap(), "alice", BASE).unwrap();
+        let (private, public) = brolly_atproto::keys::generate_pair().unwrap();
+        db::store_key(
+            &h.db.pool,
+            user.id,
+            brolly_atproto::keys::ATPROTO_SIGNING,
+            &private,
+            &public,
+        )
+        .await
+        .unwrap();
+        let key = brolly_atproto::keys::SigningKey::from_bytes(&private).unwrap();
+        let blocks =
+            || brolly_atproto::blocks::PodBlocks::new(stores.repo_blocks(user.id).unwrap());
+        let (root, rev) =
+            brolly_atproto::repo::create(blocks(), &format!("did:web:alice.{BASE}"), &key)
+                .await
+                .unwrap();
+        // A record committed with no pod write: what a failed pod write leaves.
+        let write = brolly_atproto::repo::PlannedWrite::create(
+            "app.bsky.feed.post",
+            Some(&rkey),
+            &post("from the repo"),
+            brolly_atproto::record::Validate::Optimistic,
+        )
+        .unwrap();
+        let applied = brolly_atproto::repo::apply(blocks(), root, &key, vec![write], &rev)
+            .await
+            .unwrap();
+        brolly_atproto::state::create(
+            &h.db.pool,
+            user.id,
+            &applied.commit.to_string(),
+            &applied.rev,
+        )
+        .await
+        .unwrap();
+        user.id
+    }; // the stores close here: the CLI must be the only process holding them
+
+    let (ok, stdout, stderr) = run_admin(&h, dir.path(), &["atproto", "resync", "alice"]).await;
+    assert!(ok, "resync alice failed: {stderr}");
+    assert_eq!(stdout.trim(), "alice\t1 written\t0 unchanged\t0 removed");
+
+    let (ok, stdout, stderr) = run_admin(&h, dir.path(), &["atproto", "resync", "--all"]).await;
+    assert!(ok, "resync --all failed: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "alice\t0 written\t1 unchanged\t0 removed",
+        "idempotent"
+    );
+
+    for (args, says) in [
+        (
+            &["atproto", "resync", "nobody"][..],
+            "no such member: nobody",
+        ),
+        (&["atproto"][..], "usage: brolly-admin atproto resync"),
+    ] {
+        let (ok, _, stderr) = run_admin(&h, dir.path(), args).await;
+        assert!(!ok && stderr.contains(says), "{args:?}: {stderr}");
+    }
+
+    let stores = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+    let stored = brolly_atproto::ingest::read(
+        &stores.pod(user_id).unwrap().read_store(),
+        &resource("app.bsky.feed.post", &rkey),
+    );
+    assert_eq!(stored.unwrap()["text"], "from the repo");
+}

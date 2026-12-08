@@ -21,6 +21,7 @@ pub mod plc;
 pub mod preferences;
 pub mod record;
 pub mod repo;
+pub mod resync;
 pub mod service_auth;
 pub mod state;
 pub mod tid;
