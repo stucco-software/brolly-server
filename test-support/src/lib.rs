@@ -14,46 +14,122 @@
 
 pub mod atproto;
 
-use sqlx::PgPool;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use sqlx::{Connection, PgConnection, PgPool};
 use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
+use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
-/// A throwaway Postgres instance plus a connected pool.
+/// A throwaway database plus a connected pool.
 ///
-/// The container is torn down when this value is dropped, so bind it to a
-/// variable that lives as long as the test.
+/// Every test gets a database of its own, created fresh and empty, so tests
+/// stay as isolated as they were when each had its own container. The
+/// databases live in **one Postgres container per test binary**: starting a
+/// container per test cost most of the suite's wall time and was the likely
+/// source of the `PoolTimedOut` flakes (a pool racing a server still
+/// booting).
 pub struct TestDb {
-    _container: ContainerAsync<Postgres>,
     /// The connection URL — a second pool opened on it is the test stand-in
     /// for a second process (1, G).
     pub url: String,
     pub pool: PgPool,
 }
 
-/// Start a Postgres container and connect to it.
+/// The binary's one Postgres server.
+struct Server {
+    port: u16,
+}
+
+static SERVER: OnceLock<Server> = OnceLock::new();
+
+/// Names each test database; unique within the binary, which is all a
+/// per-binary container needs.
+static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+
+/// Start the binary's Postgres, once.
+///
+/// Started on its own thread and runtime: each `#[tokio::test]` has its own
+/// runtime, and the container must not belong to whichever test asked first.
+/// Concurrent first callers wait on the `OnceLock`.
+fn server() -> &'static Server {
+    SERVER.get_or_init(|| {
+        std::thread::spawn(start)
+            .join()
+            .expect("the thread starting postgres panicked")
+    })
+}
+
+fn start() -> Server {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime to start postgres on");
+    runtime.block_on(async {
+        let container = Postgres::default()
+            // The module's own `-c fsync=off`, and room for every test in
+            // the binary running at once, each with its own pool.
+            .with_cmd(["-c", "fsync=off", "-c", "max_connections=1000"])
+            .start()
+            .await
+            .expect("start postgres container (is the Docker daemon running?)");
+        let port = container
+            .get_host_port_ipv4(5432)
+            .await
+            .expect("map postgres port");
+        remove_when_this_process_exits(container.id());
+        // The container outlives every test in the binary, and a static is
+        // never dropped, so its `Drop` could not remove it anyway; the
+        // reaper below does.
+        std::mem::forget(container);
+        Server { port }
+    })
+}
+
+/// Remove the container (and its anonymous data volume) once this test
+/// binary has exited — however it exits, a crash or a kill included.
+///
+/// A detached shell polls this process and runs `docker rm -f -v` when it is
+/// gone. It needs `sh` and the `docker` CLI, with the same `DOCKER_HOST` the
+/// tests use (it inherits the environment). If either is missing the
+/// container is left behind, labelled by its image, `postgres:11-alpine`.
+fn remove_when_this_process_exits(id: &str) {
+    let script = format!(
+        "while kill -0 {pid} 2>/dev/null; do sleep 1; done; docker rm -f -v {id} >/dev/null 2>&1",
+        pid = std::process::id(),
+    );
+    // Best effort: a missing reaper leaks a container, not a test result.
+    let _ = Command::new("sh")
+        .args(["-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// A fresh, empty database on the binary's Postgres, and a pool on it.
 ///
 /// Panics with an actionable message if Docker is unavailable — that is a
 /// broken environment, not a reason to skip the test.
 pub async fn postgres() -> TestDb {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container (is the Docker daemon running?)");
+    let port = server().port;
+    let base = format!("postgres://postgres:postgres@127.0.0.1:{port}");
+    let name = format!("test_{}", NEXT_DB.fetch_add(1, Ordering::Relaxed));
 
-    let port = container
-        .get_host_port_ipv4(5432)
+    let mut admin = PgConnection::connect(&format!("{base}/postgres"))
         .await
-        .expect("map postgres port");
+        .expect("connect to test postgres");
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut admin)
+        .await
+        .expect("create a test database");
+    let _ = admin.close().await;
 
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let url = format!("{base}/{name}");
     let pool = PgPool::connect(&url)
         .await
         .expect("connect to test postgres");
-
-    TestDb {
-        _container: container,
-        url,
-        pool,
-    }
+    TestDb { url, pool }
 }
