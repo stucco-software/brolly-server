@@ -361,6 +361,116 @@ pub async fn relationships(
     Json(relationships).into_response()
 }
 
+#[derive(Deserialize)]
+pub struct LookupQuery {
+    acct: String,
+}
+
+/// `GET /api/v1/accounts/lookup?acct=` — public, as Mastodon's is: the
+/// handle is already public through WebFinger. `name`, `@name` or
+/// `name@{base_domain}` finds a local active member; a remote handle is a
+/// 404 until the instance federates.
+pub async fn lookup_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LookupQuery>,
+) -> Response {
+    if wrong_host(&state, &headers) {
+        return not_found();
+    }
+    let acct = q.acct.trim_start_matches('@');
+    let username = match acct.split_once('@') {
+        Some((name, host)) if host.eq_ignore_ascii_case(&state.base_domain) => name,
+        Some(_) => return not_found(),
+        None => acct,
+    };
+    match db::find_by_username(&state.pool, username).await {
+        Ok(Some(user)) if user.is_active() => Json(translate::account(
+            &author_for(&state, &user).await,
+            &state.base_domain,
+        ))
+        .into_response(),
+        _ => not_found(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListQuery {
+    limit: Option<usize>,
+    max_id: Option<usize>,
+}
+
+/// Default and maximum page sizes for the follow lists, matching Mastodon's.
+const LIST_DEFAULT: usize = 40;
+const LIST_MAX: usize = 80;
+
+/// `GET /api/v1/accounts/{id}/followers` and `/following` — public, as the
+/// actor's collections are. Newest first; `max_id` is an offset into that
+/// list, opaque to clients, which follow the `Link` header's `next`.
+async fn follow_list(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+    q: ListQuery,
+    role: Role,
+    list: &str,
+) -> Response {
+    if wrong_host(state, headers) {
+        return not_found();
+    }
+    let Some(uuid) = translate::account_id_to_uuid(id) else {
+        return not_found();
+    };
+    let user = match db::find_by_id(&state.pool, uuid).await {
+        Ok(Some(user)) if user.is_active() => user,
+        _ => return not_found(),
+    };
+    let Ok(pod) = state.stores.pod(user.id) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
+    };
+    let me = webid::actor(&user.username, &state.base_domain);
+    // Bound before the loop, so no read of the pod is held across its awaits.
+    let all = follows::edges(&pod.read_store(), &me, role);
+    let limit = q.limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX);
+    let start = q.max_id.unwrap_or(0).min(all.len());
+    let mut accounts = Vec::new();
+    for edge in all.iter().skip(start).take(limit) {
+        if let Some(author) = local_author(state, &edge.actor).await {
+            accounts.push(translate::account(&author, &state.base_domain));
+        }
+    }
+    let mut response = Json(accounts).into_response();
+    let next = start + limit;
+    if next < all.len() {
+        let link = format!(
+            "<https://{}/api/v1/accounts/{id}/{list}?limit={limit}&max_id={next}>; rel=\"next\"",
+            state.base_domain
+        );
+        if let Ok(value) = header::HeaderValue::from_str(&link) {
+            response.headers_mut().insert(header::LINK, value);
+        }
+    }
+    response
+}
+
+pub async fn account_followers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    follow_list(&state, &headers, &id, q, Role::Follower, "followers").await
+}
+
+pub async fn account_following(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    follow_list(&state, &headers, &id, q, Role::Following, "following").await
+}
+
 /// `POST /api/v1/accounts/{id}/follow` — publish a Follow from the viewer's
 /// outbox, through the one delivery path. Following someone you already
 /// follow, or have asked to, sends nothing new.
@@ -1536,7 +1646,10 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
             get(verify_credentials),
         )
         .route("/api/v1/accounts/relationships", get(relationships))
+        .route("/api/v1/accounts/lookup", get(lookup_account))
         .route("/api/v1/accounts/{id}", get(account))
+        .route("/api/v1/accounts/{id}/followers", get(account_followers))
+        .route("/api/v1/accounts/{id}/following", get(account_following))
         .route("/api/v1/accounts/{id}/follow", post(follow_account))
         .route("/api/v1/accounts/{id}/unfollow", post(unfollow_account))
         .route("/api/v1/timelines/home", get(home_timeline))

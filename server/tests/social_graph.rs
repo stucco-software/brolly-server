@@ -1246,3 +1246,80 @@ async fn unfollowing_a_legacy_follow_drops_both_sides() {
     assert!(!has(&h, "bob", Role::Following, "alice"));
     assert!(!has(&h, "alice", Role::Follower, "bob"));
 }
+
+/// A GET on the apex with no credential.
+async fn get_public(h: &Harness, path: &str) -> (StatusCode, Value, axum::http::HeaderMap) {
+    h.send(
+        Request::builder()
+            .method("GET")
+            .uri(path)
+            .header(header::HOST, BASE)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn lookup_finds_a_member_by_handle() {
+    let h = harness().await;
+    for acct in ["alice", "@alice", &format!("alice@{BASE}")] {
+        let (status, body, _) =
+            get_public(&h, &format!("/api/v1/accounts/lookup?acct={acct}")).await;
+        assert_eq!(status, StatusCode::OK, "{acct}");
+        assert_eq!(body["id"], h.account_id("alice"));
+    }
+    let (status, _, _) =
+        get_public(&h, "/api/v1/accounts/lookup?acct=alice@elsewhere.example").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "remote accounts wait for federation"
+    );
+    let (status, _, _) = get_public(&h, "/api/v1/accounts/lookup?acct=nobody").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // `lookup` is a literal segment, so it wins over `{id}` and is never read
+    // as an account id.
+    let (status, body, _) = get_public(&h, "/api/v1/accounts/lookup?acct=bob").await;
+    assert_eq!(
+        (status, body["username"].clone()),
+        (StatusCode::OK, json!("bob"))
+    );
+}
+
+#[tokio::test]
+async fn follower_lists_are_newest_first_and_paged() {
+    let h = harness().await;
+    follow(&h, "bob", "alice").await;
+    follow(&h, "mallory", "alice").await;
+    let (status, body, headers) = get_public(
+        &h,
+        &format!(
+            "/api/v1/accounts/{}/followers?limit=1",
+            h.account_id("alice")
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    assert_eq!(body[0]["username"], "mallory");
+    let next = headers[header::LINK].to_str().unwrap();
+    assert!(next.contains("rel=\"next\""), "{next}");
+    let path = next.split('<').nth(1).unwrap().split('>').next().unwrap();
+    let path = path.trim_start_matches(&format!("https://{BASE}"));
+    let (_, body, headers) = get_public(&h, path).await;
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    assert_eq!(body[0]["username"], "bob");
+    assert!(
+        headers.get(header::LINK).is_none(),
+        "the last page has no next"
+    );
+
+    let (_, body, _) = get_public(
+        &h,
+        &format!("/api/v1/accounts/{}/following", h.account_id("bob")),
+    )
+    .await;
+    assert_eq!(body[0]["username"], "alice");
+}
