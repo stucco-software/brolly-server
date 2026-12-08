@@ -1365,6 +1365,34 @@ async fn prompt_none_combined_with_another_value_is_refused_before_any_redirect(
 }
 
 #[tokio::test]
+async fn a_login_hint_rides_along_to_the_login_page_beside_next() {
+    let harness = harness().await;
+    let client_id = register(&harness).await;
+    let (_, challenge) = pkce();
+
+    let target = authorize_url(&client_id, &challenge);
+    let reply = get(&harness, &format!("{target}&login_hint=alice"), None).await;
+
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    let params = reply.redirect_params();
+    assert_eq!(params.get("login_hint").map(String::as_str), Some("alice"));
+    // `next` is the request as it arrived minus the hint: the hint is the
+    // login form's business, not the resumed request's.
+    assert_eq!(params.get("next"), Some(&target));
+}
+
+#[tokio::test]
+async fn no_login_hint_means_no_login_hint_parameter() {
+    let harness = harness().await;
+    let client_id = register(&harness).await;
+    let (_, challenge) = pkce();
+
+    let reply = get(&harness, &authorize_url(&client_id, &challenge), None).await;
+
+    assert!(!reply.redirect_params().contains_key("login_hint"));
+}
+
+#[tokio::test]
 async fn prompt_login_forces_the_login_page_even_with_a_session() {
     let harness = harness().await;
     let client_id = register(&harness).await;

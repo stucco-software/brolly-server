@@ -237,20 +237,21 @@ pub struct AuthorizeParams {
     /// value — or none at all — is today's behaviour.
     prompt: Option<String>,
     /// OIDC `login_hint`: the client's guess at who is logging in. Used only to
-    /// prefill the login form's username (relayed as `?username=`, which
+    /// prefill the login form's username (relayed as `?login_hint=`, which
     /// `/login` validates before echoing). Deliberately absent from
     /// `authorize_target`: the post-login re-entry has a session already.
     login_hint: Option<String>,
 }
 
-/// The no-session redirect to `/login`. A `login_hint` rides along as
-/// `username` — raw, because `/login` is the one place that validates it
-/// before rendering, so there is a single gate rather than two that can drift.
+/// The no-session redirect to `/login`. A `login_hint` rides along beside
+/// `next`, not inside it — raw, because `/login` is the one place that
+/// validates it before rendering, so there is a single gate rather than two
+/// that can drift.
 fn login_redirect(next: &str, login_hint: Option<&str>) -> String {
     let mut query = form_urlencoded::Serializer::new(String::new());
     query.append_pair("next", next);
     if let Some(hint) = login_hint {
-        query.append_pair("username", hint);
+        query.append_pair("login_hint", hint);
     }
     format!("/login?{}", query.finish())
 }
@@ -1219,14 +1220,14 @@ mod tests {
     }
 
     #[test]
-    fn a_login_hint_becomes_a_username_on_the_login_redirect() {
+    fn a_login_hint_rides_beside_next_on_the_login_redirect() {
         let with = login_redirect("/oauth/solid/authorize?a=b", Some("al ice&x"));
         assert_eq!(
             with,
-            "/login?next=%2Foauth%2Fsolid%2Fauthorize%3Fa%3Db&username=al+ice%26x"
+            "/login?next=%2Foauth%2Fsolid%2Fauthorize%3Fa%3Db&login_hint=al+ice%26x"
         );
-        // No hint, no `username` pair — not an empty one.
-        assert!(!login_redirect("/x", None).contains("username"));
+        // No hint, no `login_hint` pair — not an empty one.
+        assert!(!login_redirect("/x", None).contains("login_hint"));
     }
 
     #[test]

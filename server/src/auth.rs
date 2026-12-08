@@ -216,9 +216,31 @@ fn register_page<'a>(
 #[derive(Deserialize, Default)]
 pub struct Next {
     next: Option<String>,
-    /// A username to prefill, from a Solid-OIDC `login_hint` relayed by the
-    /// authorize redirect. Untrusted until `validate_username` passes.
+    /// A username to prefill, for links that name the account they expect
+    /// (`/login?username=alice`). Only ever a prefill — see `usable_hint`.
     username: Option<String>,
+    /// The OIDC `login_hint` an authorize request carried here: the username
+    /// the client expects to see logged in. Only ever a prefill — see
+    /// `usable_hint`. `username` wins when both are present.
+    login_hint: Option<String>,
+}
+
+/// A `username` or `login_hint` worth putting in the username box, or nothing.
+///
+/// The hint is attacker-suppliable (anyone can craft the link) and lands in
+/// an input's `value`, so it is held to the username rules rather than
+/// trusted: trimmed and lowercased the way the login lookup normalises a
+/// typed name, then it must pass `validate_username`. Anything else — an
+/// email, a WebID, a handle with dots — is dropped rather than refused: the
+/// hint is a courtesy, and a visitor with an odd one still gets a working,
+/// empty form. The ATProto path has to *enforce* its hint; this one only
+/// suggests.
+fn usable_hint(hint: Option<&str>) -> String {
+    let hint = hint.unwrap_or("").trim().to_lowercase();
+    match validate_username(&hint) {
+        Ok(()) => hint,
+        Err(_) => String::new(),
+    }
 }
 
 /// `GET /login`
@@ -235,16 +257,12 @@ pub async fn login_form(
         return Redirect::to("/account").into_response();
     }
     let action = login_action(query.next.as_deref());
-    // The prefill is a convenience, never a reflection primitive: only a value
-    // that is already a well-formed username is echoed into the page, so
-    // anything else (markup, overlong junk, `xn--` lookalikes) renders as the
-    // plain empty form, exactly as if no hint had been sent.
-    let username = query
-        .username
-        .as_deref()
-        .filter(|u| validate_username(u).is_ok())
-        .unwrap_or("");
-    render(&login_page(&state, None, username, &action))
+    render(&login_page(
+        &state,
+        None,
+        &usable_hint(query.username.as_deref().or(query.login_hint.as_deref())),
+        &action,
+    ))
 }
 
 /// `GET /` on the apex.

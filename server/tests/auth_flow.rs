@@ -943,6 +943,49 @@ async fn logout_clears_a_host_prefixed_cookie_the_browser_will_honour() {
     assert!(!removal.contains("Domain="), "{removal}");
 }
 
+/// A Solid-OIDC `login_hint` prefills the username box; the form is
+/// otherwise the one it always was.
+#[tokio::test]
+async fn a_login_hint_prefills_the_username() {
+    let (_db, _dir, router) = harness().await;
+    let (status, body) = get(&router, "/login?login_hint=alice").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains(r#"value="alice""#), "{body}");
+    // A hint is typed-name material: case and padding are normalised.
+    let (_, body) = get(&router, "/login?login_hint=%20Alice-2%20").await;
+    assert!(body.contains(r#"value="alice-2""#));
+    // And the form still posts to the same place.
+    assert!(body.contains(r#"action="/login""#));
+}
+
+#[tokio::test]
+async fn an_invalid_login_hint_is_dropped_not_refused() {
+    let (_db, _dir, router) = harness().await;
+    for hint in [
+        "a",
+        "-alice",
+        "alice%40example.com",
+        "https%3A%2F%2Falice.example%2Fprofile%23me",
+        "%22%3E%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+        "xn--pple-43d",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        let (status, body) = get(&router, &format!("/login?login_hint={hint}")).await;
+        assert_eq!(status, StatusCode::OK, "{hint}");
+        assert!(body.contains(r#"name="username""#), "{hint}");
+        assert!(body.contains(r#"value="""#), "{hint} should leave it empty");
+        assert!(!body.contains("<script>alert"), "{hint}");
+    }
+}
+
+#[tokio::test]
+async fn no_login_hint_leaves_the_username_empty() {
+    let (_db, _dir, router) = harness().await;
+    let (_, body) = get(&router, "/login").await;
+    assert!(body.contains(r#"value="""#));
+}
+
 /// The old name authenticates nothing: a cookie minted on a member host
 /// before `0a465e0`, or one tossed by a member page, is inert (ADR 0018).
 #[tokio::test]
