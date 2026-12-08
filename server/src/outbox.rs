@@ -14,7 +14,7 @@
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use brolly_activitypub::follows::{self, Role};
+use brolly_activitypub::follows;
 use brolly_activitypub::processor::{self, ProcessError};
 use brolly_domain::vocab;
 use brolly_identity::db::{self, User};
@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::auth::session_user;
+use crate::follow_lifecycle;
 
 /// Wrap a bare object in the `Create` that publishes it.
 ///
@@ -91,8 +92,8 @@ fn as_activity(body: &Value, actor: &str, base: &str, now: &str) -> Value {
 }
 
 /// [`as_activity`], stamped now, for the server's own activities: the answer
-/// to a follow request that `mastodon_api` publishes on approval (BR2).
-pub(crate) fn as_activity_pub(body: &Value, actor: &str, base: &str) -> Value {
+/// to a follow request (BR2), at once or on approval.
+pub(crate) fn as_activity_now(body: &Value, actor: &str, base: &str) -> Value {
     as_activity(body, actor, base, &now())
 }
 
@@ -353,6 +354,10 @@ pub async fn deliver(
     // media is the quiet version, and so is a deleted post whose public
     // media outlive it.
     //
+    // The follower's side of a Follow or its Undo is written here too
+    // (`follow_lifecycle::on_sent`), so it commits or rolls back with the
+    // activity that makes it.
+    //
     // `Pod::write` is synchronous, so this write is closed before the recipient
     // loop's first `.await`, and no member's delivery waits on the author's
     // lock.
@@ -376,55 +381,14 @@ pub async fn deliver(
             brolly_activitypub::inbox::deliver(w, &author_outbox, activity, &received)
                 .map(|_| ())
                 .map_err(rollback)?;
-            grant_access(w, activity, &author.username, &state.base_domain)
+            grant_access(w, activity, &author.username, &state.base_domain)?;
+            follow_lifecycle::on_sent(w, actor, activity)
         }
     });
     if let Err(e) = stored {
         let what = if deleting { "removing" } else { "storing" };
         tracing::error!(error = %e, "{what} the author's copy failed");
         return Err(DeliverError::Failed);
-    }
-
-    // A Follow is also a relationship, not only a notification. Its own write:
-    // best effort, and folding it in would let its failure roll back the post.
-    // It is a request until the followee's Accept arrives (BR2), at once from
-    // an unlocked account or on approval from a locked one; only then does the
-    // author's side become a follow (`deliver_locally`).
-    if activity["type"] == "Follow"
-        && let Some(target) = activity["object"].as_str()
-    {
-        let _ = author_pod.write(|w| {
-            follows::put(
-                w,
-                actor,
-                Role::Requested,
-                target,
-                &edge_now(),
-                activity["id"].as_str(),
-            )
-        });
-    }
-
-    // An Undo of the author's own Follow ends their side of it, whether it
-    // was still a request or already a follow (BR2 (4)). The Follow is read
-    // from the author's own copy, so only the follower who sent it can undo
-    // it.
-    if activity["type"] == "Undo"
-        && let Some(follow) = activity["object"].as_str()
-    {
-        let _ = author_pod.write(|w| {
-            let Some(sent) = brolly_store::collection::read_record(&*w, follow) else {
-                return Ok(());
-            };
-            if sent["type"] != "Follow" || sent["actor"] != actor {
-                return Ok(());
-            }
-            let Some(followee) = sent["object"].as_str() else {
-                return Ok(());
-            };
-            follows::drop(w, actor, Role::Following, followee)?;
-            follows::drop(w, actor, Role::Requested, followee)
-        });
     }
 
     // Bound before the loop, so no read of the pod is held across its awaits.
@@ -438,7 +402,7 @@ pub async fn deliver(
             tracing::debug!(%inbox, "remote delivery suppressed; federation is off");
             continue;
         }
-        deliver_locally(state, &inbox, actor, activity, &received).await;
+        deliver_locally(state, &inbox, activity, &received).await;
     }
 
     // The instance is a recipient like any other (D4), and its processor writes
@@ -650,12 +614,9 @@ fn recipients(
     // object would send it back to the author.
     if activity["type"] == "Undo"
         && let Some(follow) = activity["object"].as_str()
-        && let Some(sent) = brolly_store::collection::read_record(author_pod, follow)
-        && sent["type"] == "Follow"
-        && sent["actor"] == actor
-        && let Some(followee) = sent["object"].as_str()
+        && let Some(followee) = follow_lifecycle::sent_follow(author_pod, follow, actor)
     {
-        return inbox_of_actor_or_note(state, followee)
+        return inbox_of_actor_or_note(state, &followee)
             .into_iter()
             .collect();
     }
@@ -695,13 +656,7 @@ fn inbox_of_actor_or_note(state: &AppState, target: &str) -> Option<String> {
 }
 
 /// Hand an activity to a local recipient, in process.
-async fn deliver_locally(
-    state: &AppState,
-    inbox: &str,
-    _actor: &str,
-    activity: &Value,
-    received: &str,
-) {
+async fn deliver_locally(state: &AppState, inbox: &str, activity: &Value, received: &str) {
     let Ok(url) = url::Url::parse(inbox) else {
         return;
     };
@@ -722,50 +677,9 @@ async fn deliver_locally(
     };
 
     // A Follow arriving establishes the relationship in the recipient's pod,
-    // which is what delivery reads to resolve recipients next time — *unless*
-    // the account is locked, in which case it waits for approval instead.
-    //
-    // This is the whole of what "locked" means, and the predecessor recorded
-    // the follow unconditionally, so the flag did nothing. It did nothing
-    // invisibly, too: the profile still rendered the lock.
-    //
-    // FEDERATION: this writes before `processor::process_member` applies its
-    // origin check (stage 0, A1). That is only safe while every activity here
-    // came through `outbox::deliver` with an actor the server set. Revisit when
-    // federation is enabled (ADR 0016): an inbound Follow's `actor` must be
-    // verified before it is recorded as a follower.
-    //
-    // Only the member the Follow names records it. A Follow also reaches the
-    // author's followers (`recipients`), and each of them used to record it in
-    // their own pod, under the followee's graph.
-    let me = webid::actor(&user.username, &state.base_domain);
-    let mut accepted_at_once = false;
-    if activity["type"] == "Follow"
-        && let Some(target) = activity["object"].as_str()
-        && let Some(follower) = activity["actor"].as_str()
-        && target == me
-    {
-        let webid = webid::webid(&user.username, &state.base_domain);
-        let document = webid::profile_document(&user.username, &state.base_domain);
-        // The lock is read in the same write that records the follow, so the
-        // two can't disagree.
-        let _ = pod.write(|w| {
-            let role = if brolly_solid::profile::read(&*w, &webid, &document).locked {
-                Role::Pending
-            } else {
-                accepted_at_once = true;
-                Role::Follower
-            };
-            follows::put(
-                w,
-                target,
-                role,
-                follower,
-                &edge_now(),
-                activity["id"].as_str(),
-            )
-        });
-    }
+    // which is what delivery reads to resolve recipients next time: a
+    // follower, or a request waiting on approval when the account is locked.
+    let accept_now = follow_lifecycle::on_follow(&pod, &user, &state.base_domain, activity);
 
     // A refusal isn't a failure: the activity named a graph its actor doesn't
     // own. Delivery to every other recipient carries on either way.
@@ -786,76 +700,12 @@ async fn deliver_locally(
         Err(e) => tracing::error!(error = %e, %inbox, "local delivery failed"),
     }
 
-    // An unlocked account answers a Follow at once (BR2 (2)). The answer is a
-    // real Accept, published from the followee's outbox, so it reaches the
-    // follower the way every other activity does, and the follower's side
-    // (below) only ever changes on an Accept. It goes out after the Follow is
-    // in the followee's inbox. Delivery is recursive here, so it is boxed.
-    if accepted_at_once && let Some(follow) = activity["id"].as_str() {
-        let base = format!("https://{}.{}", user.username, state.base_domain);
-        let accept = as_activity(
-            &json!({"type": "Accept", "object": follow}),
-            &me,
-            &base,
-            &now(),
-        );
-        if let Err(e) = Box::pin(deliver(state, &user, &me, &accept)).await {
-            tracing::error!(error = ?e, "the automatic Accept failed");
-        }
+    // The Accept goes out after the Follow is in the followee's inbox.
+    if let Some(follow) = accept_now {
+        follow_lifecycle::accept_at_once(state, &user, &follow).await;
     }
-
-    // An answer arriving at the follower names the Follow by id. Only a Follow
-    // this member sent, to the answer's actor, counts: anything else would let
-    // anyone make this member follow them.
-    if let Some(kind @ ("Accept" | "Reject")) = activity["type"].as_str()
-        && let Some(follow) = activity["object"].as_str()
-        && let Some(answerer) = activity["actor"].as_str()
-    {
-        let _ = pod.write(|w| {
-            let ours = brolly_store::collection::read_record(&*w, follow).is_some_and(|sent| {
-                sent["type"] == "Follow"
-                    && sent["actor"] == me.as_str()
-                    && sent["object"] == answerer
-            });
-            if !ours {
-                return Ok(());
-            }
-            let requested = follows::edge(&*w, &me, Role::Requested, answerer);
-            follows::drop(w, &me, Role::Requested, answerer)?;
-            if kind == "Accept" {
-                let via = requested.and_then(|e| e.via);
-                follows::put(
-                    w,
-                    &me,
-                    Role::Following,
-                    answerer,
-                    &edge_now(),
-                    via.as_deref().or(Some(follow)),
-                )?;
-            }
-            Ok(())
-        });
-    }
-
-    // An Undo arriving at the followee ends their side (BR2 (5)): the follower
-    // edge, or the request still waiting. The Follow is read from this
-    // member's own inbox, and counts only if the undoer sent it, to them.
-    if activity["type"] == "Undo"
-        && let Some(follow) = activity["object"].as_str()
-        && let Some(undoer) = activity["actor"].as_str()
-    {
-        let _ = pod.write(|w| {
-            let received = brolly_store::collection::read_record(&*w, follow);
-            let theirs = received.is_some_and(|f| {
-                f["type"] == "Follow" && f["actor"] == undoer && f["object"] == me.as_str()
-            });
-            if !theirs {
-                return Ok(());
-            }
-            follows::drop(w, &me, Role::Follower, undoer)?;
-            follows::drop(w, &me, Role::Pending, undoer)
-        });
-    }
+    follow_lifecycle::on_answer(&pod, &user, &state.base_domain, activity);
+    follow_lifecycle::on_undo(&pod, &user, &state.base_domain, activity);
 }
 
 fn server_error() -> Response {

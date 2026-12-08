@@ -25,6 +25,7 @@ pub mod atproto_oauth;
 pub mod auth;
 pub mod client_metadata;
 pub mod consent;
+mod follow_lifecycle;
 pub mod internal_api;
 pub mod mastodon_api;
 pub mod mastodon_oauth;

@@ -905,10 +905,136 @@ async fn an_undo_reaches_the_followee_even_when_they_do_not_follow_back() {
 
 #[tokio::test]
 async fn nobody_can_undo_someone_elses_follow() {
+    // Mallory forges bob's Undo, delivered as the server would. Alice follows
+    // mallory, so it reaches alice as well as bob. Each side drops only the
+    // Undo's own actor's edges, so bob's follow is safe either way; what
+    // alice's check of whose Follow it is keeps is mallory's own follow of
+    // her, which this Undo doesn't name.
     let h = harness().await;
+    follow(&h, "alice", "mallory").await;
+    follow(&h, "mallory", "alice").await;
     let id = follow(&h, "bob", "alice").await;
-    h.publish_solid("mallory", "mallory", &json!({"type": "Undo", "object": id}))
-        .await;
+    let undo = json!({
+        "type": "Undo",
+        "id": format!("https://mallory.{BASE}/~/activities/{}", Uuid::new_v4()),
+        "actor": actor("mallory"),
+        "object": id,
+    });
+    let mallory = h.user("mallory").await;
+    brolly_server::outbox::deliver(&h.state, &mallory, &actor("mallory"), &undo)
+        .await
+        .unwrap();
+    let undos = brolly_activitypub::inbox::timeline(
+        &h.pod("alice").read_store(),
+        &inbox_of("alice"),
+        &["Undo"],
+        10,
+        None,
+    );
+    assert_eq!(undos.len(), 1, "the forged Undo should have reached alice");
+    assert!(has(&h, "alice", Role::Follower, "mallory"));
     assert!(has(&h, "alice", Role::Follower, "bob"));
     assert!(has(&h, "bob", Role::Following, "alice"));
+}
+
+// --- BR2: late answers, re-sends ----------------------------------------------
+
+/// An answer from `from`, naming `follow`, delivered as the server would.
+async fn answer(h: &Harness, from: &str, kind: &str, follow: &str) {
+    let activity = json!({
+        "type": kind,
+        "id": format!("https://{from}.{BASE}/~/activities/{}", Uuid::new_v4()),
+        "actor": actor(from),
+        "object": follow,
+    });
+    let user = h.user(from).await;
+    brolly_server::outbox::deliver(&h.state, &user, &actor(from), &activity)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_accept_from_someone_else_changes_nothing() {
+    // Bob's Follow is real, but it went to alice: mallory can't accept it.
+    let h = harness().await;
+    h.set_locked("alice", true);
+    let id = follow(&h, "bob", "alice").await;
+    answer(&h, "mallory", "Accept", &id).await;
+    assert!(!has(&h, "bob", Role::Following, "mallory"));
+    assert!(!has(&h, "bob", Role::Following, "alice"));
+    assert!(has(&h, "bob", Role::Requested, "alice"));
+}
+
+#[tokio::test]
+async fn an_accept_after_an_undo_does_not_restore_the_follow() {
+    let h = harness().await;
+    let id = follow(&h, "bob", "alice").await;
+    h.publish_solid("bob", "bob", &json!({"type": "Undo", "object": id}))
+        .await;
+    answer(&h, "alice", "Accept", &id).await;
+    assert!(!has(&h, "bob", Role::Following, "alice"));
+}
+
+#[tokio::test]
+async fn a_late_accept_of_an_earlier_follow_is_ignored() {
+    // Bob asked twice; alice holds the second request. An Accept of the
+    // first must not make bob following while alice still holds him pending.
+    let h = harness().await;
+    h.set_locked("alice", true);
+    let first = follow(&h, "bob", "alice").await;
+    follow(&h, "bob", "alice").await;
+    answer(&h, "alice", "Accept", &first).await;
+    assert!(!has(&h, "bob", Role::Following, "alice"));
+    assert!(has(&h, "bob", Role::Requested, "alice"));
+}
+
+/// After bob, already following alice, sends another Follow: one follow on
+/// each side, and nothing left waiting.
+fn assert_one_follow(h: &Harness) {
+    let followers = follows::edges(
+        &h.pod("alice").read_store(),
+        &actor("alice"),
+        Role::Follower,
+    );
+    assert_eq!(followers.len(), 1, "{followers:?}");
+    assert!(!has(h, "alice", Role::Pending, "bob"));
+    assert!(has(h, "bob", Role::Following, "alice"));
+    assert!(!has(h, "bob", Role::Requested, "alice"));
+}
+
+#[tokio::test]
+async fn a_follow_sent_again_while_following_stays_one_follow() {
+    let h = harness().await;
+    follow(&h, "bob", "alice").await;
+    follow(&h, "bob", "alice").await;
+    assert_one_follow(&h);
+}
+
+#[tokio::test]
+async fn a_follow_sent_again_to_a_locked_account_already_followed_is_accepted_at_once() {
+    let h = harness().await;
+    h.set_locked("alice", true);
+    follow(&h, "bob", "alice").await;
+    let (status, body, _) = h
+        .api(
+            "POST",
+            &format!("/api/v1/follow_requests/{}/authorize", h.account_id("bob")),
+            "alice",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    follow(&h, "bob", "alice").await;
+    assert_one_follow(&h);
+}
+
+#[tokio::test]
+async fn a_reject_after_the_accept_leaves_the_follow_intact() {
+    // A Reject answers a request. Once the follow is accepted there is no
+    // request left to answer, so a late one changes nothing on either side.
+    let h = harness().await;
+    let id = follow(&h, "bob", "alice").await;
+    answer(&h, "alice", "Reject", &id).await;
+    assert!(has(&h, "bob", Role::Following, "alice"));
+    assert!(has(&h, "alice", Role::Follower, "bob"));
 }

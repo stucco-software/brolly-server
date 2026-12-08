@@ -114,7 +114,7 @@ pub fn put(
     since: &str,
     via: Option<&str>,
 ) -> Result<(), StoreError> {
-    drop(w, owner, role, other)?;
+    remove(w, owner, role, other)?;
     let graph = GraphName::NamedNode(graph_for(owner));
     let them = NamedOrBlankNode::NamedNode(iri(other));
     let mut quads = vec![
@@ -146,7 +146,12 @@ pub fn put(
 ///
 /// Each side of a follow lives in its own member's pod, so each is dropped
 /// there, by whoever holds it: there is no call that drops both.
-pub fn drop(w: &mut PodWrite<'_>, owner: &str, role: Role, other: &str) -> Result<(), StoreError> {
+pub fn remove(
+    w: &mut PodWrite<'_>,
+    owner: &str,
+    role: Role,
+    other: &str,
+) -> Result<(), StoreError> {
     let graph = graph_for(owner);
     let them = NamedOrBlankNode::NamedNode(iri(other));
     let mut doomed: Vec<Quad> = vec![Quad::new(
@@ -374,8 +379,8 @@ mod tests {
             .write(|w| put(w, ALICE, Role::Pending, BOB, T1, Some(VIA)))
             .expect("put");
         store
-            .write(|w| drop(w, ALICE, Role::Pending, BOB))
-            .expect("drop");
+            .write(|w| remove(w, ALICE, Role::Pending, BOB))
+            .expect("remove");
         assert!(edge(&store.read_store(), ALICE, Role::Pending, BOB).is_none());
         assert!(pending(&store.read_store(), ALICE).is_empty());
         let left = store
@@ -416,8 +421,8 @@ mod tests {
             Some(T2)
         );
         store
-            .write(|w| drop(w, ALICE, Role::Following, BOB))
-            .expect("drop");
+            .write(|w| remove(w, ALICE, Role::Following, BOB))
+            .expect("remove");
         assert!(edge(&store.read_store(), ALICE, Role::Follower, BOB).is_some());
     }
 

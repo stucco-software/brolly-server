@@ -1272,13 +1272,16 @@ async fn resolve_request(
     // Only a *pending* request can be resolved. Approving something nobody
     // asked for would manufacture a follower. The edge carries the request's
     // Follow, which the follower edge it becomes keeps.
-    let Some(pending) = follows::edge(&pod.read_store(), &actor, Role::Pending, &follower) else {
-        return not_found();
-    };
-    // Both halves in one write: a request left pending *and* followed shows
-    // up twice, and one that is neither has silently vanished.
+    //
+    // Read, dropped and (on approval) replaced in one write: a request left
+    // pending *and* followed shows up twice, one that is neither has silently
+    // vanished, and one withdrawn by an Undo between a read and the write
+    // must not come back as a follower.
     let outcome = pod.write(|w| {
-        follows::drop(w, &actor, Role::Pending, &follower)?;
+        let Some(pending) = follows::edge(&*w, &actor, Role::Pending, &follower) else {
+            return Ok(None);
+        };
+        follows::remove(w, &actor, Role::Pending, &follower)?;
         if approve {
             follows::put(
                 w,
@@ -1289,27 +1292,36 @@ async fn resolve_request(
                 pending.via.as_deref(),
             )?;
         }
-        Ok(())
+        Ok(Some(pending))
     });
-    if let Err(e) = outcome {
-        tracing::error!(error = %e, "resolving a follow request failed");
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
-    }
+    let pending = match outcome {
+        Ok(Some(pending)) => pending,
+        Ok(None) => return not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, "resolving a follow request failed");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
+        }
+    };
 
     // The follower learns the answer (BR2 (3)): an Accept or a Reject naming
     // the request's Follow, published from this member's outbox. Their side
     // changes only on its arrival.
-    if let Some(follow) = pending.via {
-        let answer = if approve { "Accept" } else { "Reject" };
-        let base = format!("https://{}.{}", user.username, state.base_domain);
-        let activity = crate::outbox::as_activity_pub(
-            &json!({"type": answer, "object": follow}),
-            &actor,
-            &base,
-        );
-        if let Err(e) = crate::outbox::deliver(state, &user, &actor, &activity).await {
-            tracing::error!(error = ?e, "delivering the {answer} failed");
+    let answer = if approve { "Accept" } else { "Reject" };
+    match pending.via {
+        Some(follow) => {
+            let base = format!("https://{}.{}", user.username, state.base_domain);
+            let activity = crate::outbox::as_activity_now(
+                &json!({"type": answer, "object": follow}),
+                &actor,
+                &base,
+            );
+            if let Err(e) = crate::outbox::deliver(state, &user, &actor, &activity).await {
+                tracing::error!(error = ?e, "delivering the {answer} failed");
+            }
         }
+        // A request recorded before edges named their Follow (BR5): there is
+        // nothing to name, so the follower is not told.
+        None => tracing::warn!(%follower, "no Follow to {answer}: the request predates BR5"),
     }
 
     Json(json!({
