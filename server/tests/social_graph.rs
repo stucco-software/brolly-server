@@ -1611,3 +1611,66 @@ async fn notifications_page_by_id() {
     let nearest = page("limit=1&min_id=0".into()).await;
     assert_eq!(nearest[0].1, "bob");
 }
+
+// --- BR6: export and CORS --------------------------------------------------------
+
+#[tokio::test]
+async fn the_export_carries_the_social_graph() {
+    let h = harness().await;
+    follow(&h, "bob", "alice").await;
+    let cookie = h.login("alice").await;
+    let (status, body, _) = h
+        .send(
+            Request::builder()
+                .method("GET")
+                .uri("/account/export")
+                .header(header::HOST, BASE)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = body.as_str().unwrap();
+    assert!(
+        body.contains(&format!("<{}#social>", actor("alice"))),
+        "the #social graph is missing: {body}"
+    );
+    assert!(
+        body.contains("https://brolly.id/ns#followerSince"),
+        "follow times are missing: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_browser_app_may_call_the_social_api() {
+    let h = harness().await;
+    let (_, _, headers) = h
+        .send(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/accounts/relationships")
+                .header(header::HOST, BASE)
+                .header(header::ORIGIN, "https://tasks.example")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(
+                    header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    "authorization, dpop",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        "https://tasks.example"
+    );
+    let allowed = headers[header::ACCESS_CONTROL_ALLOW_HEADERS]
+        .to_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        allowed.contains("dpop") && allowed.contains("authorization"),
+        "{allowed}"
+    );
+}
