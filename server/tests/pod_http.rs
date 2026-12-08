@@ -1825,6 +1825,55 @@ async fn a_self_asserted_storage_root_is_dropped_and_the_deployments_is_served()
     );
 }
 
+const ACTOR: &str = "https://alice.brolly.test/actor";
+
+/// BR4: the profile names the member's actor, the WebID half of the two-way
+/// link (the actor names the WebID). A deployment fact, served whatever the
+/// member stored.
+#[tokio::test]
+async fn the_profile_names_its_actor() {
+    let h = harness().await;
+    let (_, body, _) = get_accepting(&h, "/profile", "text/turtle").await;
+    assert!(body.contains(&format!("{FOAF}account")), "got: {body}");
+    assert!(body.contains(ACTOR), "got: {body}");
+}
+
+/// A member can't point their profile at someone else's actor: the slot is
+/// reserved, as `space:storage` is.
+#[tokio::test]
+async fn a_self_asserted_account_link_is_dropped_and_the_deployments_is_served() {
+    let h = harness().await;
+    let (status, text, _) = h
+        .send(
+            "PUT",
+            "/profile",
+            Some((
+                "text/turtle",
+                "<#me> <http://xmlns.com/foaf/0.1/account> <https://evil.example/actor> .",
+            )),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    let pod = h.stores.pod(h.user).unwrap();
+    assert!(!holds(
+        &pod,
+        &t(
+            PROFILE,
+            ME,
+            &format!("{FOAF}account"),
+            "https://evil.example/actor"
+        )
+    ));
+    let (_, body, _) = get_accepting(&h, "/profile", "text/turtle").await;
+    assert!(!body.contains("evil.example"), "got: {body}");
+    assert_eq!(
+        body.matches(&format!("{FOAF}account")).count(),
+        1,
+        "one account link, the deployment's: {body}"
+    );
+}
+
 /// The three settings links (H2), derived from the storage root like
 /// `space:storage` is and served unconditionally — SolidOS reads them off
 /// every profile, so a profile without them is a pod it can log into and do

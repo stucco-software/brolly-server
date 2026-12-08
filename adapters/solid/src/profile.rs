@@ -235,16 +235,23 @@ pub fn write(
 /// deployments, and a moved base domain moves the links with it. SolidOS
 /// reads these off every profile it is handed, so a profile without them is a
 /// pod it can log into and do nothing with.
+///
+/// Since BR4, a ninth: `foaf:account`, naming the member's ActivityPub actor.
+/// It is the profile half of BR4's two-way link (the actor names the WebID
+/// back), and a deployment fact like the issuer: derived from the base
+/// domain, and served whatever the member stored, so nobody can point their
+/// profile at someone else's actor.
 pub fn document(
     store: &impl PodRead,
     webid: &str,
     document: &str,
     storage_root: &str,
     issuer: &str,
+    actor: &str,
 ) -> Vec<Quad> {
     let graph = iri(document);
 
-    // Whatever the member has written, verbatim — except at the eight reserved
+    // Whatever the member has written, verbatim — except at the nine reserved
     // positions, which the projection derives below. Their stored copy is not
     // served beside the derived one: two values on a predicate whose readers
     // expect one.
@@ -259,16 +266,22 @@ pub fn document(
         .filter(|q| !at_reserved_position(q, webid, document))
         .collect();
 
-    quads.extend(reserved(webid, document, storage_root, issuer));
+    quads.extend(reserved(webid, document, storage_root, issuer, actor));
     quads
 }
 
 // --- writing over Solid (spec 6, H1) -----------------------------------------
 
-/// The eight positions the projection derives (spec 6, H1 and H2), as quads
-/// in the document's graph with the deployment's values.
-/// [`at_reserved_position`] decides what a write may not seat there.
-fn reserved(webid: &str, document: &str, storage_root: &str, issuer: &str) -> Vec<Quad> {
+/// The nine positions the projection derives (spec 6, H1 and H2, and BR4's
+/// account link), as quads in the document's graph with the deployment's
+/// values. [`at_reserved_position`] decides what a write may not seat there.
+fn reserved(
+    webid: &str,
+    document: &str,
+    storage_root: &str,
+    issuer: &str,
+    actor: &str,
+) -> Vec<Quad> {
     let graph = iri(document);
     let doc = NamedOrBlankNode::NamedNode(graph.clone());
     let me = NamedOrBlankNode::NamedNode(iri(webid));
@@ -323,16 +336,23 @@ fn reserved(webid: &str, document: &str, storage_root: &str, issuer: &str) -> Ve
             GraphName::NamedNode(graph.clone()),
         ),
         Quad::new(
-            me,
+            me.clone(),
             iri(vocab::SPACE_PREFERENCES_FILE),
             object(&preferences),
+            GraphName::NamedNode(graph.clone()),
+        ),
+        // The member's actor (BR4): the profile half of the two-way link.
+        Quad::new(
+            me,
+            iri(vocab::FOAF_ACCOUNT),
+            object(actor),
             GraphName::NamedNode(graph),
         ),
     ]
 }
 
-/// Does this quad sit at one of the eight reserved positions (spec 6, H1 and
-/// H2)?
+/// Does this quad sit at one of the nine reserved positions (spec 6, H1 and
+/// H2, and BR4)?
 ///
 /// Three are reserved as exact (subject, predicate, object) triples: the two
 /// `rdf:type` positions and `foaf:primaryTopic`. Never by predicate alone —
@@ -341,16 +361,17 @@ fn reserved(webid: &str, document: &str, storage_root: &str, issuer: &str) -> Ve
 /// `<#me> a schema:Person` and every other type a member asserts about
 /// themselves. The exact object is what leaves those their own.
 ///
-/// The other five are the deployment facts — `solid:oidcIssuer` and
-/// `space:storage` on `#me` from H1, and the three settings links from H2 —
-/// and they are reserved as whole (subject, predicate) slots: whatever object
+/// The other six are the deployment facts — `solid:oidcIssuer` and
+/// `space:storage` on `#me` from H1, the three settings links from H2, and
+/// `foaf:account` from BR4 — and they are reserved as whole (subject, predicate) slots: whatever object
 /// a member writes there is a self-assertion of a deployment fact, and the
 /// projection serves the deployment's value, so theirs is dropped whatever it
 /// says. A member writing `space:storage <https://elsewhere/>` must not be
 /// able to point every client that trusts the profile at storage we do not
 /// serve; a member writing `solid:publicTypeIndex <https://elsewhere/>` must
-/// not be able to point SolidOS at an index we do not host — the same
-/// precedent, carried forward.
+/// not be able to point SolidOS at an index we do not host; a member writing
+/// `foaf:account <https://elsewhere/actor>` must not be able to claim an actor
+/// that isn't theirs — the same precedent, carried forward.
 fn at_reserved_position(quad: &Quad, webid: &str, document: &str) -> bool {
     let doc = NamedOrBlankNode::NamedNode(iri(document));
     let me = NamedOrBlankNode::NamedNode(iri(webid));
@@ -367,7 +388,7 @@ fn at_reserved_position(quad: &Quad, webid: &str, document: &str) -> bool {
     {
         return true;
     }
-    // The five deployment facts: whole slots, whatever the object.
+    // The six deployment facts: whole slots, whatever the object.
     let slot = |subject: &NamedOrBlankNode, predicate: &str| {
         quad.subject == *subject && quad.predicate == iri(predicate)
     };
@@ -376,6 +397,7 @@ fn at_reserved_position(quad: &Quad, webid: &str, document: &str) -> bool {
         || slot(&me, vocab::SOLID_PUBLIC_TYPE_INDEX)
         || slot(&me, vocab::SOLID_PRIVATE_TYPE_INDEX)
         || slot(&me, vocab::SPACE_PREFERENCES_FILE)
+        || slot(&me, vocab::FOAF_ACCOUNT)
 }
 
 /// Drop the reserved positions from a graph bound for the pod (spec 6, H1):
@@ -400,8 +422,8 @@ fn unreserved(quads: Vec<Quad>, webid: &str, document: &str) -> Vec<Quad> {
 /// five instead would make the `PUT` silently drop triples it accepted, which
 /// is a lie about what was stored.
 ///
-/// The reserved positions — H1's five and H2's three settings links — are
-/// dropped on the way in; the graph holds the member's triples and nothing the
+/// The reserved positions — H1's five, H2's three settings links and BR4's
+/// account link — are dropped on the way in; the graph holds the member's triples and nothing the
 /// projection derives.
 pub fn put(
     pod: &Pod,

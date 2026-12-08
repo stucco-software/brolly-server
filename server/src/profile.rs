@@ -14,8 +14,9 @@
 //!
 //! Since spec 6 (H1) the document is also writable, by its owner: a `PUT`
 //! replaces the graph and a `PATCH` patches it, both delegated to the LDP
-//! write path with the profile graph as the target, and the five positions the
-//! projection derives reserved against the write. `DELETE` and `POST` stay
+//! write path with the profile graph as the target, and the positions the
+//! projection derives (nine since BR4's `foaf:account`) reserved against the
+//! write. `DELETE` and `POST` stay
 //! 405s — the profile is the member's identity document, not a resource to be
 //! unmade.
 
@@ -31,11 +32,13 @@ use brolly_solid::profile as graph;
 
 use crate::{AppState, Chrome, render};
 
-/// The subject IRI, its document, and where the pod lives.
+/// The subject IRI, its document, where the pod lives, and the member's
+/// actor (BR4: the profile names it).
 struct Identity {
     webid: String,
     document: String,
     storage_root: String,
+    actor: String,
 }
 
 fn identity(username: &str, base_domain: &str) -> Identity {
@@ -43,6 +46,7 @@ fn identity(username: &str, base_domain: &str) -> Identity {
         webid: webid::webid(username, base_domain),
         document: webid::profile_document(username, base_domain),
         storage_root: routing::storage_root(username, base_domain),
+        actor: webid::actor(username, base_domain),
     }
 }
 
@@ -166,6 +170,7 @@ pub async fn profile_document(
         &id.document,
         &id.storage_root,
         &issuer,
+        &id.actor,
     );
     let format = syntax::negotiate(accept);
     match syntax::serialize(&quads, format) {
@@ -186,7 +191,7 @@ pub async fn profile_document(
 /// LDP `PUT` semantics over the projection's backing graph, delegating to the
 /// LDP write path's body handling with the profile graph as the target: RDF
 /// only, parsed into the document's own graph, replacing it wholesale. The
-/// five positions the projection derives are dropped on the way in, and a body
+/// positions the projection derives are dropped on the way in, and a body
 /// that omits the dashboard's predicates clears them — absent
 /// `as:manuallyApprovesFollowers` reads as *false*, so a locked account comes
 /// back unlocked. That is H1's recorded consequence, not a bug to fix:

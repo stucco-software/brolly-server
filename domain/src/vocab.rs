@@ -67,6 +67,9 @@ pub const FOAF_PERSON: &str = "http://xmlns.com/foaf/0.1/Person";
 pub const FOAF_PERSONAL_PROFILE_DOCUMENT: &str =
     "http://xmlns.com/foaf/0.1/PersonalProfileDocument";
 pub const FOAF_PRIMARY_TOPIC: &str = "http://xmlns.com/foaf/0.1/primaryTopic";
+/// The profile's link to the member's ActivityPub actor (BR4): the WebID
+/// half of the two-way link, answered by the actor's `webid`.
+pub const FOAF_ACCOUNT: &str = "http://xmlns.com/foaf/0.1/account";
 pub const SOLID_OIDC_ISSUER: &str = "http://www.w3.org/ns/solid/terms#oidcIssuer";
 pub const SPACE_STORAGE: &str = "http://www.w3.org/ns/pim/space#storage";
 
