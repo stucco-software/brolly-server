@@ -55,6 +55,7 @@ Keep them to a screen or two.
 | [0022](0022-the-pod-is-the-core.md) | The pod is the core; protocols are interfaces | Accepted |
 | [0023](0023-local-agent-webids-and-agent-provisioning-in-the-service-api.md) | A development flag for local agent WebIDs, and agent provisioning in the service API | Accepted |
 | [0024](0024-sign-in-links-for-a-just-made-account.md) | Sign-in links for an account the front end just made | Accepted |
+| [0025](0025-a-solid-session-is-a-social-credential.md) | A Solid session is a social credential | Accepted |
 
 ## When to write one
 
