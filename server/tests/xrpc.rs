@@ -6917,3 +6917,135 @@ async fn the_admin_cli_resyncs_a_member_and_all_of_them() {
     );
     assert_eq!(stored.unwrap()["text"], "from the repo");
 }
+
+// --- stage 4b, H4: the JSON form ---------------------------------------------
+
+#[tokio::test]
+async fn a_record_answers_json_when_json_is_preferred_and_turtle_otherwise() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, "com.example.thing", &tid(1), a_hard_record()).await;
+    let path = path_of("com.example.thing", &tid(1));
+
+    // Fidelity, the JSON half: GET JSON equals getRecord's value.
+    let json = pod_request(
+        &h,
+        "GET",
+        &path,
+        None,
+        &[("accept", "application/json")],
+        None,
+    )
+    .await;
+    assert_eq!(json.status, StatusCode::OK, "{}", json.text());
+    assert_eq!(json.content_type.as_deref(), Some("application/json"));
+    assert_eq!(
+        json.json(),
+        record_value(&h, "com.example.thing", &tid(1)).await
+    );
+    let tag = json.header("etag").unwrap().to_string();
+    assert!(tag.ends_with(".json\""), "{tag}");
+    assert!(json.header("last-modified").is_some());
+    assert!(
+        json.headers
+            .get_all("vary")
+            .iter()
+            .any(|v| v.to_str().unwrap().contains("Accept"))
+    );
+
+    for accept in [
+        None,
+        Some("*/*"),
+        Some("application/json, text/plain, */*"),
+        Some("application/json;q=0.5, text/turtle"),
+    ] {
+        let headers: Vec<(&str, &str)> = accept.map(|a| ("accept", a)).into_iter().collect();
+        let r = pod_request(&h, "GET", &path, None, &headers, None).await;
+        assert_eq!(r.content_type.as_deref(), Some("text/turtle"), "{accept:?}");
+    }
+
+    let head = pod_request(
+        &h,
+        "HEAD",
+        &path,
+        None,
+        &[("accept", "application/json")],
+        None,
+    )
+    .await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert_eq!(head.content_type.as_deref(), Some("application/json"));
+    assert_eq!(head.header("etag"), Some(tag.as_str()));
+
+    let r = pod_request(
+        &h,
+        "GET",
+        &path,
+        None,
+        &[
+            ("accept", "application/json"),
+            ("if-none-match", tag.as_str()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+    let turtle_tag = pod_request(&h, "GET", &path, None, &[], None)
+        .await
+        .header("etag")
+        .unwrap()
+        .to_string();
+    let r = pod_request(
+        &h,
+        "GET",
+        &path,
+        None,
+        &[
+            ("accept", "application/json"),
+            ("if-none-match", turtle_tag.as_str()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "a cached Turtle tag never revalidates JSON"
+    );
+}
+
+#[tokio::test]
+async fn json_on_what_has_no_json_form_answers_as_before() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("listed")).await;
+    let r = pod_request(
+        &h,
+        "PUT",
+        "/~/doc",
+        Some(&cookie),
+        &[],
+        Some(("text/turtle", "<> <https://example.org/p> \"v\" .")),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.text());
+    for (path, as_owner) in [
+        ("/~/doc", true),
+        ("/~/app.bsky.feed.post/", false),
+        ("/profile", false),
+        ("/.well-known/solid", false),
+    ] {
+        let who = as_owner.then_some(cookie.as_str());
+        let r = pod_request(
+            &h,
+            "GET",
+            path,
+            who,
+            &[("accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
+        assert_eq!(r.content_type.as_deref(), Some("text/turtle"), "{path}");
+    }
+}

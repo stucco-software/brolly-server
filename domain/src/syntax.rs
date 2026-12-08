@@ -162,7 +162,10 @@ pub fn is_parseable_rdf(content_type: &str) -> bool {
     read_format(content_type).is_ok()
 }
 
-fn quality(part: &str) -> f32 {
+/// The `q` of one `Accept` element, `1.0` when absent or unparseable. Public
+/// for the LDP read path's JSON rule (stage 4b, H4), which weighs JSON against
+/// the best RDF match without changing [`negotiate`].
+pub fn quality(part: &str) -> f32 {
     part.split(';')
         .skip(1)
         .find_map(|p| p.trim().strip_prefix("q=")?.parse::<f32>().ok())

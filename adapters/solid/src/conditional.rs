@@ -305,6 +305,9 @@ impl Preconditions {
 /// nothing to negotiate and one token serves every `Accept`.
 pub const BINARY: &str = "bin";
 
+/// The syntax token of a faithful resource's JSON form (stage 4b, H4).
+pub const JSON: &str = "json";
+
 /// The token for a serialization: the second half of its `ETag`.
 ///
 /// Short, stable, and free of the `.` the split depends on. Deliberately not
@@ -332,7 +335,7 @@ pub fn token(format: WriteFormat) -> &'static str {
 /// Kept beside [`token`] so adding a syntax that misses this list fails
 /// `every_syntax_has_a_distinct_token_we_recognise` rather than failing a
 /// client's revalidation.
-const TOKENS: [&str; 7] = ["ttl", "nt", "nq", "trig", "jsonld", "rdfxml", BINARY];
+const TOKENS: [&str; 8] = ["ttl", "nt", "nq", "trig", "jsonld", "rdfxml", BINARY, JSON];
 
 /// The `ETag` for a representation: `"{version}.{syntax}"`, strong.
 ///
@@ -668,6 +671,10 @@ mod tests {
                 "{format:?}: {issued} is not issued"
             );
             assert!(!issued.contains('.'), "{format:?}: {issued} has a dot");
+        }
+        for issued in [BINARY, JSON] {
+            assert!(TOKENS.contains(&issued), "{issued} is not issued");
+            assert!(!issued.contains('.'), "{issued} has a dot");
         }
         let mut seen = TOKENS.to_vec();
         seen.sort_unstable();

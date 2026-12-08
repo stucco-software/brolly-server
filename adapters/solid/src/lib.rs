@@ -12,6 +12,7 @@
 pub mod client_documents;
 pub mod conditional;
 pub mod ldp;
+pub mod negotiate;
 pub mod oidc;
 pub mod patch;
 pub mod profile;

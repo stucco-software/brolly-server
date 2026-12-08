@@ -29,6 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use brolly_authz::{AccessMode, authorize, effective_acl};
+use brolly_domain::faithful;
 use brolly_domain::media;
 use brolly_domain::syntax::{self, ReadFormat, SyntaxError};
 use brolly_domain::vocab;
@@ -41,6 +42,7 @@ use brolly_store::{BlobStore, StoreError};
 use oxigraph::model::{GraphNameRef, NamedNode, NamedOrBlankNode, Quad, Term};
 
 use crate::conditional::{self, PreconditionFailed, Preconditions};
+use crate::negotiate::{self, Representation};
 use crate::patch::{self, PatchError};
 use crate::storage;
 
@@ -658,13 +660,36 @@ pub fn read_in(
             Some(GraphNameRef::NamedNode(node.as_ref())),
         )
         .collect::<Result<Vec<Quad>, _>>()?;
+    // H4 (stage 4b): a resource whose content is a faithful encoding — its
+    // graph has `<resource> brolly:lexicon ?l`, which `decode` requires, and
+    // decodes — answers JSON with that decode when JSON is strictly
+    // preferred. Decoded from the quads just read: one load. Anything else
+    // (a hand-written document, a container, an auxiliary, a broken escape)
+    // answers what `negotiate` picks, as before: no 406 (Decision F).
+    let representation = negotiate::representation(accept);
+    if representation == Representation::Json
+        && meta.kind == Kind::RdfSource
+        && let Ok(record) = faithful::decode(&quads, &node)
+    {
+        return Ok(LdpOutcome {
+            body: serde_json::to_vec(&record).map_err(|e| LdpError::Store(e.to_string()))?,
+            media_type: "application/json".to_string(),
+            syntax: conditional::JSON,
+            description,
+            version,
+            modified,
+        });
+    }
     let is_container = matches!(meta.kind, Kind::Container);
     if is_container {
         // Its types and its listing come from metadata, never from its graph.
         quads.extend(resources::container_triples(r, &resource)?);
     }
 
-    let format = syntax::negotiate(accept);
+    let format = match representation {
+        Representation::Rdf(format) => format,
+        Representation::Json => syntax::negotiate(accept),
+    };
     Ok(LdpOutcome {
         body: syntax::serialize(&quads, format)?,
         media_type: format.media_type().to_string(),
