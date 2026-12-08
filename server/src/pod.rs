@@ -493,6 +493,35 @@ pub(crate) async fn subject_for(
     }
 }
 
+/// The local, active member a Solid session acts as on the social surface
+/// (BR1): the Mastodon Client API and the outbox, which act *as* an account.
+///
+/// The credential is verified by [`subject_for`] against `url`, the request's
+/// URL as the caller names it, so a refusal there keeps its meaning — a bad
+/// token, a bad proof, or our own failure (H2). On top of that, the subject
+/// must be a Solid session (a bearer or a cookie is not one) for a member
+/// hosted here: a linked or foreign WebID verifies as a remote subject with
+/// no account, and is refused as `invalid_token`.
+pub(crate) async fn solid_member(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    url: &str,
+) -> Result<User, Refused> {
+    let caller = subject_for(state, headers, method, url).await?;
+    let (Via::SolidDpop, Some(user_id)) = (caller.subject.via, caller.subject.user_id) else {
+        return Err(Refused::Token);
+    };
+    match db::find_by_id(&state.pool, user_id).await {
+        Ok(Some(user)) if user.is_active() => Ok(user),
+        Ok(_) => Err(Refused::Token),
+        Err(e) => {
+            tracing::error!(error = %e, "a Solid session's member lookup failed");
+            Err(Refused::Unavailable)
+        }
+    }
+}
+
 /// Turn verified Solid-OIDC claims into a `Subject`.
 ///
 /// The WebID in the token decides who is calling, not the subdomain being

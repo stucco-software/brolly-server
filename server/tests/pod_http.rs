@@ -5611,10 +5611,13 @@ async fn a_followers_only_posts_media_reads_for_the_follower_alone() {
         .pod(h.user)
         .unwrap()
         .write(|w| {
-            brolly_activitypub::follows::record(
+            brolly_activitypub::follows::put(
                 w,
-                &brolly_identity::webid::actor("bob", "brolly.test"),
                 &brolly_identity::webid::actor("alice", "brolly.test"),
+                brolly_activitypub::follows::Role::Follower,
+                &brolly_identity::webid::actor("bob", "brolly.test"),
+                "2026-01-01T00:00:00.000000000Z",
+                None,
             )
         })
         .unwrap();
@@ -5665,10 +5668,13 @@ async fn a_followers_only_medium_stays_unreadable_by_a_follower_gained_later() {
         .pod(h.user)
         .unwrap()
         .write(|w| {
-            brolly_activitypub::follows::record(
+            brolly_activitypub::follows::put(
                 w,
-                &brolly_identity::webid::actor("carol", "brolly.test"),
                 &brolly_identity::webid::actor("alice", "brolly.test"),
+                brolly_activitypub::follows::Role::Follower,
+                &brolly_identity::webid::actor("carol", "brolly.test"),
+                "2026-01-01T00:00:00.000000000Z",
+                None,
             )
         })
         .unwrap();

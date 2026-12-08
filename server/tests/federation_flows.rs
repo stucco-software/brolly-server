@@ -627,7 +627,16 @@ async fn remote_delivery_is_suppressed_while_federation_is_off() {
 
     // A remote follower, as an inbound Follow would have left behind.
     h.pod("alice")
-        .write(|w| follows::record(w, "https://mastodon.social/users/carol", &actor("alice")))
+        .write(|w| {
+            follows::put(
+                w,
+                &actor("alice"),
+                follows::Role::Follower,
+                "https://mastodon.social/users/carol",
+                "2026-01-01T00:00:00.000000000Z",
+                None,
+            )
+        })
         .unwrap();
 
     let (status, _) = h

@@ -645,6 +645,60 @@ pub async fn redeem_password_reset(
     Ok(Some(user_id))
 }
 
+// --- sign-in links (ADR 0024) -----------------------------------------------
+
+/// Mint a sign-in link's token for a member made within `max_account_age`,
+/// carrying where the flow goes once signed in (`next`). `None` when the
+/// member is older than that, or not active: a sign-in link is the first
+/// login of an account the front end just made, never a way into an
+/// established one. Returns the plaintext token and its expiry; only the hash
+/// is stored. Check and insert are one statement.
+pub async fn issue_sign_in_link(
+    pool: &PgPool,
+    user_id: Uuid,
+    next: Option<&str>,
+    ttl: time::Duration,
+    max_account_age: time::Duration,
+) -> Result<Option<(String, time::OffsetDateTime)>, DbError> {
+    let token = generate_secret();
+    let now = time::OffsetDateTime::now_utc();
+    let expires_at = now + ttl;
+    let inserted = sqlx::query(
+        "INSERT INTO sign_in_links (token_hash, user_id, next, created_at, expires_at)
+         SELECT $1, u.id, $3, $4, $5 FROM users u
+         WHERE u.id = $2 AND u.status = 'active' AND u.created_at > $6",
+    )
+    .bind(hash_secret(&token))
+    .bind(user_id)
+    .bind(next)
+    .bind(now)
+    .bind(expires_at)
+    .bind(now - max_account_age)
+    .execute(pool)
+    .await?;
+    Ok((inserted.rows_affected() == 1).then_some((token, expires_at)))
+}
+
+/// Use up a live sign-in link: the member it signs in and where the flow goes
+/// next. `None` when the link is not live (used, expired, unknown, or the
+/// member is disabled). Claiming is one statement, so a link signs in once.
+pub async fn redeem_sign_in_link(
+    pool: &PgPool,
+    token: &str,
+) -> Result<Option<(Uuid, Option<String>)>, DbError> {
+    let claimed: Option<(Uuid, Option<String>)> = sqlx::query_as(
+        "UPDATE sign_in_links l SET used_at = now()
+         FROM users u
+         WHERE l.token_hash = $1 AND l.used_at IS NULL AND l.expires_at > now()
+           AND u.id = l.user_id AND u.status = 'active'
+         RETURNING l.user_id, l.next",
+    )
+    .bind(hash_secret(token))
+    .fetch_optional(pool)
+    .await?;
+    Ok(claimed)
+}
+
 /// Delete a user outright.
 ///
 /// Sessions, invites, keys and OAuth grants cascade. The pod is a separate

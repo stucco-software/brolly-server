@@ -75,6 +75,50 @@ pub fn pod(pod: &Pod, username: &str, base_domain: &str) -> Result<(), StoreErro
     })
 }
 
+/// The ACL for a container the service API creates for a member's app data
+/// (`bt/`): the owner holds Read, Write and Control, and everyone (`foaf:Agent`)
+/// holds Read. Both grants carry `acl:accessTo` and `acl:default`, so they
+/// govern the container and everything inside it, as [`pod`]'s root grant does.
+pub fn public_read_container_acl(container: &str, member_webid: &str) -> Vec<Quad> {
+    let acl = format!("{container}.acl");
+    let owner = format!("{acl}#owner");
+    let public = format!("{acl}#public");
+    let mut grant = Vec::new();
+    for (authorization, modes) in [
+        (&owner, vec!["Read", "Write", "Control"]),
+        (&public, vec!["Read"]),
+    ] {
+        grant.push(triple(
+            &acl,
+            authorization,
+            &format!("{ACL}accessTo"),
+            container,
+        ));
+        grant.push(triple(
+            &acl,
+            authorization,
+            &format!("{ACL}default"),
+            container,
+        ));
+        for mode in modes {
+            grant.push(triple(
+                &acl,
+                authorization,
+                &format!("{ACL}mode"),
+                &format!("{ACL}{mode}"),
+            ));
+        }
+    }
+    grant.push(triple(&acl, &owner, &format!("{ACL}agent"), member_webid));
+    grant.push(triple(
+        &acl,
+        &public,
+        &format!("{ACL}agentClass"),
+        "http://xmlns.com/foaf/0.1/Agent",
+    ));
+    grant
+}
+
 // --- accounts ---------------------------------------------------------------
 
 /// Why creating an account's substance failed. The web signup path maps

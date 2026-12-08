@@ -80,7 +80,28 @@ token is the admission. The account is a full member with a pod, an
 ActivityPub actor and an ATProto identity. The `reason` on a 422 is written
 for people and can go straight onto your form.
 
-No session is created. Send the new member to log in (below).
+No session is created. Send the new member to log in (below), or sign them
+in with a link first, so the login doesn't ask for the password again.
+
+### Sign a just-made account in
+
+```
+POST /internal/v1/accounts/alice/sign-in-links
+{"next": "https://example.org/welcome"}
+
+→ 201 {"signInUrl": "https://id.example.org/sign-in?token=…", "expiresAt": "…"}
+→ 404 {"error": "not_found"}
+→ 409 {"error": "account_not_new", "reason": "…"}
+→ 422 {"error": "validation", "field": "next" | "body", "reason": "…"}
+```
+
+Send the browser to `signInUrl`. brolly starts a session and redirects to
+`next` (a path on the instance, or an absolute `http(s)` URL; the dashboard
+without one). From there, your app's login finds the session and goes straight
+through, past the login form. A link works once, for a minute, and only for an
+account made in the last fifteen minutes (ADR 0024): it is the first login of
+an account you just made, never a way into an established one. A used or
+expired link shows the login form.
 
 ### Log people in
 

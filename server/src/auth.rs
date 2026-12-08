@@ -216,6 +216,9 @@ fn register_page<'a>(
 #[derive(Deserialize, Default)]
 pub struct Next {
     next: Option<String>,
+    /// A username to prefill, from a Solid-OIDC `login_hint` relayed by the
+    /// authorize redirect. Untrusted until `validate_username` passes.
+    username: Option<String>,
 }
 
 /// `GET /login`
@@ -232,7 +235,16 @@ pub async fn login_form(
         return Redirect::to("/account").into_response();
     }
     let action = login_action(query.next.as_deref());
-    render(&login_page(&state, None, "", &action))
+    // The prefill is a convenience, never a reflection primitive: only a value
+    // that is already a well-formed username is echoed into the page, so
+    // anything else (markup, overlong junk, `xn--` lookalikes) renders as the
+    // plain empty form, exactly as if no hint had been sent.
+    let username = query
+        .username
+        .as_deref()
+        .filter(|u| validate_username(u).is_ok())
+        .unwrap_or("");
+    render(&login_page(&state, None, username, &action))
 }
 
 /// `GET /` on the apex.
@@ -1084,6 +1096,52 @@ pub async fn reset_form(State(state): State<AppState>, Query(link): Query<ResetL
             render(&reset_page(&state, &action, None, None)),
         )
             .into_response(),
+    }
+}
+
+/// `GET /sign-in?token=` — a sign-in link the front end minted for an account
+/// it just made (ADR 0024): start the session and carry on to the link's
+/// `next` (the front end's page, which then starts its login, or a path here),
+/// else the dashboard. A link that isn't live answers the login form with a
+/// 410, so the member can still get in with their password. Rate-limited per
+/// address like `POST /login`: a link is a credential.
+pub async fn sign_in(
+    State(state): State<AppState>,
+    Query(link): Query<ResetLink>,
+    Extension(ClientKey(client)): Extension<ClientKey>,
+    jar: CookieJar,
+) -> Response {
+    if let Err(wait) = state.limiter.check(Gate::Login, &format!("addr:{client}")) {
+        return too_many(wait);
+    }
+    let claimed = match db::redeem_sign_in_link(&state.pool, &link.token).await {
+        Ok(claimed) => claimed,
+        Err(e) => {
+            tracing::error!(error = %e, "sign-in link lookup failed");
+            return server_error();
+        }
+    };
+    let Some((user_id, next)) = claimed else {
+        return (
+            StatusCode::GONE,
+            render(&login_page(
+                &state,
+                Some("That sign-in link has been used or has expired. Log in with your password."),
+                "",
+                &login_action(None),
+            )),
+        )
+            .into_response();
+    };
+    match db::create_session(&state.pool, user_id, time::Duration::days(30), None).await {
+        Ok(token) => {
+            let destination = next.unwrap_or_else(|| "/account".to_string());
+            (jar.add(session_cookie(token)), Redirect::to(&destination)).into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "session creation failed");
+            server_error()
+        }
     }
 }
 

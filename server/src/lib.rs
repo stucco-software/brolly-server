@@ -774,6 +774,10 @@ pub fn app(state: AppState, static_dir: &str) -> Router {
         // A reset link a front end emailed (spec piece 4). On the door
         // because it is the door: no session, a form, and the apex only.
         .route("/reset", get(auth::reset_form).post(auth::reset_submit))
+        // A sign-in link the front end minted for an account it just made (ADR
+        // 0024). On the door for the reason /login is: the session cookie is
+        // the apex's, never a member host's.
+        .route("/sign-in", get(auth::sign_in))
         // POST so a prefetch or a cross-site <img> cannot log someone out.
         .route("/logout", post(auth::logout))
         // The member dashboard (plan §4.4).

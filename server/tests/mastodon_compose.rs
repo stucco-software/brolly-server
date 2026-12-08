@@ -766,10 +766,13 @@ async fn a_posted_status_is_delivered_to_followers() {
     let alice_pod = h.stores.pod(alice_id).unwrap();
     alice_pod
         .write(|w| {
-            brolly_activitypub::follows::record(
+            brolly_activitypub::follows::put(
                 w,
-                &brolly_identity::webid::actor("bob", BASE),
                 &brolly_identity::webid::actor("alice", BASE),
+                brolly_activitypub::follows::Role::Follower,
+                &brolly_identity::webid::actor("bob", BASE),
+                "2026-01-01T00:00:00.000000000Z",
+                None,
             )
         })
         .unwrap();
@@ -1173,15 +1176,21 @@ async fn a_followers_only_post_grants_the_followers_snapshot_not_strangers() {
     let alice_pod = h.stores.pod(alice).unwrap();
     alice_pod
         .write(|w| {
-            brolly_activitypub::follows::record(
+            brolly_activitypub::follows::put(
                 w,
+                &brolly_identity::webid::actor("alice", BASE),
+                brolly_activitypub::follows::Role::Follower,
                 &brolly_identity::webid::actor("bob", BASE),
-                &brolly_identity::webid::actor("alice", BASE),
+                "2026-01-01T00:00:00.000000000Z",
+                None,
             )?;
-            brolly_activitypub::follows::record(
+            brolly_activitypub::follows::put(
                 w,
-                "https://elsewhere.example/actor",
                 &brolly_identity::webid::actor("alice", BASE),
+                brolly_activitypub::follows::Role::Follower,
+                "https://elsewhere.example/actor",
+                "2026-01-01T00:00:00.000000000Z",
+                None,
             )
         })
         .unwrap();
