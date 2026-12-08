@@ -128,7 +128,9 @@ pub async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Resp
         Err(response) => return response,
     };
 
-    let pod_bytes = state.stores.pod_bytes(session.user.id).unwrap_or(0);
+    let pod_bytes = crate::pod::pod_bytes(&state, session.user.id)
+        .await
+        .unwrap_or(0);
     let quota_bytes = session.user.quota(state.pod_quota_bytes);
     render(&Overview {
         chrome: state.chrome(),

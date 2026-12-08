@@ -21,6 +21,7 @@
 //! we have never seen, and the point of the faithful layer is that they cost
 //! nothing to accept.
 
+use atrium_api::types::string::Nsid;
 use brolly_domain::{canonical, faithful, vocab};
 use brolly_store::StoreError;
 use brolly_store::resources::{Content, Pod, PodRead, PodWrite};
@@ -204,7 +205,8 @@ fn put_resource(
 /// Remove a deleted record's resource (stage 4b, H2): `true` if one was
 /// there. Refuses — [`IngestError::NotARecordResource`] — anything that is
 /// not a direct member `{root}{collection}/{rkey}` of a collection container
-/// under `root`, and any auxiliary (`.acl`, `.meta`), so a delete can never
+/// under `root` (the collection a valid NSID; the rkey neither `.` nor `..`),
+/// and any auxiliary (`.acl`, `.meta`), so a delete can never
 /// take a container, an ACL, or a resource elsewhere in the pod with it.
 pub fn remove_resource(
     w: &mut PodWrite<'_>,
@@ -216,8 +218,10 @@ pub fn remove_resource(
         .strip_prefix(root)
         .and_then(|rest| rest.split_once('/'))
         .ok_or_else(not_a_record)?;
-    if collection.is_empty()
+    if Nsid::new(collection.to_string()).is_err()
         || rkey.is_empty()
+        || rkey == "."
+        || rkey == ".."
         || rkey.contains('/')
         || rkey.ends_with(".acl")
         || rkey.ends_with(".meta")
@@ -706,6 +710,9 @@ mod tests {
             format!("{ROOT}com.example.thing"),
             format!("{ROOT}com.example.thing/sub/3kaaa"),
             format!("{ROOT}3kaaa"),
+            format!("{ROOT}settings/3kaaa"),
+            format!("{ROOT}com.example.thing/."),
+            format!("{ROOT}com.example.thing/.."),
             ROOT.to_string(),
             "https://bob.brolly.test/~/com.example.thing/3kaaa".to_string(),
             WEBID.to_string(),

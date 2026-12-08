@@ -34,8 +34,9 @@ pub struct RepoRecord {
     pub collection: String,
     pub rkey: String,
     /// `data_model::to_json` of the committed block — the JSON
-    /// `ingest_written` writes.
-    pub value: Value,
+    /// `ingest_written` writes — or why the block could not be read. An
+    /// unreadable record is reported, and its resource is left as it is.
+    pub value: Result<Value, String>,
 }
 
 /// What a resync did: resources written (missing or different), left alone
@@ -87,17 +88,23 @@ impl From<StoreError> for ResyncError {
     }
 }
 
-/// Every record in the repo at `root` (the head commit), in key order.
+/// Every record in the repo at `root` (the head commit), in key order: one
+/// read of the commit and one walk of the MST. A record whose block cannot
+/// be read is listed with its error rather than ending the walk.
 pub async fn records(blocks: &mut PodBlocks, root: Cid) -> Result<Vec<RepoRecord>, RepoError> {
     let mut out = Vec::new();
-    for collection in repo::collections(blocks, root).await? {
-        let (listed, _) =
-            repo::list_records(blocks, root, &collection, None, usize::MAX, false).await?;
-        out.extend(listed.into_iter().map(|listed| RepoRecord {
-            collection: collection.clone(),
-            rkey: listed.rkey,
-            value: listed.value,
-        }));
+    for (key, cid) in repo::entries(blocks, root).await? {
+        let Some((collection, rkey)) = key.split_once('/') else {
+            continue;
+        };
+        let value = repo::record_at(blocks, cid)
+            .await
+            .map_err(|e| e.to_string());
+        out.push(RepoRecord {
+            collection: collection.to_string(),
+            rkey: rkey.to_string(),
+            value,
+        });
     }
     Ok(out)
 }
@@ -112,32 +119,43 @@ pub async fn records(blocks: &mut PodBlocks, root: Cid) -> Result<Vec<RepoRecord
 ///    `<resource> brolly:lexicon "{nsid}"`, the marker only a record write
 ///    into that collection puts there; and no record is at it. Never descends
 ///    into a subcontainer.
-pub fn reconcile(
-    pod: &Pod,
-    root: &str,
-    webid: &str,
-    records: &[RepoRecord],
-) -> Result<Report, StoreError> {
+///
+/// A fault — an unreadable record, a listing or a resource that cannot be
+/// read, a write that fails — goes into [`Report::failed`] and the rest goes
+/// on; what was already done stays in the report.
+pub fn reconcile(pod: &Pod, root: &str, webid: &str, records: &[RepoRecord]) -> Report {
     let mut report = Report::default();
     let mut wanted = HashSet::with_capacity(records.len());
     for record in records {
         let resource = ingest::resource_iri(root, &record.collection, &record.rkey);
         wanted.insert(resource.clone());
-        if ingest::read(&pod.read_store(), &resource).as_ref() == Some(&record.value) {
+        let value = match &record.value {
+            Ok(value) => value,
+            Err(e) => {
+                report.failed.push((resource, e.clone()));
+                continue;
+            }
+        };
+        if ingest::read(&pod.read_store(), &resource).as_ref() == Some(value) {
             report.unchanged += 1;
             continue;
         }
         // Commits only whole: the resource and, for a new collection, its ACL.
-        match ingest::in_one_write(pod, |w| {
-            ingest::write_resource(w, &record.value, &resource, webid)
-        }) {
+        match ingest::in_one_write(pod, |w| ingest::write_resource(w, value, &resource, webid)) {
             Ok(_) => report.written += 1,
             Err(e) => report.failed.push((resource, e.to_string())),
         }
     }
 
     let read = pod.read_store();
-    for container in read.members(root)? {
+    let containers = match read.members(root) {
+        Ok(containers) => containers,
+        Err(e) => {
+            report.failed.push((root.to_string(), e.to_string()));
+            return report;
+        }
+    };
+    for container in containers {
         let Some(nsid) = container
             .strip_prefix(root)
             .and_then(|rest| rest.strip_suffix('/'))
@@ -147,9 +165,24 @@ pub fn reconcile(
         if Nsid::new(nsid.to_string()).is_err() {
             continue;
         }
-        for member in read.members(&container)? {
-            if wanted.contains(&member) || !is_record_resource(&read, &member, nsid)? {
+        let members = match read.members(&container) {
+            Ok(members) => members,
+            Err(e) => {
+                report.failed.push((container.clone(), e.to_string()));
                 continue;
+            }
+        };
+        for member in members {
+            if wanted.contains(&member) {
+                continue;
+            }
+            match is_record_resource(&read, &member, nsid) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    report.failed.push((member, e.to_string()));
+                    continue;
+                }
             }
             match ingest::in_one_write(pod, |w| ingest::remove_resource(w, root, &member)) {
                 Ok(true) => report.removed += 1,
@@ -158,7 +191,7 @@ pub fn reconcile(
             }
         }
     }
-    Ok(report)
+    report
 }
 
 /// Is `resource` an RDF document carrying the faithful marker for `nsid`?
@@ -210,5 +243,52 @@ pub async fn resync(
         &routing::storage_root(&user.username, base_domain),
         &webid::webid(&user.username, base_domain),
         &records,
-    )?)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ROOT: &str = "https://alice.brolly.test/~/";
+    const WEBID: &str = "https://alice.brolly.test/profile#me";
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_reported_kept_and_the_rest_resynced() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = StoreManager::open(dir.path(), 4, 60).unwrap();
+        let pod = manager.pod(uuid::Uuid::new_v4()).unwrap();
+        pod.write(|w| w.create_root(ROOT)).unwrap();
+        let post = |text: &str| json!({"$type": "app.bsky.feed.post", "text": text});
+        let unreadable = ingest::resource_iri(ROOT, "app.bsky.feed.post", "3kaaa");
+        ingest::in_one_write(&pod, |w| {
+            ingest::write_resource(w, &post("there"), &unreadable, WEBID)
+        })
+        .unwrap();
+
+        let records = [
+            RepoRecord {
+                collection: "app.bsky.feed.post".into(),
+                rkey: "3kaaa".into(),
+                value: Err("the block is missing".into()),
+            },
+            RepoRecord {
+                collection: "app.bsky.feed.post".into(),
+                rkey: "3kbbb".into(),
+                value: Ok(post("written")),
+            },
+        ];
+        let report = reconcile(&pod, ROOT, WEBID, &records);
+        assert_eq!((report.written, report.removed), (1, 0), "{report:?}");
+        assert_eq!(
+            report.failed,
+            vec![(unreadable.clone(), "the block is missing".to_string())]
+        );
+        assert_eq!(
+            ingest::read(&pod.read_store(), &unreadable),
+            Some(post("there")),
+            "a record the repo holds but could not be read is never removed"
+        );
+    }
 }

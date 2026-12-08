@@ -206,20 +206,46 @@ fn well_formed_path(decoded: &str, raw: &str, base: &str) -> Result<(), &'static
 /// The measure is a directory walk — blocking filesystem I/O — so it runs on
 /// the blocking pool, not on the async worker serving the request.
 pub(crate) async fn within_quota(state: &AppState, user: &User, incoming: usize) -> bool {
-    let stores = std::sync::Arc::clone(&state.stores);
-    let member = user.id;
     let quota = user.quota(state.pod_quota_bytes);
-    match tokio::task::spawn_blocking(move || stores.pod_bytes(member)).await {
-        Ok(Ok(used)) => used.saturating_add(incoming as u64) <= quota,
-        Ok(Err(e)) => {
-            tracing::error!(error = %e, user = %member, "could not measure the pod for its quota");
-            true
-        }
+    match pod_bytes(state, user.id).await {
+        Ok(used) => used.saturating_add(incoming as u64) <= quota,
         Err(e) => {
-            tracing::error!(error = %e, user = %member, "measuring the pod for its quota did not finish");
+            tracing::error!(error = %e, user = %user.id, "could not measure the pod for its quota");
             true
         }
     }
+}
+
+/// Bytes on disk for each of `members`' pods, in order. The measure is a
+/// directory walk — blocking filesystem I/O — so it runs on the blocking
+/// pool, never on the async worker serving the request; one task for the
+/// lot.
+pub(crate) async fn pods_bytes(
+    state: &AppState,
+    members: Vec<uuid::Uuid>,
+) -> Vec<std::io::Result<u64>> {
+    let stores = std::sync::Arc::clone(&state.stores);
+    let count = members.len();
+    tokio::task::spawn_blocking(move || {
+        members
+            .into_iter()
+            .map(|member| stores.pod_bytes(member))
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|e| {
+        (0..count)
+            .map(|_| Err(std::io::Error::other(e.to_string())))
+            .collect()
+    })
+}
+
+/// [`pods_bytes`] for one pod.
+pub(crate) async fn pod_bytes(state: &AppState, member: uuid::Uuid) -> std::io::Result<u64> {
+    pods_bytes(state, vec![member])
+        .await
+        .pop()
+        .unwrap_or_else(|| Err(std::io::Error::other("the pod was not measured")))
 }
 
 /// 507 (RFC 4918 §11.5): the server cannot store the representation. The

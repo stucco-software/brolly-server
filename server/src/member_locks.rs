@@ -40,9 +40,15 @@ impl MemberLocks {
 /// Run `work` to the end in its own task, holding `serial` until it is done,
 /// whether or not anyone awaits the handle (stage 4b, H6).
 ///
-/// For what a committed write still owes — its announcement and its pod copy
-/// — which must not be lost when the handler's future is dropped (a client
-/// disconnect), nor overtaken by the member's next write.
+/// For a write from its commit to its pod copy — the commit, its
+/// announcement and the pod copy — none of which may be lost when the
+/// handler's future is dropped (a client disconnect), nor overtaken by the
+/// member's next write.
+///
+/// Detached, not immortal: a runtime shutting down cancels the task
+/// silently, wherever it is. A write committed and not yet copied is then
+/// missing from the pod until `brolly-admin atproto resync` repairs it;
+/// its firehose event, if not yet recorded, is not repaired.
 pub fn finish_holding<T: Send + 'static>(
     serial: OwnedMutexGuard<()>,
     work: impl Future<Output = T> + Send + 'static,

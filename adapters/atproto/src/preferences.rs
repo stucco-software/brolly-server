@@ -15,8 +15,11 @@
 //! * **Replaced whole.** `putPreferences` means "here is the full set", so a
 //!   write is an LDP `put` of the document, not a patch.
 //! * **The member's to break.** It sits inside `/~/`, so the member or one of
-//!   their apps can delete or rewrite it. A missing or undecodable document
-//!   reads as no preferences; it is never a server fault.
+//!   their apps can delete or rewrite it. A missing document, or one that no
+//!   longer holds preferences at all, reads as no preferences. One that still
+//!   holds them but no longer decodes — a Solid edit gave a field a second
+//!   value — is an error, not an empty list: a client reading `[]` would
+//!   write its defaults back over the member's settings.
 //! * **Not provisioned.** Nothing exists until the first write creates it and
 //!   registers it, as any Solid app would register a document it keeps.
 
@@ -91,8 +94,13 @@ pub fn validate(body: &Value) -> Result<&[Value], Invalid> {
 }
 
 /// The member's preferences, as `getPreferences` answers them. A document
-/// that is missing, or that does not decode faithfully, is no preferences.
-pub fn read(store: &impl PodRead, root: &str) -> Vec<Value> {
+/// that is missing, or that carries no faithful encoding at all (rewritten
+/// by hand into something else), is no preferences.
+///
+/// `Err` when the document is a faithful encoding that does not decode —
+/// a broken escape, two values for one key: the member's settings are
+/// still there, and answering none would invite a client to overwrite them.
+pub fn read(store: &impl PodRead, root: &str) -> Result<Vec<Value>, faithful::FaithfulError> {
     let doc = iri(&document(root));
     let quads: Vec<Quad> = store
         .quads_for_pattern(
@@ -104,18 +112,19 @@ pub fn read(store: &impl PodRead, root: &str) -> Vec<Value> {
         .filter_map(Result::ok)
         .collect();
     if quads.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     match faithful::decode(&quads, &subject(root)) {
         Ok(Value::Object(mut body)) => match body.remove("preferences") {
-            Some(Value::Array(items)) => items,
-            _ => Vec::new(),
+            Some(Value::Array(items)) => Ok(items),
+            _ => Ok(Vec::new()),
         },
-        Ok(_) => Vec::new(),
-        Err(e) => {
-            tracing::warn!(error = %e, document = %doc, "preferences do not decode; reading none");
-            Vec::new()
+        Ok(_) => Ok(Vec::new()),
+        Err(faithful::FaithfulError::MissingType) => {
+            tracing::warn!(document = %doc, "the preferences document holds no preferences; reading none");
+            Ok(Vec::new())
         }
+        Err(e) => Err(e),
     }
 }
 

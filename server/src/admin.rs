@@ -229,9 +229,12 @@ async fn users_page<'a>(
     let rows = db::list_users(&state.pool).await.map_err(|e| {
         tracing::error!(error = %e, "admin member list failed");
     })?;
+    // Every member's usage, measured off the async workers in one go.
+    let usages = crate::pod::pods_bytes(state, rows.iter().map(|row| row.id).collect()).await;
     let members = rows
         .into_iter()
-        .map(|row| {
+        .zip(usages)
+        .map(|(row, usage)| {
             let quota = format_size(row.quota(state.pod_quota_bytes));
             let override_bytes = row.quota_bytes.map(|b| u64::try_from(b).unwrap_or(0));
             let quota_note = override_bytes.map(|_| match (row.quota_set_at, &row.quota_set_by) {
@@ -247,9 +250,7 @@ async fn users_page<'a>(
                 _ => (override_bytes.map(format_size).unwrap_or_default(), None),
             };
             MemberView {
-                usage: state
-                    .stores
-                    .pod_bytes(row.id)
+                usage: usage
                     .map(format_size)
                     .unwrap_or_else(|_| "unknown".to_string()),
                 username: row.username,

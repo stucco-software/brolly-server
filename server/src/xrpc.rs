@@ -762,7 +762,23 @@ pub async fn get_preferences(
         return private(storage_unavailable());
     };
     let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
-    let items = brolly_atproto::preferences::read(&pod.read_store(), &root);
+    let items = match brolly_atproto::preferences::read(&pod.read_store(), &root) {
+        Ok(items) => items,
+        Err(e) => {
+            // Not `[]`: a client reading none would write its defaults back
+            // over the member's settings (stage 4b review).
+            let document = brolly_atproto::preferences::document(&root);
+            tracing::error!(error = %e, %document, "the member's preferences do not decode");
+            return private(xrpc_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                &format!(
+                    "your preferences document {document} does not decode ({e}); \
+                     fix or delete it in your pod before setting preferences again"
+                ),
+            ));
+        }
+    };
     private(Json(json!({ "preferences": items })).into_response())
 }
 
@@ -1237,6 +1253,7 @@ enum HeadSwap {
 
 /// A write as it landed: the applied batch and the head it replaced, which
 /// is everything the announcement and the response need.
+#[derive(Clone)]
 struct Landed {
     applied: brolly_atproto::repo::Applied,
     /// The commit CID the head held before this write moved it.
@@ -1484,26 +1501,60 @@ async fn commit_write(
         ));
     }
     let serial = state.member_locks.lock(user.id).await;
-    let landed = perform_write(state, user, writes, head).await?;
-    // Committed: the announcement and the pod copy are owed whether or not
-    // the client is still there. A client that disconnects drops this
-    // handler's future, so they run in their own task, which holds the
-    // member's lock until the pod copy is written (H6). The handler still
-    // waits for it, so the response follows the pod copy, as before.
+    // From here the write runs in its own task, holding the member's lock
+    // to the end (H6): the commit, its announcement and its pod copy. A
+    // client that disconnects drops this handler's future; were the commit
+    // in that future, a disconnect after Postgres committed the head but
+    // before the future resumed would lose the announcement and the pod
+    // copy. The handler still waits, so the response follows the pod copy.
+    // `committed` carries the landed write out as soon as the head has
+    // moved, so a task that fails after that still answers what landed.
+    let (tell, committed) = tokio::sync::oneshot::channel();
     let (state, user) = (state.clone(), user.clone());
-    let follow = crate::member_locks::finish_holding(serial, async move {
+    let joined = crate::member_locks::finish_holding(serial, async move {
+        let landed = perform_write(&state, &user, writes, head).await?;
+        let _ = tell.send(landed.clone());
         announce(&state, &did_of(&user, &state), &landed).await;
         ingest_written(&state, &user, &landed.applied.ops).await;
-        landed
-    });
-    follow.await.map_err(|e| {
-        tracing::error!(error = %e, "announcing or ingesting a committed write did not finish");
-        xrpc_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            "the record was committed but its follow-through did not finish",
-        )
+        Ok(landed)
     })
+    .await;
+    settle(joined, committed)
+}
+
+/// The answer to a write whose task has ended (H6).
+///
+/// A task that failed — it panicked — after the head moved still answers
+/// the commit that landed, because a 500 there would invite the client to
+/// retry a write that is already in the repo: the announcement or the pod
+/// copy may be missing, which is logged, and `brolly-admin atproto resync`
+/// repairs the pod (not the firehose). A task that failed before anything
+/// is known to have landed answers 500, saying the write may have landed and
+/// to check with getRecord before retrying.
+// The same `Result<_, Response>` `commit_write` and `perform_write` return;
+// the lint fires here only because this one is not `async`.
+#[allow(clippy::result_large_err)]
+fn settle<T>(
+    joined: Result<Result<T, Response>, tokio::task::JoinError>,
+    mut committed: tokio::sync::oneshot::Receiver<T>,
+) -> Result<T, Response> {
+    let failure = match joined {
+        Ok(answer) => return answer,
+        Err(failure) => failure,
+    };
+    if let Ok(landed) = committed.try_recv() {
+        tracing::error!(
+            error = %failure,
+            "a committed write's follow-through did not finish: its announcement or pod copy may be missing; resync repairs the pod"
+        );
+        return Ok(landed);
+    }
+    tracing::error!(error = %failure, "a write's task did not finish; it may have committed");
+    Err(xrpc_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "InternalServerError",
+        "the write did not finish and may have landed: check with getRecord before retrying",
+    ))
 }
 
 #[derive(Deserialize)]
@@ -3122,4 +3173,47 @@ pub fn routes() -> Router<AppState> {
             "/xrpc/{nsid}",
             get(unknown_method).post(unknown_method).put(unknown_method),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real `JoinError`: the task panicked.
+    async fn panicked() -> tokio::task::JoinError {
+        tokio::spawn(async { panic!("the follow-through panicked") })
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_follow_through_that_finished_answers_its_own_result() {
+        let (_, committed) = tokio::sync::oneshot::channel::<u32>();
+        assert_eq!(settle(Ok(Ok(7)), committed).ok(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_failed_follow_through_after_the_commit_answers_the_commit() {
+        // The write landed: answering 500 would invite a duplicate retry.
+        let (tell, committed) = tokio::sync::oneshot::channel::<u32>();
+        tell.send(7).unwrap();
+        assert_eq!(settle(Err(panicked().await), committed).ok(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_failure_before_the_commit_is_known_says_to_check_first() {
+        let (tell, committed) = tokio::sync::oneshot::channel::<u32>();
+        drop(tell);
+        let Err(response) = settle(Err(panicked().await), committed) else {
+            panic!("nothing is known to have landed");
+        };
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("may have landed"), "{message}");
+        assert!(message.contains("getRecord"), "{message}");
+    }
 }

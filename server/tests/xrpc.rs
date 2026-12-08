@@ -5054,6 +5054,40 @@ async fn preferences_survive_what_the_member_does_to_the_document() {
 }
 
 #[tokio::test]
+async fn preferences_that_no_longer_decode_are_an_error_not_an_empty_list() {
+    // A Solid edit gave the preferences a second value. Answering [] would
+    // let the client's next putPreferences overwrite the member's settings,
+    // so getPreferences says what is wrong instead (stage 4b review).
+    let h = harness().await;
+    let (alice, cookie) = a_member(&h, "alice").await;
+    let one = json!([{"$type": "app.bsky.actor.defs#adultContentPref", "enabled": true}]);
+    put_prefs(&h, &cookie, json!({"preferences": one})).await;
+    let doc = oxigraph::model::NamedNode::new_unchecked(prefs_doc());
+    let subject = oxigraph::model::NamedNode::new_unchecked(format!("{}#preferences", prefs_doc()));
+    let second = oxigraph::model::Quad::new(
+        subject,
+        oxigraph::model::NamedNode::new_unchecked("at://com.example.other#preferences"),
+        oxigraph::model::Literal::new_simple_literal("a second value"),
+        doc,
+    );
+    let pod = h.stores.pod(alice).unwrap();
+    pod.write(|w| w.append(&prefs_doc(), &[second])).unwrap();
+
+    let reply = get_prefs(&h, &cookie).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        reply.text()
+    );
+    let message = reply.json()["message"].as_str().unwrap().to_string();
+    assert!(
+        message.contains("settings/atproto-preferences.ttl"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn put_preferences_refuses_what_is_not_preferences() {
     let h = harness().await;
     let (_, cookie) = a_member(&h, "alice").await;

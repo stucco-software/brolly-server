@@ -11,9 +11,18 @@ by f46c2d4 (the social-graph harness gets `member_locks`). Review fixes
 after chunks 1–2: `nsid::unescape_field` refuses non-canonical escapes
 (lowercase hex, an escaped byte that is kept as itself) and
 `faithful::decode` fails when two predicates decode to one key; a
-committed write's announcement and pod copy run in their own task holding
-the member's lock, so a client disconnect cannot drop them;
-`within_quota`'s directory walk runs on the blocking pool; a collection's
+write's commit, announcement and pod copy run in one task holding the
+member's lock, so a client disconnect cannot drop the copy of a write that
+committed (the first fix spawned only the announcement and the copy, which
+left the commit itself in the cancellable handler — corrected in the final
+review); a task that fails after the commit still answers the commit, and
+one that fails before the commit is known answers 500 saying the write may
+have landed and to check with getRecord; a runtime shutdown still cancels
+the task silently, and resync repairs the pod (not the firehose);
+`within_quota`'s directory walk, and the account and admin pages' usage
+figures, run on the blocking pool; `getPreferences` answers 500 rather than
+`[]` when the preferences document holds preferences that no longer decode;
+resync reports an unreadable record or listing and goes on; a collection's
 ACL is created only when neither the container nor its `.acl` exists (a
 member's ACL put first is kept, per Decision E); a delete's pod half goes
 through `ingest::remove_resource`, which refuses anything not a direct,
@@ -25,7 +34,9 @@ for `within_quota`. Follow-ups: (a) RDF/XML output is malformed for a
 predicate whose fragment has no valid XML local-name ending — H0's
 escaping makes non-ASCII keys such as `ключ` hit it (keys `""` and `"123"`
 already did); (b) H0 changes how a stored raw key containing `%` decodes —
-Decision C covers development pods. Divergences from the plan: resync
+Decision C covers development pods; an AS2 note written before H0 with a
+raw `%XX` key that is now a non-canonical escape fails to decode and drops
+out of timelines (development data, under Decision C). Divergences from the plan: resync
 removes through `ingest::remove_resource` rather than a bare `remove`; the
 Records row also says that what a Solid app creates in a collection folder
 inherits its public read, and that a document named like a collection can
@@ -207,7 +218,11 @@ JSON with `faithful::decode` of its own graph: the JSON it was written
 from. The rule lives in the Solid read path and names no protocol.
 
 - **Negotiation** is a new function in `adapters/solid`, used only by the
-  LDP read path, returning `Rdf(WriteFormat) | Json`.
+  LDP read path, returning `Rdf(WriteFormat) | Json`. Every caller of
+  `ldp::read` gets the rule, so the internal API's file read
+  (`GET /internal/v1/accounts/{username}/files/{*path}`, a service reading
+  on a member's behalf) also answers a faithful resource's JSON when its
+  `Accept` strictly prefers it. Kept deliberately: it is the same read.
   `domain::syntax::negotiate` and its other callers (the profile, the
   storage description) are unchanged. JSON is chosen only when
   `application/json` is in `Accept` with a `q` **strictly greater** than the
@@ -305,9 +320,10 @@ Record writes are pod writes and count against the member's quota, as
 op, check `within_quota` with the request body's size before the commit and
 answer the same 400 `InvalidRequest` "the pod is at its quota" as
 `putPreferences`. Deletes are never refused for quota. `within_quota` walks
-the pod directory synchronously; that cost now lands on every like. It is
-accepted here and named beside listing bounds as a follow-up (a cached
-usage figure).
+the pod directory on every check — on the blocking pool, not an async
+worker, since the stage 4b review — so that cost now lands on every like.
+It is accepted here and named beside listing bounds as a follow-up (a
+cached usage figure).
 
 ## Data flow (after this part)
 

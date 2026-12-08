@@ -917,6 +917,31 @@ pub async fn collections(blocks: &mut PodBlocks, root: Cid) -> Result<Vec<String
     Ok(names)
 }
 
+/// Every key the repo at `root` (the head commit) holds, `collection/rkey`,
+/// with its record's CID, in key order: one read of the commit, one walk of
+/// the MST (stage 4b, H7's resync).
+pub async fn entries(blocks: &mut PodBlocks, root: Cid) -> Result<Vec<(String, Cid)>, RepoError> {
+    let data = read_commit(blocks, root).await?.data;
+    let mut out = Vec::new();
+    let mut tree = atrium_repo::mst::Tree::open(&mut *blocks, data);
+    let stream = tree.entries();
+    tokio::pin!(stream);
+    use futures::StreamExt;
+    while let Some(entry) = stream.next().await {
+        out.push(entry?);
+    }
+    Ok(out)
+}
+
+/// The record block `cid`, as the wire carries it (`data_model::to_json`) —
+/// what `list_records` answers for one entry.
+pub async fn record_at(blocks: &mut PodBlocks, cid: Cid) -> Result<Value, RepoError> {
+    let bytes = blocks.read_block(cid).await?;
+    let ipld: Ipld = serde_ipld_dagcbor::from_slice(&bytes)
+        .map_err(|e| RepoError::Repo(format!("a record block does not parse: {e}")))?;
+    Ok(crate::data_model::to_json(&ipld))
+}
+
 /// A CAR of the requested blocks that exist, framed with the repo's current
 /// root as its header root (stage 3, A).
 ///
