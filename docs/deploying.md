@@ -154,11 +154,25 @@ configured, the API does not exist (`404`).
 | `DELETE` | `/accounts/{username}` | — | `204` | `404` |
 | `POST` | `/password-resets` | `{email}` | `201 {resetUrl, expiresAt}`, or `204` for an unknown email or within five minutes of the last link | — |
 | `POST` | `/agents` | `{username, webId}` | `201 {username, webId, clientId, clientSecret}` | `409 {error: "username_taken" \| "webid_linked"}`, `422 {error: "validation", field, reason}`, `422 {error: "webid_unverified", reason}` |
+| `PUT` | `/accounts/{username}/files/{*path}` | raw bytes; `Content-Type` is kept | `201 {url}` created, `204` replaced | `404` no account, `413` over 10 MiB, `422 {error: "validation", field: "path" \| "content_type" \| "body", reason}`, `507` over the member's quota |
+| `DELETE` | `/accounts/{username}/files/{*path}` | — | `204` | `404`, `422` bad path |
 
 A reset link works once, for an hour, on `/reset` on the apex. brolly sends
 no mail; the front end emails the link. Setting a password ends every session
 the member has, and the page then sends them to `BROLLY_ACCOUNT_HOME` (or
 `/login`).
+
+The file routes write into a member's pod on their behalf, through the same
+code a member's own `PUT` of a binary uses, so resource metadata, container
+membership, intermediate containers and the pod quota behave identically.
+`path` is relative to the storage root and must start with `bt/`: segments use
+only `[A-Za-z0-9._-]`, with no `.`/`..`, no empty segment, no trailing `/` and
+no `.acl` or `.meta` name. Accepted types are `image/jpeg`, `image/png`,
+`image/webp`, `image/gif` and `application/json`. `url` is the file's public
+address, `https://<username>.<base domain>/~/<path>`. On the first write,
+if `bt/` has no `.acl`, one is created: the owner holds Read, Write and
+Control, everyone holds Read, both inherited by everything under `bt/`. An
+existing `.acl` is never replaced.
 
 A body that is not readable JSON with the expected fields answers
 `422 {error: "validation", field: "body", reason}`. Accounts the service

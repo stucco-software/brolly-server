@@ -236,6 +236,23 @@ pub struct AuthorizeParams {
     /// all, `login` forces the login page. Matched on exact values; any other
     /// value — or none at all — is today's behaviour.
     prompt: Option<String>,
+    /// OIDC `login_hint`: the client's guess at who is logging in. Used only to
+    /// prefill the login form's username (relayed as `?username=`, which
+    /// `/login` validates before echoing). Deliberately absent from
+    /// `authorize_target`: the post-login re-entry has a session already.
+    login_hint: Option<String>,
+}
+
+/// The no-session redirect to `/login`. A `login_hint` rides along as
+/// `username` — raw, because `/login` is the one place that validates it
+/// before rendering, so there is a single gate rather than two that can drift.
+fn login_redirect(next: &str, login_hint: Option<&str>) -> String {
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query.append_pair("next", next);
+    if let Some(hint) = login_hint {
+        query.append_pair("username", hint);
+    }
+    format!("/login?{}", query.finish())
 }
 
 /// Rebuild the query string, so the login redirect can send the member back to
@@ -439,10 +456,8 @@ pub async fn authorize(
         _ => {
             // Send them to log in, and back to this exact request afterwards.
             let next = authorize_target(&params);
-            let query: String = form_urlencoded::Serializer::new(String::new())
-                .append_pair("next", &next)
-                .finish();
-            return Redirect::to(&format!("/login?{query}")).into_response();
+            return Redirect::to(&login_redirect(&next, params.login_hint.as_deref()))
+                .into_response();
         }
     };
 
@@ -1204,6 +1219,17 @@ mod tests {
     }
 
     #[test]
+    fn a_login_hint_becomes_a_username_on_the_login_redirect() {
+        let with = login_redirect("/oauth/solid/authorize?a=b", Some("al ice&x"));
+        assert_eq!(
+            with,
+            "/login?next=%2Foauth%2Fsolid%2Fauthorize%3Fa%3Db&username=al+ice%26x"
+        );
+        // No hint, no `username` pair — not an empty one.
+        assert!(!login_redirect("/x", None).contains("username"));
+    }
+
+    #[test]
     fn the_login_redirect_reconstructs_the_whole_request() {
         let params = AuthorizeParams {
             response_type: Some("code".into()),
@@ -1216,9 +1242,12 @@ mod tests {
             code_challenge_method: Some("S256".into()),
             dpop_jkt: None,
             prompt: Some("login".into()),
+            login_hint: Some("alice".into()),
         };
         let target = authorize_target(&params);
         assert!(target.starts_with("/oauth/solid/authorize?"));
+        // The hint is for the login form only; re-entry has a session.
+        assert!(!target.contains("login_hint") && !target.contains("alice"));
         for expected in [
             "response_type=code",
             "client_id=urn%3Auuid%3Aabc",
