@@ -245,12 +245,28 @@ pub async fn apps_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<(String, 
 /// `read:statuses` — but never the other way round, and `write` never implies
 /// `read`. Getting the direction wrong hands a posting-only app the ability to
 /// read direct messages.
+///
+/// The legacy `follow` scope predates the granular ones and stands for
+/// [`FOLLOW_SCOPES`]; apps still ask for it, so it still counts.
 pub fn has_scope(granted: &str, required: &str) -> bool {
     let (family, _) = required.split_once(':').unwrap_or((required, ""));
-    granted
-        .split_whitespace()
-        .any(|scope| scope == required || scope == family)
+    granted.split_whitespace().any(|scope| {
+        scope == required
+            || scope == family
+            || (scope == "follow" && FOLLOW_SCOPES.contains(&required))
+    })
 }
+
+/// What Mastodon's deprecated `follow` scope covers: follows, blocks and
+/// mutes, read and write.
+const FOLLOW_SCOPES: &[&str] = &[
+    "read:follows",
+    "write:follows",
+    "read:blocks",
+    "write:blocks",
+    "read:mutes",
+    "write:mutes",
+];
 
 #[cfg(test)]
 mod tests {
@@ -277,6 +293,25 @@ mod tests {
         assert!(!has_scope("write", "read"));
         assert!(!has_scope("write write:statuses", "read:statuses"));
         assert!(!has_scope("read", "follow"));
+    }
+
+    #[test]
+    fn the_legacy_follow_scope_covers_follows_blocks_and_mutes() {
+        // Mastodon's `follow` predates the granular scopes, and apps still ask
+        // for it: it stands for exactly these six.
+        for required in [
+            "read:follows",
+            "write:follows",
+            "read:blocks",
+            "write:blocks",
+            "read:mutes",
+            "write:mutes",
+        ] {
+            assert!(has_scope("follow", required), "{required}");
+        }
+        assert!(!has_scope("follow", "read"));
+        assert!(!has_scope("follow", "read:statuses"));
+        assert!(!has_scope("follow", "write:statuses"));
     }
 
     #[test]

@@ -1381,3 +1381,233 @@ async fn notifications_need_a_session() {
     let (status, _, _) = get_public(&h, "/api/v1/notifications").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+// --- BR3: what Mastodon apps expect --------------------------------------------
+
+impl Harness {
+    /// A Mastodon bearer token for `username`, granted exactly `scopes`.
+    async fn bearer(&self, username: &str, scopes: &str) -> String {
+        let app = brolly_mastodon::oauth::register_app(
+            &self.db.pool,
+            "Phanpy",
+            &["https://app.example/cb".into()],
+            scopes,
+            None,
+        )
+        .await
+        .unwrap();
+        brolly_mastodon::oauth::issue_token(
+            &self.db.pool,
+            &app.app.client_id,
+            self.ids[username],
+            scopes,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Call the Mastodon API on the apex with a bearer token.
+    async fn bearer_api(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+    ) -> (StatusCode, Value, axum::http::HeaderMap) {
+        self.send(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, BASE)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn disable(&self, username: &str) {
+        sqlx::query("UPDATE users SET status = 'disabled' WHERE username = $1")
+            .bind(username)
+            .execute(&self.db.pool)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_legacy_follow_scope_can_follow() {
+    // Mastodon's `follow` predates `write:follows`, and apps still ask for it.
+    let h = harness().await;
+    let token = h.bearer("bob", "follow").await;
+    let path = format!("/api/v1/accounts/{}/follow", h.account_id("alice"));
+    let (status, body, _) = h.bearer_api("POST", &path, &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(has(&h, "alice", Role::Follower, "bob"));
+}
+
+#[tokio::test]
+async fn following_needs_a_follow_scope() {
+    let h = harness().await;
+    let token = h.bearer("bob", "read").await;
+    let path = format!("/api/v1/accounts/{}/follow", h.account_id("alice"));
+    let (status, _, _) = h.bearer_api("POST", &path, &token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!has(&h, "alice", Role::Follower, "bob"));
+}
+
+#[tokio::test]
+async fn notifications_need_a_read_scope() {
+    let h = harness().await;
+    let token = h.bearer("alice", "write").await;
+    let (status, _, _) = h.bearer_api("GET", "/api/v1/notifications", &token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let token = h.bearer("alice", "read:notifications").await;
+    let (status, _, _) = h.bearer_api("GET", "/api/v1/notifications", &token).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_disabled_account_can_be_unfollowed_but_not_followed() {
+    let h = harness().await;
+    follow(&h, "bob", "alice").await;
+    h.disable("alice").await;
+    let (status, body, _) = h
+        .api(
+            "POST",
+            &format!("/api/v1/accounts/{}/unfollow", h.account_id("alice")),
+            "bob",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["following"], false);
+    assert!(!has(&h, "bob", Role::Following, "alice"));
+
+    let (status, _, _) = h
+        .api(
+            "POST",
+            &format!("/api/v1/accounts/{}/follow", h.account_id("alice")),
+            "bob",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!has(&h, "bob", Role::Requested, "alice"));
+}
+
+#[tokio::test]
+async fn follower_lists_leave_out_the_disabled_and_the_waiting() {
+    let h = harness().await;
+    follow(&h, "bob", "alice").await;
+    follow(&h, "mallory", "alice").await;
+    h.disable("bob").await;
+    let names = |body: &Value| -> Vec<String> {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["username"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (_, body, _) = get_public(
+        &h,
+        &format!("/api/v1/accounts/{}/followers", h.account_id("alice")),
+    )
+    .await;
+    assert_eq!(names(&body), vec!["mallory".to_string()], "bob is disabled");
+
+    h.set_locked("mallory", true);
+    follow(&h, "alice", "mallory").await;
+    let (_, body, _) = get_public(
+        &h,
+        &format!("/api/v1/accounts/{}/followers", h.account_id("mallory")),
+    )
+    .await;
+    assert_eq!(names(&body), Vec::<String>::new(), "alice is only pending");
+}
+
+#[tokio::test]
+async fn an_undated_follow_is_a_notification_from_the_epoch() {
+    // A follow recorded before BR5 has no time. It is still a follow.
+    let h = harness().await;
+    follow(&h, "mallory", "alice").await;
+    h.pod("alice")
+        .write(|w| {
+            w.insert(&[oxigraph::model::Quad::new(
+                oxigraph::model::NamedNode::new_unchecked(actor("alice")),
+                oxigraph::model::NamedNode::new_unchecked(follows::AS_FOLLOWERS),
+                oxigraph::model::NamedNode::new_unchecked(actor("bob")),
+                oxigraph::model::NamedNode::new_unchecked(format!("{}#social", actor("alice"))),
+            )])
+        })
+        .unwrap();
+    let (status, body, _) = h.api("GET", "/api/v1/notifications", "alice", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 2, "{body}");
+    let dated = body[0]["created_at"].as_str().unwrap();
+    assert_eq!(body[0]["account"]["username"], "mallory");
+    // Mastodon's format: milliseconds.
+    assert_eq!((dated.len(), &dated[19..20]), (24, "."), "{dated}");
+    assert!(dated.ends_with('Z'), "{dated}");
+    assert_eq!(body[1]["account"]["username"], "bob");
+    assert_eq!(body[1]["created_at"], "1970-01-01T00:00:00.000Z");
+    assert!(
+        body[1]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("1970-01-01T00:00:00")
+    );
+}
+
+#[tokio::test]
+async fn notifications_page_by_id() {
+    let h = harness().await;
+    follow(&h, "bob", "alice").await;
+    follow(&h, "mallory", "alice").await;
+    let page = |query: String| {
+        let h = &h;
+        async move {
+            let (status, body, _) = h
+                .api(
+                    "GET",
+                    &format!("/api/v1/notifications?{query}"),
+                    "alice",
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body.as_array()
+                .unwrap()
+                .iter()
+                .map(|n| {
+                    (
+                        n["id"].as_str().unwrap().to_string(),
+                        n["account"]["username"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let encode = |id: &str| form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>();
+
+    let first = page("limit=1".into()).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].1, "mallory");
+    let next = page(format!("limit=1&max_id={}", encode(&first[0].0))).await;
+    assert_eq!(
+        next.iter().map(|n| n.1.as_str()).collect::<Vec<_>>(),
+        ["bob"]
+    );
+    let after = page(format!("max_id={}", encode(&next[0].0))).await;
+    assert!(after.is_empty(), "{after:?}");
+
+    // Newer than bob's: since_id gives the newest, min_id the nearest.
+    let newer = page(format!("since_id={}", encode(&next[0].0))).await;
+    assert_eq!(
+        newer.iter().map(|n| n.1.as_str()).collect::<Vec<_>>(),
+        ["mallory"]
+    );
+    let newest = page("limit=1&since_id=0".into()).await;
+    assert_eq!(newest[0].1, "mallory");
+    let nearest = page("limit=1&min_id=0".into()).await;
+    assert_eq!(nearest[0].1, "bob");
+}

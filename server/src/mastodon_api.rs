@@ -159,15 +159,20 @@ async fn author_for(state: &AppState, user: &User) -> translate::Author {
     }
 }
 
-/// Resolve an actor IRI to a local member, if it is one.
-async fn local_author(state: &AppState, actor: &str) -> Option<translate::Author> {
+/// The username behind an actor IRI, if it is one of ours.
+fn local_username(state: &AppState, actor: &str) -> Option<String> {
     // An actor IRI is `https://<user>.<base>/actor`; the WebID helper already
     // knows how to read a username out of one of ours, and returns None for
     // anything remote.
-    let username = actor
+    actor
         .strip_suffix("/actor")
         .map(|base| format!("{base}/profile#me"))
-        .and_then(|webid| webid::local_username(&webid, &state.base_domain))?;
+        .and_then(|webid| webid::local_username(&webid, &state.base_domain))
+}
+
+/// Resolve an actor IRI to a local member, if it is one.
+async fn local_author(state: &AppState, actor: &str) -> Option<translate::Author> {
+    let username = local_username(state, actor)?;
     // The public timeline is unauthenticated, and this is where each note's
     // author is resolved for it — a disabled account's posts must vanish
     // here, since nothing upstream of this filters by status.
@@ -284,27 +289,45 @@ fn repeated(query: Option<&str>, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The user an account id names, whatever their status.
+async fn account_user(state: &AppState, id: &str) -> Option<User> {
+    let uuid = translate::account_id_to_uuid(id)?;
+    db::find_by_id(&state.pool, uuid).await.ok().flatten()
+}
+
+/// The active member an account id names. A disabled account answers as one
+/// that isn't there, as it does everywhere else on the Client API.
+async fn member(state: &AppState, id: &str) -> Option<User> {
+    account_user(state, id).await.filter(User::is_active)
+}
+
 /// Mastodon's Relationship entity between `viewer` and `other`, read from the
-/// viewer's own #social graph: their pod is the source of truth for whom they
-/// follow, who follows them, and what is waiting either way (BR3). `other_id`
-/// is echoed as the client sent it; with no `other`, every field is false.
-fn relationship(state: &AppState, viewer: &User, other_id: &str, other: Option<&User>) -> Value {
-    let (following, followed_by, requested, requested_by) =
-        match (other, state.stores.pod(viewer.id)) {
-            (Some(other), Ok(pod)) => {
-                let read = pod.read_store();
-                let me = webid::actor(&viewer.username, &state.base_domain);
-                let them = webid::actor(&other.username, &state.base_domain);
-                let has = |role| follows::edge(&read, &me, role, &them).is_some();
-                (
-                    has(Role::Following),
-                    has(Role::Follower),
-                    has(Role::Requested),
-                    has(Role::Pending),
-                )
-            }
-            _ => (false, false, false, false),
-        };
+/// viewer's own #social graph in `pod`: their pod is the source of truth for
+/// whom they follow, who follows them, and what is waiting either way (BR3).
+/// `other_id` is echoed as the client sent it; with no `other`, or no pod,
+/// every field is false.
+fn relationship(
+    state: &AppState,
+    viewer: &User,
+    pod: Option<&Pod>,
+    other_id: &str,
+    other: Option<&User>,
+) -> Value {
+    let (following, followed_by, requested, requested_by) = match (other, pod) {
+        (Some(other), Some(pod)) => {
+            let read = pod.read_store();
+            let me = webid::actor(&viewer.username, &state.base_domain);
+            let them = webid::actor(&other.username, &state.base_domain);
+            let has = |role| follows::edge(&read, &me, role, &them).is_some();
+            (
+                has(Role::Following),
+                has(Role::Follower),
+                has(Role::Requested),
+                has(Role::Pending),
+            )
+        }
+        _ => (false, false, false, false),
+    };
     json!({
         "id": other_id,
         "following": following,
@@ -345,18 +368,19 @@ pub async fn relationships(
     };
 
     // An id that names no active member answers the empty relationship, as
-    // Mastodon does for an account you have nothing to do with.
+    // Mastodon does for an account you have nothing to do with. The viewer's
+    // pod is opened once, for every id.
+    let pod = state.stores.pod(user.id).ok();
     let mut relationships = Vec::new();
     for id in repeated(query.as_deref(), "id") {
-        let other = match translate::account_id_to_uuid(&id) {
-            Some(uuid) => db::find_by_id(&state.pool, uuid)
-                .await
-                .ok()
-                .flatten()
-                .filter(User::is_active),
-            None => None,
-        };
-        relationships.push(relationship(&state, &user, &id, other.as_ref()));
+        let other = member(&state, &id).await;
+        relationships.push(relationship(
+            &state,
+            &user,
+            pod.as_deref(),
+            &id,
+            other.as_ref(),
+        ));
     }
     Json(relationships).into_response()
 }
@@ -418,12 +442,8 @@ async fn follow_list(
     if wrong_host(state, headers) {
         return not_found();
     }
-    let Some(uuid) = translate::account_id_to_uuid(id) else {
+    let Some(user) = member(state, id).await else {
         return not_found();
-    };
-    let user = match db::find_by_id(&state.pool, uuid).await {
-        Ok(Some(user)) if user.is_active() => user,
-        _ => return not_found(),
     };
     let Ok(pod) = state.stores.pod(user.id) else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
@@ -453,6 +473,9 @@ async fn follow_list(
     response
 }
 
+/// `GET /api/v1/accounts/{id}/followers` — who follows the member, as their
+/// `/followers` collection publishes it. A request still waiting is not a
+/// follower, and a disabled member is not listed.
 pub async fn account_followers(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -462,6 +485,8 @@ pub async fn account_followers(
     follow_list(&state, &headers, &id, q, Role::Follower, "followers").await
 }
 
+/// `GET /api/v1/accounts/{id}/following` — whom the member follows. A follow
+/// still waiting on approval is not listed until it is accepted.
 pub async fn account_following(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -496,6 +521,11 @@ pub async fn unfollow_account(
     follow_or_unfollow(&state, &headers, &method, &uri, &id, false).await
 }
 
+/// Follow or unfollow, as the viewer: one `Follow` or `Undo`, published from
+/// their outbox like any other activity, so both sides change the way they
+/// would for a client of the outbox (BR2). Answers the Relationship as it
+/// stands after, which is what a Mastodon app redraws its button from: a
+/// locked account answers `requested`, not `following`.
 async fn follow_or_unfollow(
     state: &AppState,
     headers: &HeaderMap,
@@ -514,12 +544,13 @@ async fn follow_or_unfollow(
     if !oauth::has_scope(&grant.scopes, "write:follows") {
         return error(StatusCode::FORBIDDEN, "This action requires follow scope");
     }
-    let Some(target) = translate::account_id_to_uuid(id) else {
+    // A disabled account can't be followed, but can be unfollowed: the
+    // viewer's side is theirs to clear, whatever became of the other.
+    let Some(target) = account_user(state, id)
+        .await
+        .filter(|target| !follow || target.is_active())
+    else {
         return not_found();
-    };
-    let target = match db::find_by_id(&state.pool, target).await {
-        Ok(Some(target)) if target.is_active() => target,
-        _ => return not_found(),
     };
     if target.id == user.id {
         return error(
@@ -562,7 +593,7 @@ async fn follow_or_unfollow(
             tracing::error!(error = %e, "dropping a legacy follow failed");
             return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
         }
-        return Json(relationship(state, &user, id, Some(&target))).into_response();
+        return Json(relationship(state, &user, Some(&pod), id, Some(&target))).into_response();
     }
 
     let activity = if follow {
@@ -582,7 +613,7 @@ async fn follow_or_unfollow(
             return error(StatusCode::INTERNAL_SERVER_ERROR, "Delivery failed");
         }
     }
-    Json(relationship(state, &user, id, Some(&target))).into_response()
+    Json(relationship(state, &user, Some(&pod), id, Some(&target))).into_response()
 }
 
 // --- timelines -----------------------------------------------------------------
@@ -1577,7 +1608,7 @@ async fn resolve_request(
         None => tracing::warn!(%follower, "no Follow to {answer}: the request predates BR5"),
     }
 
-    Json(relationship(state, &user, id, Some(&requester))).into_response()
+    Json(relationship(state, &user, Some(&pod), id, Some(&requester))).into_response()
 }
 
 pub async fn authorize_follow(
@@ -1608,11 +1639,32 @@ pub async fn reject_follow(
 
 // --- notifications -----------------------------------------------------------------
 
+/// A notification's time for an edge recorded before BR5, which kept none:
+/// the epoch, at `edge_now`'s fixed width so ids still sort as text, and an
+/// undated follow is still a follow.
+const UNDATED: &str = "1970-01-01T00:00:00.000000000Z";
+
+/// An edge's time as Mastodon writes one: milliseconds. Edge times keep nine
+/// fraction digits so they sort as text; a client wants three.
+fn millis(time: &str) -> String {
+    match (time.get(..23), time.as_bytes().get(19)) {
+        (Some(head), Some(b'.')) if time.len() == UNDATED.len() && time.ends_with('Z') => {
+            format!("{head}Z")
+        }
+        _ => time.to_string(),
+    }
+}
+
 /// `GET /api/v1/notifications` — the follow kinds only: `follow` from the
 /// follower edges, `follow_request` from the pending ones, newest first,
 /// filtered by `types[]` and `exclude_types[]`. Mentions, favourites and the
 /// rest are not built yet; answering the kinds we have is honest, and is
 /// what lets a Mastodon app approve a request.
+///
+/// An id is `"{time}|{kind}|{account id}"`, so ids sort as text in the order
+/// the list is in, and `max_id`, `since_id` and `min_id` compare them as text
+/// before `limit` applies. As in Mastodon, `since_id` gives the newest page
+/// above it, and `min_id` the page just above it.
 pub async fn notifications(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1623,26 +1675,29 @@ pub async fn notifications(
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    let (user, _, _) = match authenticated(&state, &headers, &method, &uri).await {
+    let (user, grant, _) = match authenticated(&state, &headers, &method, &uri).await {
         Ok(member) => member,
         Err(refused) => return refused,
     };
+    if !oauth::has_scope(&grant.scopes, "read:notifications") {
+        return error(StatusCode::FORBIDDEN, "This action requires read scope");
+    }
     let Ok(pod) = state.stores.pod(user.id) else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
     };
-    let types = repeated(query.as_deref(), "types");
-    let excluded = repeated(query.as_deref(), "exclude_types");
+    let query = query.as_deref();
+    let one = |name: &str| repeated(query, name).into_iter().next();
+    let types = repeated(query, "types");
+    let excluded = repeated(query, "exclude_types");
     let wanted = |kind: &str| {
         (types.is_empty() || types.iter().any(|t| t == kind)) && !excluded.iter().any(|t| t == kind)
     };
-    let limit = page_limit(
-        repeated(query.as_deref(), "limit")
-            .first()
-            .and_then(|n| n.parse().ok()),
-    );
+    let limit = page_limit(one("limit").and_then(|n| n.parse().ok()));
     let me = webid::actor(&user.username, &state.base_domain);
-    // Bound before the loop, so no read of the pod is held across its awaits.
-    let mut found: Vec<(&str, follows::Edge)> = Vec::new();
+
+    // Every wanted edge, by the local member it names. Bound before the
+    // awaits, so no read of the pod is held across them.
+    let mut found: Vec<(String, &str, String)> = Vec::new();
     {
         let read = pod.read_store();
         for (kind, role) in [
@@ -1650,28 +1705,80 @@ pub async fn notifications(
             ("follow_request", Role::Pending),
         ] {
             if wanted(kind) {
-                found.extend(
-                    follows::edges(&read, &me, role)
-                        .into_iter()
-                        .map(|e| (kind, e)),
-                );
+                for edge in follows::edges(&read, &me, role) {
+                    if let Some(username) = local_username(&state, &edge.actor) {
+                        let time = edge.since.unwrap_or_else(|| UNDATED.to_string());
+                        found.push((time, kind, username));
+                    }
+                }
             }
         }
     }
-    // Newest first across both kinds; undated (pre-BR5) edges last.
-    found.sort_by(|a, b| b.1.since.cmp(&a.1.since));
+    // The ids need account ids, so the members behind the edges are read in
+    // one query, active only: a disabled follower is no notification, and
+    // dropping them here keeps a page full.
+    let usernames: Vec<&str> = found.iter().map(|(_, _, name)| name.as_str()).collect();
+    let ids: std::collections::HashMap<String, uuid::Uuid> =
+        match sqlx::query_as::<_, (String, uuid::Uuid)>(
+            "SELECT username, id FROM users WHERE username = ANY($1) AND status = 'active'",
+        )
+        .bind(&usernames)
+        .fetch_all(&state.pool)
+        .await
+        {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(e) => {
+                tracing::error!(error = %e, "reading the members behind notifications failed");
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Notifications unavailable",
+                );
+            }
+        };
+    let mut entries: Vec<(String, &str, String, String)> = found
+        .into_iter()
+        .filter_map(|(time, kind, username)| {
+            let account = translate::encode_account_id(*ids.get(&username)?);
+            Some((format!("{time}|{kind}|{account}"), kind, time, username))
+        })
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let max_id = one("max_id");
+    let since_id = one("since_id");
+    let min_id = one("min_id");
+    entries.retain(|(id, ..)| {
+        max_id.as_ref().is_none_or(|max| id < max)
+            && since_id.as_ref().is_none_or(|since| id > since)
+            && min_id.as_ref().is_none_or(|min| id > min)
+    });
+    // `min_id` pages forward from the cursor: the `limit` nearest above it,
+    // still answered newest first.
+    let page = if min_id.is_some() {
+        let skip = entries.len().saturating_sub(limit);
+        entries.split_off(skip)
+    } else {
+        entries.truncate(limit);
+        entries
+    };
+
     let mut out = Vec::new();
-    for (kind, edge) in found.into_iter().take(limit) {
-        if let Some(author) = local_author(&state, &edge.actor).await {
-            let account = translate::account(&author, &state.base_domain);
-            let since = edge.since.unwrap_or_default();
-            out.push(json!({
-                "id": format!("{since}|{kind}|{}", account["id"].as_str().unwrap_or_default()),
-                "type": kind,
-                "created_at": since,
-                "account": account,
-            }));
-        }
+    for (id, kind, time, username) in page {
+        let Some(member) = db::find_by_username(&state.pool, &username)
+            .await
+            .ok()
+            .flatten()
+            .filter(User::is_active)
+        else {
+            continue;
+        };
+        let account = translate::account(&author_for(&state, &member).await, &state.base_domain);
+        out.push(json!({
+            "id": id,
+            "type": kind,
+            "created_at": millis(&time),
+            "account": account,
+        }));
     }
     Json(out).into_response()
 }
