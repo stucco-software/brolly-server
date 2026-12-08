@@ -852,3 +852,63 @@ async fn an_accept_for_a_follow_nobody_sent_changes_nothing() {
         .unwrap();
     assert!(!has(&h, "bob", Role::Following, "alice"));
 }
+
+// --- BR2: undoing a follow -----------------------------------------------------
+
+async fn follow(h: &Harness, from: &str, to: &str) -> String {
+    let (_, follow) = h
+        .publish_solid(from, from, &json!({"type": "Follow", "object": actor(to)}))
+        .await;
+    follow["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn undoing_a_follow_ends_it_in_both_pods() {
+    let h = harness().await;
+    let id = follow(&h, "bob", "alice").await;
+    assert!(has(&h, "alice", Role::Follower, "bob") && has(&h, "bob", Role::Following, "alice"));
+    h.publish_solid("bob", "bob", &json!({"type": "Undo", "object": id}))
+        .await;
+    assert!(!has(&h, "alice", Role::Follower, "bob"));
+    assert!(!has(&h, "bob", Role::Following, "alice"));
+}
+
+#[tokio::test]
+async fn undoing_a_request_withdraws_it_in_both_pods() {
+    let h = harness().await;
+    h.set_locked("alice", true);
+    let id = follow(&h, "bob", "alice").await;
+    assert!(has(&h, "alice", Role::Pending, "bob") && has(&h, "bob", Role::Requested, "alice"));
+    h.publish_solid("bob", "bob", &json!({"type": "Undo", "object": id}))
+        .await;
+    assert!(!has(&h, "alice", Role::Pending, "bob"));
+    assert!(!has(&h, "bob", Role::Requested, "alice"));
+}
+
+#[tokio::test]
+async fn an_undo_reaches_the_followee_even_when_they_do_not_follow_back() {
+    // The Undo's object is bob's own Follow id, which names bob's host; it
+    // used to resolve to bob's own inbox.
+    let h = harness().await;
+    let id = follow(&h, "bob", "alice").await;
+    h.publish_solid("bob", "bob", &json!({"type": "Undo", "object": id}))
+        .await;
+    let undos = brolly_activitypub::inbox::timeline(
+        &h.pod("alice").read_store(),
+        &inbox_of("alice"),
+        &["Undo"],
+        10,
+        None,
+    );
+    assert_eq!(undos.len(), 1);
+}
+
+#[tokio::test]
+async fn nobody_can_undo_someone_elses_follow() {
+    let h = harness().await;
+    let id = follow(&h, "bob", "alice").await;
+    h.publish_solid("mallory", "mallory", &json!({"type": "Undo", "object": id}))
+        .await;
+    assert!(has(&h, "alice", Role::Follower, "bob"));
+    assert!(has(&h, "bob", Role::Following, "alice"));
+}

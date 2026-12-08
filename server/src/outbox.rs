@@ -405,6 +405,28 @@ pub async fn deliver(
         });
     }
 
+    // An Undo of the author's own Follow ends their side of it, whether it
+    // was still a request or already a follow (BR2 (4)). The Follow is read
+    // from the author's own copy, so only the follower who sent it can undo
+    // it.
+    if activity["type"] == "Undo"
+        && let Some(follow) = activity["object"].as_str()
+    {
+        let _ = author_pod.write(|w| {
+            let Some(sent) = brolly_store::collection::read_record(&*w, follow) else {
+                return Ok(());
+            };
+            if sent["type"] != "Follow" || sent["actor"] != actor {
+                return Ok(());
+            }
+            let Some(followee) = sent["object"].as_str() else {
+                return Ok(());
+            };
+            follows::drop(w, actor, Role::Following, followee)?;
+            follows::drop(w, actor, Role::Requested, followee)
+        });
+    }
+
     // Bound before the loop, so no read of the pod is held across its awaits.
     let inboxes = recipients(state, &author_pod.read_store(), actor, activity);
     for inbox in inboxes {
@@ -623,6 +645,21 @@ fn recipients(
             .collect();
     }
 
+    // An Undo of the author's own Follow goes to whoever it followed. Its
+    // object is the Follow's id, on the author's own host, so routing by the
+    // object would send it back to the author.
+    if activity["type"] == "Undo"
+        && let Some(follow) = activity["object"].as_str()
+        && let Some(sent) = brolly_store::collection::read_record(author_pod, follow)
+        && sent["type"] == "Follow"
+        && sent["actor"] == actor
+        && let Some(followee) = sent["object"].as_str()
+    {
+        return inbox_of_actor_or_note(state, followee)
+            .into_iter()
+            .collect();
+    }
+
     let mut inboxes: Vec<String> = follows::followers(author_pod, actor)
         .into_iter()
         .map(|follower| inbox_for(&follower))
@@ -797,6 +834,26 @@ async fn deliver_locally(
                 )?;
             }
             Ok(())
+        });
+    }
+
+    // An Undo arriving at the followee ends their side (BR2 (5)): the follower
+    // edge, or the request still waiting. The Follow is read from this
+    // member's own inbox, and counts only if the undoer sent it, to them.
+    if activity["type"] == "Undo"
+        && let Some(follow) = activity["object"].as_str()
+        && let Some(undoer) = activity["actor"].as_str()
+    {
+        let _ = pod.write(|w| {
+            let received = brolly_store::collection::read_record(&*w, follow);
+            let theirs = received.is_some_and(|f| {
+                f["type"] == "Follow" && f["actor"] == undoer && f["object"] == me.as_str()
+            });
+            if !theirs {
+                return Ok(());
+            }
+            follows::drop(w, &me, Role::Follower, undoer)?;
+            follows::drop(w, &me, Role::Pending, undoer)
         });
     }
 }
