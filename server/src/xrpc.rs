@@ -1447,13 +1447,27 @@ async fn ingest_written(state: &AppState, user: &User, ops: &[brolly_atproto::re
 /// lock is held from before the commit until the pod copy is written, so
 /// the pod sees one member's writes in commit order. The compare-and-set
 /// inside `perform_write` stays; with the lock it guards `swapCommit`'s and
-/// `swapRecord`'s checks.
+/// `swapRecord`'s checks. Quota first (H8), then the member's lock (H6).
 async fn commit_write(
     state: &AppState,
     user: &User,
     writes: Vec<brolly_atproto::repo::PlannedWrite>,
     head: HeadSwap,
+    incoming: usize,
 ) -> Result<Landed, Response> {
+    // Records are pod data, so a write that adds one counts against the
+    // member's quota, measured with the request body's size, as
+    // putPreferences is (stage 4b, H8). Deletes are never refused. Before
+    // the lock: a refusal waits on nobody.
+    if writes.iter().any(|write| !write.is_delete())
+        && !crate::pod::within_quota(state, user, incoming)
+    {
+        return Err(xrpc_error(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "the pod is at its quota",
+        ));
+    }
     let _serial = state.member_locks.lock(user.id).await;
     let landed = perform_write(state, user, writes, head).await?;
     announce(state, &did_of(user, state), &landed).await;
@@ -1533,7 +1547,7 @@ async fn create_record(
         None => HeadSwap::Plain,
     };
 
-    let landed = match commit_write(&state, &user, vec![write], head).await {
+    let landed = match commit_write(&state, &user, vec![write], head, body.len()).await {
         Ok(landed) => landed,
         Err(response) => return private(response),
     };
@@ -1658,7 +1672,7 @@ async fn put_record(
         None => HeadSwap::Plain,
     };
 
-    let landed = match commit_write(&state, &user, vec![write], head).await {
+    let landed = match commit_write(&state, &user, vec![write], head, body.len()).await {
         Ok(landed) => landed,
         Err(response) => return private(response),
     };
@@ -1744,11 +1758,18 @@ async fn swap_record(
         Err(e) => return private(write_refused(e)),
     };
 
-    let landed =
-        match commit_write(&state, &user, vec![write], HeadSwap::AtCommit(swap_commit)).await {
-            Ok(landed) => landed,
-            Err(response) => return private(response),
-        };
+    let landed = match commit_write(
+        &state,
+        &user,
+        vec![write],
+        HeadSwap::AtCommit(swap_commit),
+        body.len(),
+    )
+    .await
+    {
+        Ok(landed) => landed,
+        Err(response) => return private(response),
+    };
     private(write_response(&state, &user, &landed))
 }
 
@@ -1822,6 +1843,7 @@ async fn swap_commit(
         &user,
         vec![write],
         HeadSwap::AtCommit(input.commit_cid),
+        body.len(),
     )
     .await
     {
@@ -1946,7 +1968,7 @@ async fn apply_writes(
         None => HeadSwap::Plain,
     };
 
-    let landed = match commit_write(&state, &user, writes, head).await {
+    let landed = match commit_write(&state, &user, writes, head, body.len()).await {
         Ok(landed) => landed,
         Err(response) => return private(response),
     };
@@ -2037,7 +2059,7 @@ async fn delete_record(
 
     // A plain write: no swap was named, so the head's movement is retried
     // through rather than answered (1, C).
-    match commit_write(&state, &user, vec![write], HeadSwap::Plain).await {
+    match commit_write(&state, &user, vec![write], HeadSwap::Plain, body.len()).await {
         Ok(_) => private(Json(json!({})).into_response()),
         Err(response) => private(response),
     }

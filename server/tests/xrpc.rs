@@ -5723,3 +5723,72 @@ async fn a_post_under_a_key_that_is_not_a_tid_is_refused() {
         "Invalid app.bsky.feed.post record: record key notatid is not a TID"
     );
 }
+
+#[tokio::test]
+async fn a_member_at_quota_cannot_write_a_record_but_can_delete_one() {
+    // H8: records are pod data, so they count as putPreferences already
+    // does — and a delete is never refused, or a full pod could not shrink.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let created = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(1), "record": post("kept")}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+
+    db::set_quota(&h.db.pool, user_id, Some(1), None)
+        .await
+        .unwrap();
+    let before = commits(&h.db.pool).await.len();
+    for (verb, body) in [
+        (
+            "createRecord",
+            json!({"collection": "app.bsky.feed.post", "rkey": tid(2), "record": post("no room")}),
+        ),
+        (
+            "putRecord",
+            json!({"collection": "app.bsky.feed.post", "rkey": tid(1), "record": post("no room")}),
+        ),
+        (
+            "swapCommit",
+            json!({"collection": "app.bsky.feed.post", "rkey": tid(3), "record": post("no room"),
+                              "commitCid": "bafyreihquotaischeckedfirst"}),
+        ),
+        (
+            "applyWrites",
+            json!({"writes": [
+                {"$type": "com.atproto.repo.applyWrites#delete", "collection": "app.bsky.feed.post", "rkey": tid(1)},
+                {"$type": "com.atproto.repo.applyWrites#create", "collection": "app.bsky.feed.post", "value": post("no room")},
+            ]}),
+        ),
+    ] {
+        let r = post_json(
+            &h,
+            &format!("/xrpc/com.atproto.repo.{verb}"),
+            body,
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{verb}: {}", r.text());
+        assert_eq!(r.json()["error"], "InvalidRequest", "{verb}");
+        assert_eq!(r.json()["message"], "the pod is at its quota", "{verb}");
+    }
+    assert_eq!(commits(&h.db.pool).await.len(), before, "nothing committed");
+
+    let deleted = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(1)}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        deleted.status,
+        StatusCode::OK,
+        "a delete is never refused for quota: {}",
+        deleted.text()
+    );
+}

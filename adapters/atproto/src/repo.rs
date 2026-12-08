@@ -372,6 +372,12 @@ impl PlannedWrite {
         })
     }
 
+    /// Whether this write only removes a record. A delete is never refused
+    /// for quota (stage 4b, H8): a full pod must be able to shrink.
+    pub fn is_delete(&self) -> bool {
+        self.action == WriteAction::Delete
+    }
+
     /// The record path this write names, once its rkey is known.
     fn path(&self) -> Result<String, RepoError> {
         let rkey = self
