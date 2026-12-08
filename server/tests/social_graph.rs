@@ -1038,3 +1038,55 @@ async fn a_reject_after_the_accept_leaves_the_follow_intact() {
     assert!(has(&h, "bob", Role::Following, "alice"));
     assert!(has(&h, "alice", Role::Follower, "bob"));
 }
+
+// --- BR3: Mastodon endpoints ---------------------------------------------------
+
+#[tokio::test]
+async fn relationships_say_who_follows_whom() {
+    let h = harness().await;
+    h.set_locked("mallory", true);
+    follow(&h, "bob", "alice").await; // accepted at once
+    follow(&h, "alice", "mallory").await; // waits
+    let ids = format!(
+        "id[]={}&id[]={}",
+        h.account_id("bob"),
+        h.account_id("mallory")
+    );
+    let (status, body, _) = h
+        .api(
+            "GET",
+            &format!("/api/v1/accounts/relationships?{ids}"),
+            "alice",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bob = &body[0];
+    assert_eq!(bob["id"], h.account_id("bob"));
+    assert_eq!(
+        (
+            bob["following"].clone(),
+            bob["followed_by"].clone(),
+            bob["requested"].clone()
+        ),
+        (json!(false), json!(true), json!(false))
+    );
+    let mallory = &body[1];
+    assert_eq!(
+        (mallory["following"].clone(), mallory["requested"].clone()),
+        (json!(false), json!(true))
+    );
+
+    let (_, body, _) = h
+        .api(
+            "GET",
+            &format!(
+                "/api/v1/accounts/relationships?id[]={}",
+                h.account_id("alice")
+            ),
+            "mallory",
+            None,
+        )
+        .await;
+    assert_eq!(body[0]["requested_by"], true);
+}

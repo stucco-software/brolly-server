@@ -284,6 +284,45 @@ fn repeated(query: Option<&str>, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// Mastodon's Relationship entity between `viewer` and `other`, read from the
+/// viewer's own #social graph: their pod is the source of truth for whom they
+/// follow, who follows them, and what is waiting either way (BR3). `other_id`
+/// is echoed as the client sent it; with no `other`, every field is false.
+fn relationship(state: &AppState, viewer: &User, other_id: &str, other: Option<&User>) -> Value {
+    let (following, followed_by, requested, requested_by) =
+        match (other, state.stores.pod(viewer.id)) {
+            (Some(other), Ok(pod)) => {
+                let read = pod.read_store();
+                let me = webid::actor(&viewer.username, &state.base_domain);
+                let them = webid::actor(&other.username, &state.base_domain);
+                let has = |role| follows::edge(&read, &me, role, &them).is_some();
+                (
+                    has(Role::Following),
+                    has(Role::Follower),
+                    has(Role::Requested),
+                    has(Role::Pending),
+                )
+            }
+            _ => (false, false, false, false),
+        };
+    json!({
+        "id": other_id,
+        "following": following,
+        "showing_reblogs": following,
+        "notifying": false,
+        "followed_by": followed_by,
+        "blocking": false,
+        "blocked_by": false,
+        "muting": false,
+        "muting_notifications": false,
+        "requested": requested,
+        "requested_by": requested_by,
+        "domain_blocking": false,
+        "endorsed": false,
+        "note": "",
+    })
+}
+
 /// `GET /api/v1/accounts/relationships`
 ///
 /// Clients call this constantly — every profile view, and every timeline render
@@ -300,35 +339,25 @@ pub async fn relationships(
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    if let Err(refused) = authenticated(&state, &headers, &method, &uri).await {
-        return refused;
+    let (user, _, _) = match authenticated(&state, &headers, &method, &uri).await {
+        Ok(member) => member,
+        Err(refused) => return refused,
+    };
+
+    // An id that names no active member answers the empty relationship, as
+    // Mastodon does for an account you have nothing to do with.
+    let mut relationships = Vec::new();
+    for id in repeated(query.as_deref(), "id") {
+        let other = match translate::account_id_to_uuid(&id) {
+            Some(uuid) => db::find_by_id(&state.pool, uuid)
+                .await
+                .ok()
+                .flatten()
+                .filter(User::is_active),
+            None => None,
+        };
+        relationships.push(relationship(&state, &user, &id, other.as_ref()));
     }
-
-    // Follow state lives in RDF collections, and reading it per-id is Phase 6's
-    // follow work. Until then the honest answer is "not following", which is
-    // what an empty relationship says — and it is the same answer Mastodon
-    // gives for an account you have no relationship with.
-    let relationships: Vec<Value> = repeated(query.as_deref(), "id")
-        .iter()
-        .map(|id| {
-            json!({
-                "id": id,
-                "following": false,
-                "showing_reblogs": false,
-                "notifying": false,
-                "followed_by": false,
-                "blocking": false,
-                "blocked_by": false,
-                "muting": false,
-                "muting_notifications": false,
-                "requested": false,
-                "domain_blocking": false,
-                "endorsed": false,
-                "note": "",
-            })
-        })
-        .collect();
-
     Json(relationships).into_response()
 }
 
@@ -1324,22 +1353,7 @@ async fn resolve_request(
         None => tracing::warn!(%follower, "no Follow to {answer}: the request predates BR5"),
     }
 
-    Json(json!({
-        "id": id,
-        "following": false,
-        "followed_by": approve,
-        "requested": false,
-        "showing_reblogs": false,
-        "notifying": false,
-        "blocking": false,
-        "blocked_by": false,
-        "muting": false,
-        "muting_notifications": false,
-        "domain_blocking": false,
-        "endorsed": false,
-        "note": "",
-    }))
-    .into_response()
+    Json(relationship(state, &user, id, Some(&requester))).into_response()
 }
 
 pub async fn authorize_follow(
