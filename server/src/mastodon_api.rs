@@ -1296,6 +1296,22 @@ async fn resolve_request(
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
     }
 
+    // The follower learns the answer (BR2 (3)): an Accept or a Reject naming
+    // the request's Follow, published from this member's outbox. Their side
+    // changes only on its arrival.
+    if let Some(follow) = pending.via {
+        let answer = if approve { "Accept" } else { "Reject" };
+        let base = format!("https://{}.{}", user.username, state.base_domain);
+        let activity = crate::outbox::as_activity_pub(
+            &json!({"type": answer, "object": follow}),
+            &actor,
+            &base,
+        );
+        if let Err(e) = crate::outbox::deliver(state, &user, &actor, &activity).await {
+            tracing::error!(error = ?e, "delivering the {answer} failed");
+        }
+    }
+
     Json(json!({
         "id": id,
         "following": false,

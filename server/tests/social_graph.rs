@@ -689,3 +689,166 @@ async fn a_follow_is_recorded_only_by_the_member_it_names() {
         "bob's pod must not record a follow of mallory"
     );
 }
+
+// --- BR2: the follow lifecycle -------------------------------------------------
+
+fn has(h: &Harness, owner: &str, role: Role, other: &str) -> bool {
+    follows::edge(
+        &h.pod(owner).read_store(),
+        &actor(owner),
+        role,
+        &actor(other),
+    )
+    .is_some()
+}
+
+#[tokio::test]
+async fn following_an_unlocked_account_is_accepted_at_once() {
+    let h = harness().await;
+    h.publish_solid(
+        "bob",
+        "bob",
+        &json!({"type": "Follow", "object": actor("alice")}),
+    )
+    .await;
+    assert!(has(&h, "alice", Role::Follower, "bob"));
+    assert!(
+        has(&h, "bob", Role::Following, "alice"),
+        "alice's Accept should have reached bob"
+    );
+    assert!(!has(&h, "bob", Role::Requested, "alice"));
+}
+
+#[tokio::test]
+async fn following_a_locked_account_waits_as_a_request() {
+    let h = harness().await;
+    h.set_locked("alice", true);
+    h.publish_solid(
+        "bob",
+        "bob",
+        &json!({"type": "Follow", "object": actor("alice")}),
+    )
+    .await;
+    assert!(has(&h, "alice", Role::Pending, "bob"));
+    assert!(has(&h, "bob", Role::Requested, "alice"));
+    assert!(
+        !has(&h, "bob", Role::Following, "alice"),
+        "bob must not count as following before alice approves"
+    );
+    assert!(
+        follows::following(&h.pod("bob").read_store(), &actor("bob")).is_empty(),
+        "the published /following must not list a request"
+    );
+}
+
+#[tokio::test]
+async fn approving_a_request_tells_the_follower() {
+    let h = harness().await;
+    h.set_locked("alice", true);
+    h.publish_solid(
+        "bob",
+        "bob",
+        &json!({"type": "Follow", "object": actor("alice")}),
+    )
+    .await;
+    assert!(has(&h, "bob", Role::Requested, "alice") && !has(&h, "bob", Role::Following, "alice"));
+    let (status, body, _) = h
+        .api(
+            "POST",
+            &format!("/api/v1/follow_requests/{}/authorize", h.account_id("bob")),
+            "alice",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(has(&h, "alice", Role::Follower, "bob"));
+    assert!(has(&h, "bob", Role::Following, "alice"));
+    assert!(!has(&h, "bob", Role::Requested, "alice"));
+}
+
+#[tokio::test]
+async fn rejecting_a_request_tells_the_follower() {
+    let h = harness().await;
+    h.set_locked("alice", true);
+    h.publish_solid(
+        "bob",
+        "bob",
+        &json!({"type": "Follow", "object": actor("alice")}),
+    )
+    .await;
+    let (status, body, _) = h
+        .api(
+            "POST",
+            &format!("/api/v1/follow_requests/{}/reject", h.account_id("bob")),
+            "alice",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!has(&h, "alice", Role::Pending, "bob"));
+    assert!(!has(&h, "bob", Role::Requested, "alice"));
+    assert!(!has(&h, "bob", Role::Following, "alice"));
+}
+
+#[tokio::test]
+async fn an_accept_reaches_only_the_follower() {
+    // Mallory follows alice; bob then follows alice. Alice's Accept to bob
+    // must not land in mallory's inbox: who alice accepts isn't a post.
+    let h = harness().await;
+    h.publish_solid(
+        "mallory",
+        "mallory",
+        &json!({"type": "Follow", "object": actor("alice")}),
+    )
+    .await;
+    h.publish_solid(
+        "bob",
+        "bob",
+        &json!({"type": "Follow", "object": actor("alice")}),
+    )
+    .await;
+    let accepts = brolly_activitypub::inbox::timeline(
+        &h.pod("mallory").read_store(),
+        &inbox_of("mallory"),
+        &["Accept"],
+        10,
+        None,
+    );
+    assert_eq!(accepts.len(), 1, "mallory should see only her own Accept");
+}
+
+#[tokio::test]
+async fn a_member_cannot_publish_an_answer_themselves() {
+    // Answers come from the server, on approval or at once; a member posting
+    // their own Accept would make bob "following" while alice still holds
+    // him pending.
+    let h = harness().await;
+    for kind in ["Accept", "Reject"] {
+        let (status, _) = h
+            .publish_solid(
+                "alice",
+                "alice",
+                &json!({"type": kind, "object": format!("https://bob.{BASE}/~/activities/x")}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn an_accept_for_a_follow_nobody_sent_changes_nothing() {
+    // Delivered directly, as the server would: an Accept naming a Follow id
+    // bob never sent.
+    let h = harness().await;
+    let alice = h.user("alice").await;
+    let accept = json!({
+        "type": "Accept",
+        "id": format!("https://alice.{BASE}/~/activities/{}", Uuid::new_v4()),
+        "actor": actor("alice"),
+        "object": format!("https://bob.{BASE}/~/activities/forged"),
+    });
+    brolly_server::outbox::deliver(&h.state, &alice, &actor("alice"), &accept)
+        .await
+        .unwrap();
+    assert!(!has(&h, "bob", Role::Following, "alice"));
+}

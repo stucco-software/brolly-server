@@ -40,7 +40,9 @@ use crate::auth::session_user;
 /// embedded object becomes its `id` string, because there `object` names
 /// something that already exists.
 fn as_activity(body: &Value, actor: &str, base: &str, now: &str) -> Value {
-    const ACTIVITY_TYPES: [&str; 6] = ["Create", "Follow", "Like", "Announce", "Delete", "Undo"];
+    const ACTIVITY_TYPES: [&str; 8] = [
+        "Create", "Follow", "Like", "Announce", "Delete", "Undo", "Accept", "Reject",
+    ];
 
     let kind = body["type"].as_str().unwrap_or("Note");
     let id = format!("{base}/~/activities/{}", uuid::Uuid::new_v4());
@@ -86,6 +88,12 @@ fn as_activity(body: &Value, actor: &str, base: &str, now: &str) -> Value {
         "cc": body.get("cc").cloned().unwrap_or_else(|| json!([])),
         "object": object,
     })
+}
+
+/// [`as_activity`], stamped now, for the server's own activities: the answer
+/// to a follow request that `mastodon_api` publishes on approval (BR2).
+pub(crate) fn as_activity_pub(body: &Value, actor: &str, base: &str) -> Value {
+    as_activity(body, actor, base, &now())
 }
 
 /// A fresh note IRI in the author's pod.
@@ -230,6 +238,18 @@ pub async fn publish(
         return (StatusCode::BAD_REQUEST, "body is not JSON").into_response();
     };
 
+    // Answers to a Follow come from the server: at once for an unlocked
+    // account, or on approval through /api/v1/follow_requests. A member
+    // posting their own Accept would make the follower "following" while the
+    // followee still held them pending.
+    if matches!(payload["type"].as_str(), Some("Accept" | "Reject")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Answer follow requests through /api/v1/follow_requests.",
+        )
+            .into_response();
+    }
+
     let base = format!("https://{username}.{}", state.base_domain);
     let actor = webid::actor(&username, &state.base_domain);
     let activity = as_activity(&payload, &actor, &base, &now());
@@ -367,6 +387,9 @@ pub async fn deliver(
 
     // A Follow is also a relationship, not only a notification. Its own write:
     // best effort, and folding it in would let its failure roll back the post.
+    // It is a request until the followee's Accept arrives (BR2), at once from
+    // an unlocked account or on approval from a locked one; only then does the
+    // author's side become a follow (`deliver_locally`).
     if activity["type"] == "Follow"
         && let Some(target) = activity["object"].as_str()
     {
@@ -374,7 +397,7 @@ pub async fn deliver(
             follows::put(
                 w,
                 actor,
-                Role::Following,
+                Role::Requested,
                 target,
                 &edge_now(),
                 activity["id"].as_str(),
@@ -589,6 +612,17 @@ fn recipients(
     actor: &str,
     activity: &Value,
 ) -> Vec<String> {
+    // An answer to a Follow is between the two of them; it is not a post for
+    // the author's followers. Its object is the Follow's id, which is on the
+    // follower's host.
+    if matches!(activity["type"].as_str(), Some("Accept" | "Reject")) {
+        return activity["object"]
+            .as_str()
+            .and_then(|follow| inbox_of_actor_or_note(state, follow))
+            .into_iter()
+            .collect();
+    }
+
     let mut inboxes: Vec<String> = follows::followers(author_pod, actor)
         .into_iter()
         .map(|follower| inbox_for(&follower))
@@ -667,10 +701,12 @@ async fn deliver_locally(
     // Only the member the Follow names records it. A Follow also reaches the
     // author's followers (`recipients`), and each of them used to record it in
     // their own pod, under the followee's graph.
+    let me = webid::actor(&user.username, &state.base_domain);
+    let mut accepted_at_once = false;
     if activity["type"] == "Follow"
         && let Some(target) = activity["object"].as_str()
         && let Some(follower) = activity["actor"].as_str()
-        && target == webid::actor(&user.username, &state.base_domain)
+        && target == me
     {
         let webid = webid::webid(&user.username, &state.base_domain);
         let document = webid::profile_document(&user.username, &state.base_domain);
@@ -680,6 +716,7 @@ async fn deliver_locally(
             let role = if brolly_solid::profile::read(&*w, &webid, &document).locked {
                 Role::Pending
             } else {
+                accepted_at_once = true;
                 Role::Follower
             };
             follows::put(
@@ -710,6 +747,57 @@ async fn deliver_locally(
             tracing::warn!(error = %e, %inbox, "local delivery refused");
         }
         Err(e) => tracing::error!(error = %e, %inbox, "local delivery failed"),
+    }
+
+    // An unlocked account answers a Follow at once (BR2 (2)). The answer is a
+    // real Accept, published from the followee's outbox, so it reaches the
+    // follower the way every other activity does, and the follower's side
+    // (below) only ever changes on an Accept. It goes out after the Follow is
+    // in the followee's inbox. Delivery is recursive here, so it is boxed.
+    if accepted_at_once && let Some(follow) = activity["id"].as_str() {
+        let base = format!("https://{}.{}", user.username, state.base_domain);
+        let accept = as_activity(
+            &json!({"type": "Accept", "object": follow}),
+            &me,
+            &base,
+            &now(),
+        );
+        if let Err(e) = Box::pin(deliver(state, &user, &me, &accept)).await {
+            tracing::error!(error = ?e, "the automatic Accept failed");
+        }
+    }
+
+    // An answer arriving at the follower names the Follow by id. Only a Follow
+    // this member sent, to the answer's actor, counts: anything else would let
+    // anyone make this member follow them.
+    if let Some(kind @ ("Accept" | "Reject")) = activity["type"].as_str()
+        && let Some(follow) = activity["object"].as_str()
+        && let Some(answerer) = activity["actor"].as_str()
+    {
+        let _ = pod.write(|w| {
+            let ours = brolly_store::collection::read_record(&*w, follow).is_some_and(|sent| {
+                sent["type"] == "Follow"
+                    && sent["actor"] == me.as_str()
+                    && sent["object"] == answerer
+            });
+            if !ours {
+                return Ok(());
+            }
+            let requested = follows::edge(&*w, &me, Role::Requested, answerer);
+            follows::drop(w, &me, Role::Requested, answerer)?;
+            if kind == "Accept" {
+                let via = requested.and_then(|e| e.via);
+                follows::put(
+                    w,
+                    &me,
+                    Role::Following,
+                    answerer,
+                    &edge_now(),
+                    via.as_deref().or(Some(follow)),
+                )?;
+            }
+            Ok(())
+        });
     }
 }
 

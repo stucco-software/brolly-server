@@ -258,6 +258,17 @@ fn outbox_of(username: &str) -> String {
     format!("https://{username}.{BASE}/outbox")
 }
 
+/// A member's outbox without the Accepts it sent automatically (BR2): the
+/// assertions here are about posts.
+fn posts_in_outbox(h: &Harness, username: &str) -> Vec<String> {
+    let pod = h.pod(username);
+    let read = pod.read_store();
+    inbox::members(&read, &outbox_of(username))
+        .into_iter()
+        .filter(|id| inbox::read_activity(&read, id).is_none_or(|a| a["type"] != "Accept"))
+        .collect()
+}
+
 fn acl_of(username: &str) -> String {
     format!("https://{username}.{BASE}/~/.acl")
 }
@@ -861,10 +872,7 @@ async fn a_delete_of_your_own_note_removes_every_copy() {
     // Setup: every copy exists, or the assertions below prove nothing.
     assert!(inbox::read_activity(&h.pod("alice").read_store(), &note).is_some());
     assert!(inbox::read_activity(&h.pod("mallory").read_store(), &note).is_some());
-    assert_eq!(
-        inbox::members(&h.pod("mallory").read_store(), &outbox_of("mallory")),
-        vec![create.clone()]
-    );
+    assert_eq!(posts_in_outbox(&h, "mallory"), vec![create.clone()]);
     assert_eq!(h.index_count(), 1);
 
     let (status, _) = h
@@ -900,7 +908,7 @@ async fn a_delete_of_your_own_note_removes_every_copy() {
         "the author's Create survived"
     );
     assert!(
-        inbox::members(&h.pod("mallory").read_store(), &outbox_of("mallory")).is_empty(),
+        posts_in_outbox(&h, "mallory").is_empty(),
         "the author's outbox still lists the deleted post"
     );
     assert_eq!(h.index_count(), 0, "the public timeline still shows it");
@@ -1198,7 +1206,7 @@ async fn a_delete_of_an_embedded_tombstone_removes_the_note_everywhere() {
         .is_empty()
     );
     assert!(inbox::read_activity(&h.pod("alice").read_store(), &note).is_none());
-    assert!(inbox::members(&h.pod("alice").read_store(), &outbox_of("alice")).is_empty());
+    assert!(posts_in_outbox(&h, "alice").is_empty());
     assert_eq!(h.index_count(), 0);
 }
 
@@ -1280,7 +1288,7 @@ async fn a_create_embedding_another_members_acl_is_refused_at_both_ends() {
         "got {refused:?}"
     );
     assert!(
-        inbox::members(&h.pod("mallory").read_store(), &outbox_of("mallory")).is_empty(),
+        posts_in_outbox(&h, "mallory").is_empty(),
         "the author's copy was written before the refusal"
     );
 
