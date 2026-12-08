@@ -148,6 +148,30 @@ fn a_broken_escape_fails_the_decode_and_a_foreign_predicate_does_not() {
 }
 
 #[test]
+fn two_predicates_decoding_to_one_key_fail_the_decode() {
+    // A Solid edit can add a second predicate that names a field already
+    // there — a raw character beside its escape, or the same key under
+    // another lexicon. Which one wins would be an accident of order, so the
+    // record is not given back.
+    let subject = node(SUBJECT);
+    for duplicate in ["at://com.example.thing#é", "at://com.example.other#é"] {
+        let mut quads =
+            encode(&json!({"é": "hi"}), &subject, &subject, "com.example.thing").unwrap();
+        assert_eq!(decode(&quads, &subject).unwrap(), json!({"é": "hi"}));
+        quads.push(Quad::new(
+            subject.clone(),
+            node(duplicate),
+            Literal::new_simple_literal("x"),
+            subject.clone(),
+        ));
+        assert!(
+            matches!(decode(&quads, &subject), Err(FaithfulError::Malformed(_))),
+            "{duplicate}"
+        );
+    }
+}
+
+#[test]
 fn as2_note_round_trips() {
     let note = json!({
         "type": "Note",

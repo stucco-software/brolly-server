@@ -208,7 +208,17 @@ fn decode_object(
             }
             continue;
         };
-        map.insert(field, decode_term(quads, &quad.object, lexicon)?);
+        let value = decode_term(quads, &quad.object, lexicon)?;
+        // Two predicates naming one key — a raw character beside its escape,
+        // one key under two lexicons, a second value a Solid edit added —
+        // have no single record to give back: which won would be an accident
+        // of order.
+        if map.contains_key(&field) {
+            return Err(FaithfulError::Malformed(format!(
+                "more than one value for the field {field:?}"
+            )));
+        }
+        map.insert(field, value);
     }
     Ok(Value::Object(map))
 }

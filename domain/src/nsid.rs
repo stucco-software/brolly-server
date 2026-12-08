@@ -40,22 +40,38 @@ pub fn escape_field(field: &str) -> String {
     out
 }
 
+/// The value of one hex digit as [`escape_field`] writes it: `0-9`, `A-F`.
+fn upper_hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn hex_digit(nibble: u8) -> char {
     char::from_digit(u32::from(nibble), 16).map_or('0', |c| c.to_ascii_uppercase())
 }
 
 /// Inverse of [`escape_field`]. `None` for a `%` not followed by two hex
 /// digits, or for bytes that are not UTF-8 — neither of which a writer of
-/// ours produces; only a Solid edit can. A raw character from a graph written
-/// before H0 passes through as itself.
+/// ours produces; only a Solid edit can. `None` too for a non-canonical
+/// escape — lowercase hex, or an escaped byte [`escape_field`] keeps as
+/// itself — so `%41` cannot decode to the same field as `A`, nor `%c3%a9` as
+/// `%C3%A9`. A raw character from a graph written before H0 passes through
+/// as itself.
 pub fn unescape_field(escaped: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(escaped.len());
     let mut rest = escaped.bytes();
     while let Some(byte) = rest.next() {
         if byte == b'%' {
-            let high = char::from(rest.next()?).to_digit(16)?;
-            let low = char::from(rest.next()?).to_digit(16)?;
-            bytes.push(u8::try_from(high * 16 + low).ok()?);
+            let high = upper_hex(rest.next()?)?;
+            let low = upper_hex(rest.next()?)?;
+            let decoded = high * 16 + low;
+            if unescaped(decoded) {
+                return None;
+            }
+            bytes.push(decoded);
         } else {
             bytes.push(byte);
         }
@@ -180,6 +196,19 @@ mod tests {
         for field in ["%", "%4", "%zz", "%FF", "%C3"] {
             assert_eq!(split(&format!("at://a.b.c#{field}")), None, "{field}");
         }
+    }
+
+    #[test]
+    fn a_non_canonical_escape_does_not_split() {
+        // An escaped byte that escape_field keeps as itself, or lowercase hex:
+        // either would decode to the same field as the canonical spelling.
+        for field in [
+            "%41", "%7E", "%2D", "%40", "%c3%a9", "%C3%a9", "%0a", "a%3ab",
+        ] {
+            assert_eq!(split(&format!("at://a.b.c#{field}")), None, "{field}");
+        }
+        assert_eq!(split("at://a.b.c#%C3%A9"), Some(("a.b.c", "é".to_string())));
+        assert_eq!(split("at://a.b.c#%25"), Some(("a.b.c", "%".to_string())));
     }
 
     #[test]
