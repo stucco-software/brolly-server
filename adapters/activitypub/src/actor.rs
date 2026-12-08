@@ -20,7 +20,13 @@ fn context() -> Value {
         "https://w3id.org/security/v1",
         // `discoverable` is Mastodon's term, so its namespace has to be in
         // scope or a strict JSON-LD processor drops it.
-        {"toot": "http://joinmastodon.org/ns#", "discoverable": "toot:discoverable"},
+        // `webid` is Solid's term, the relation WebFinger already publishes,
+        // typed as an IRI so a JSON-LD reader gets a node, not a string.
+        {
+            "toot": "http://joinmastodon.org/ns#",
+            "discoverable": "toot:discoverable",
+            "webid": {"@id": "http://www.w3.org/ns/solid/terms#webid", "@type": "@id"},
+        },
     ])
 }
 
@@ -97,6 +103,10 @@ pub fn person(
         // The Solid storage root, so a client that finds the actor can also
         // find the pod. This is the join between the two protocols.
         "url": format!("https://{username}.{base_domain}/"),
+        // The person behind the actor: the actor half of BR4's two-way link
+        // (the profile names the actor back with `foaf:account`). The same
+        // relation WebFinger already publishes, so the two agree.
+        "webid": webid::webid(username, base_domain),
         "publicKey": public_key(&actor, public_key_pem),
     });
 
@@ -255,6 +265,17 @@ mod tests {
         assert_eq!(
             actor["endpoints"]["sharedInbox"], "https://brolly.id/inbox",
             "the shared inbox is the instance's, or fan-in defeats its purpose"
+        );
+    }
+
+    #[test]
+    fn a_person_names_its_webid() {
+        let actor = person("alice", BASE, PEM, "", "", None, Flags::default());
+        assert_eq!(actor["webid"], "https://alice.brolly.id/profile#me");
+        let context = actor["@context"].to_string();
+        assert!(
+            context.contains("http://www.w3.org/ns/solid/terms#webid"),
+            "{context}"
         );
     }
 
