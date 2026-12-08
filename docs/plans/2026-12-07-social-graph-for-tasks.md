@@ -5,6 +5,8 @@
      and a spec in another repository, so not every path it cites resolves
      here until it lands. -->
 
+**Status:** Done, 2026-12-08: 9e2e97b..6447297 and the review commit after it. Landed in plan order: BR1 (9e2e97b, 88cf8f6, a38e023, 6f4bbdf), BR5 (4b5f7d1), BR2 (22f63b8, 2da4608, 1e8e5a5), BR3 (70a3228, 9a452b1, 0164e51, 1fe42ee, 79a45bf), BR4 (41bf747, 1112286), BR6 (1143807), ADR 0025 (6447297). f46c2d4, from stage 4b, gave the `social_graph` harness `member_locks`. Review fixes: Solid sessions on the social surface answer like the pod does (6f4bbdf); the lifecycle holds under late answers, re-sends and races (1e8e5a5); the follow endpoints match what Mastodon apps expect (79a45bf); the final review added a `POST` preflight to the CORS test and a `PATCH` case for the reserved account link. Divergences from the code below: `follows::drop` is `follows::remove`, `outbox::as_activity_pub` is `as_activity_now`, and follow handling lives in `server/src/follow_lifecycle.rs`.
+
 > **For agentic workers:** REQUIRED: Use superpowers:subagent-driven-development (if subagents available) or superpowers:executing-plans to implement this plan. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A member's Solid-OIDC session can follow, unfollow, approve and list people through the Mastodon API and the outbox. Follows go through a real request → accept lifecycle, each recorded with its time in both members' pods. A WebID and its actor name each other.

@@ -363,13 +363,14 @@ fn reserved(
 ///
 /// The other six are the deployment facts — `solid:oidcIssuer` and
 /// `space:storage` on `#me` from H1, the three settings links from H2, and
-/// `foaf:account` from BR4 — and they are reserved as whole (subject, predicate) slots: whatever object
-/// a member writes there is a self-assertion of a deployment fact, and the
-/// projection serves the deployment's value, so theirs is dropped whatever it
-/// says. A member writing `space:storage <https://elsewhere/>` must not be
-/// able to point every client that trusts the profile at storage we do not
-/// serve; a member writing `solid:publicTypeIndex <https://elsewhere/>` must
-/// not be able to point SolidOS at an index we do not host; a member writing
+/// `foaf:account` from BR4 — and they are reserved as whole (subject,
+/// predicate) slots: whatever object a member writes there is a
+/// self-assertion of a deployment fact, and the projection serves the
+/// deployment's value, so theirs is dropped whatever it says. A member
+/// writing `space:storage <https://elsewhere/>` must not be able to point
+/// every client that trusts the profile at storage we do not serve; a member
+/// writing `solid:publicTypeIndex <https://elsewhere/>` must not be able to
+/// point SolidOS at an index we do not host; a member writing
 /// `foaf:account <https://elsewhere/actor>` must not be able to claim an actor
 /// that isn't theirs — the same precedent, carried forward.
 fn at_reserved_position(quad: &Quad, webid: &str, document: &str) -> bool {
@@ -423,8 +424,8 @@ fn unreserved(quads: Vec<Quad>, webid: &str, document: &str) -> Vec<Quad> {
 /// is a lie about what was stored.
 ///
 /// The reserved positions — H1's five, H2's three settings links and BR4's
-/// account link — are dropped on the way in; the graph holds the member's triples and nothing the
-/// projection derives.
+/// account link — are dropped on the way in; the graph holds the member's
+/// triples and nothing the projection derives.
 pub fn put(
     pod: &Pod,
     webid: &str,

@@ -11,7 +11,7 @@ in with Solid-OIDC, so it holds a DPoP-bound Solid token, not a Mastodon one.
 Until now the Mastodon Client API took only Mastodon bearer tokens, and the
 outbox only the dashboard's session cookie. A Solid app that wanted to follow
 someone had to send its member through a second login, Mastodon's OAuth, for
-the same account on the same instance. nk decided on one sign-in: a member
+the same account on the same instance. The decision is one sign-in: a member
 signs in once, and every Brolly feature works with that session.
 
 The narrower alternative, a Solid token that reads the social graph but can't
@@ -48,9 +48,8 @@ or `PATCH`. A reader trusts the link only when both sides name each other.
 one: Mastodon reads it as account migration. An account named in
 `alsoKnownAs` is an alias that may `Move` its followers to this actor, so a
 WebID there would claim the profile as a fediverse account the person migrated
-from. `solid:webid` and `foaf:account` are
-terms that Solid and fediverse readers already know, and neither has a meaning
-here that we don't intend.
+from. `solid:webid` and `foaf:account` are terms that Solid and fediverse
+readers already know, and neither has a meaning here that we don't intend.
 
 ## Consequences
 

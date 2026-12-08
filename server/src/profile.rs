@@ -16,9 +16,8 @@
 //! replaces the graph and a `PATCH` patches it, both delegated to the LDP
 //! write path with the profile graph as the target, and the positions the
 //! projection derives (nine since BR4's `foaf:account`) reserved against the
-//! write. `DELETE` and `POST` stay
-//! 405s — the profile is the member's identity document, not a resource to be
-//! unmade.
+//! write. `DELETE` and `POST` stay 405s — the profile is the member's identity
+//! document, not a resource to be unmade.
 
 use askama::Template;
 use axum::extract::State;

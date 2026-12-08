@@ -1642,35 +1642,49 @@ async fn the_export_carries_the_social_graph() {
     );
 }
 
+/// A browser app (Tasks) reads relationships and follows people with a Solid
+/// token and its proof: `authorization` and `dpop` aren't on the CORS
+/// safelist, so both the read and the write are preflighted.
 #[tokio::test]
 async fn a_browser_app_may_call_the_social_api() {
     let h = harness().await;
-    let (_, _, headers) = h
-        .send(
-            Request::builder()
-                .method("OPTIONS")
-                .uri("/api/v1/accounts/relationships")
-                .header(header::HOST, BASE)
-                .header(header::ORIGIN, "https://tasks.example")
-                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
-                .header(
-                    header::ACCESS_CONTROL_REQUEST_HEADERS,
-                    "authorization, dpop",
-                )
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(
-        headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
-        "https://tasks.example"
-    );
-    let allowed = headers[header::ACCESS_CONTROL_ALLOW_HEADERS]
-        .to_str()
-        .unwrap()
-        .to_ascii_lowercase();
-    assert!(
-        allowed.contains("dpop") && allowed.contains("authorization"),
-        "{allowed}"
-    );
+    let follow = format!("/api/v1/accounts/{}/follow", h.account_id("alice"));
+    for (method, path) in [
+        ("GET", "/api/v1/accounts/relationships"),
+        ("POST", follow.as_str()),
+    ] {
+        let (_, _, headers) = h
+            .send(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri(path)
+                    .header(header::HOST, BASE)
+                    .header(header::ORIGIN, "https://tasks.example")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, method)
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "authorization, dpop",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://tasks.example",
+            "{method} {path}"
+        );
+        let methods = headers[header::ACCESS_CONTROL_ALLOW_METHODS]
+            .to_str()
+            .unwrap();
+        assert!(methods.contains(method), "{method} {path}: {methods}");
+        let allowed = headers[header::ACCESS_CONTROL_ALLOW_HEADERS]
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            allowed.contains("dpop") && allowed.contains("authorization"),
+            "{method} {path}: {allowed}"
+        );
+    }
 }

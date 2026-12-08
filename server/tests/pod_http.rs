@@ -2185,6 +2185,38 @@ _:p a solid:InsertDeletePatch ;
     );
 }
 
+/// Nor someone else's actor (BR4): the account link is reserved against a
+/// patch as it is against a `PUT`.
+#[tokio::test]
+async fn a_patch_cannot_seat_a_self_asserted_account_link() {
+    let h = harness().await;
+    let insert = r#"@prefix solid: <http://www.w3.org/ns/solid/terms#> .
+_:p a solid:InsertDeletePatch ;
+  solid:inserts { <#me> <http://xmlns.com/foaf/0.1/account> <https://evil.example/actor> . } ."#;
+    let (status, text, _) = h
+        .send("PATCH", "/profile", Some(("text/n3", insert)), true)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+
+    let pod = h.stores.pod(h.user).unwrap();
+    assert!(!holds(
+        &pod,
+        &t(
+            PROFILE,
+            ME,
+            &format!("{FOAF}account"),
+            "https://evil.example/actor"
+        )
+    ));
+    let (_, body, _) = get_accepting(&h, "/profile", "text/turtle").await;
+    assert!(!body.contains("evil.example"), "got: {body}");
+    assert_eq!(
+        body.matches(&format!("{FOAF}account")).count(),
+        1,
+        "one account link, the deployment's: {body}"
+    );
+}
+
 // --- the actor's collections --------------------------------------------------
 
 /// Followers and following are public, as the fediverse expects: a follower
