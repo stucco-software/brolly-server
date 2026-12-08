@@ -79,6 +79,7 @@ async fn harness_with_webids(
         www_redirect: None,
         max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
+        member_locks: Default::default(),
         stores: std::sync::Arc::new(
             brolly_store::StoreManager::open(dir.path(), 4, 60).expect("stores"),
         ),
@@ -1004,6 +1005,7 @@ async fn our_own_profile_is_not_a_client_id_document() {
         www_redirect: None,
         max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
+        member_locks: Default::default(),
         stores: std::sync::Arc::new(
             brolly_store::StoreManager::open(dir.path(), 4, 60).expect("stores"),
         ),

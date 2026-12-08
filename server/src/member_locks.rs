@@ -1,0 +1,72 @@
+//! One write at a time per member, pod included (stage 4b, H6).
+//!
+//! The pod write follows the repo commit and runs outside the head's
+//! compare-and-set, so two writes from one member could reach the pod out of
+//! order: a create committed at rev 1 and a delete at rev 2 whose `remove`
+//! runs before the `put` leave a deleted post public, with nothing to repair
+//! it. `xrpc::commit_write` — the only caller of `perform_write` — holds this
+//! member's lock from before the commit until the pod write is done. RocksDB
+//! lets one process open a pod, so in-process is enough. Members never wait
+//! on each other.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tokio::sync::OwnedMutexGuard;
+use uuid::Uuid;
+
+/// One async lock per member, created the first time they write. Never
+/// evicted: an entry is one `Arc` per member who has written, bounded by the
+/// member count.
+#[derive(Default)]
+pub struct MemberLocks(Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>);
+
+impl MemberLocks {
+    /// Wait for `member`'s lock and hold it until the guard drops.
+    ///
+    /// The map's `std` mutex is held only to find or create the entry, and
+    /// released before the `.await`, so no thread blocks on another member.
+    pub async fn lock(&self, member: Uuid) -> OwnedMutexGuard<()> {
+        let lock = {
+            // A poisoned map is still a correct map: inserting an `Arc` cannot
+            // be left half done.
+            let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(locks.entry(member).or_default())
+        };
+        lock.lock_owned().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    const BRIEFLY: Duration = Duration::from_millis(50);
+
+    #[tokio::test]
+    async fn one_members_writes_wait_on_each_other_and_nobody_elses_do() {
+        let locks = MemberLocks::default();
+        let (alice, bob) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let held = locks.lock(alice).await;
+        assert!(
+            tokio::time::timeout(BRIEFLY, locks.lock(alice))
+                .await
+                .is_err(),
+            "a second write from alice must wait for the first"
+        );
+        assert!(
+            tokio::time::timeout(BRIEFLY, locks.lock(bob)).await.is_ok(),
+            "bob must not wait on alice"
+        );
+        drop(held);
+        assert!(
+            tokio::time::timeout(BRIEFLY, locks.lock(alice))
+                .await
+                .is_ok(),
+            "released, alice writes again"
+        );
+    }
+}

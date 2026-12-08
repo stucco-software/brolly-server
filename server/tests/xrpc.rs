@@ -81,6 +81,7 @@ async fn harness_with(appview: Option<std::sync::Arc<brolly_server::appview::App
             www_redirect: None,
             max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
             pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
+            member_locks: Default::default(),
             stores: std::sync::Arc::clone(&stores),
             provider_key: std::sync::Arc::new(
                 brolly_solid::oidc::store::load_or_create_key(&db.pool)
@@ -1213,6 +1214,51 @@ async fn two_concurrent_put_records_both_land() {
         .unwrap()
         .unwrap();
     assert_eq!(head.root_cid, events[1].commit_cid);
+}
+
+/// `getRecord`'s `value` for one of alice's records.
+async fn record_value(h: &Harness, collection: &str, rkey: &str) -> serde_json::Value {
+    let fetched = get(
+        h,
+        &format!(
+            "/xrpc/com.atproto.repo.getRecord?repo=alice.{BASE}&collection={collection}&rkey={rkey}"
+        ),
+    )
+    .await;
+    assert_eq!(fetched.status, StatusCode::OK, "{}", fetched.text());
+    fetched.json()["value"].clone()
+}
+
+#[tokio::test]
+#[ignore = "until Task 2.1 of the stage 4b plan: ingest only inserts into the record's at:// graph, so two puts leave both values there and the decode's pick is arbitrary, lock or no lock; the resource put replaces"]
+async fn racing_puts_leave_the_pod_copy_equal_to_the_repo() {
+    // H6: one member's writes reach the pod in commit order, so after two
+    // puts to one rkey race, the pod holds the one the repo kept.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    for round in 0..10u64 {
+        let rkey = tid(round);
+        let put = |text: String| {
+            post_json(
+                &h,
+                "/xrpc/com.atproto.repo.putRecord",
+                json!({"collection": "app.bsky.feed.post", "rkey": &rkey, "record": post(&text)}),
+                Some(&cookie),
+            )
+        };
+        let (a, b) = tokio::join!(put(format!("a{round}")), put(format!("b{round}")));
+        assert_eq!(a.status, StatusCode::OK, "{}", a.text());
+        assert_eq!(b.status, StatusCode::OK, "{}", b.text());
+
+        let value = record_value(&h, "app.bsky.feed.post", &rkey).await;
+        let uri = a.json()["uri"].as_str().unwrap().to_string();
+        let pod = h.stores.pod(user_id).unwrap();
+        assert_eq!(
+            brolly_atproto::ingest::read(&pod.read_store(), &uri),
+            Some(value),
+            "round {round}: the pod copy is not the record the repo kept"
+        );
+    }
 }
 
 #[tokio::test]

@@ -1442,12 +1442,19 @@ async fn ingest_written(state: &AppState, user: &User, ops: &[brolly_atproto::re
 
 /// The write endpoints' shared answer: auth, the target check, and then the
 /// write itself — landed, announced, and ingested.
+///
+/// One write at a time per member, end to end (stage 4b, H6): the member's
+/// lock is held from before the commit until the pod copy is written, so
+/// the pod sees one member's writes in commit order. The compare-and-set
+/// inside `perform_write` stays; with the lock it guards `swapCommit`'s and
+/// `swapRecord`'s checks.
 async fn commit_write(
     state: &AppState,
     user: &User,
     writes: Vec<brolly_atproto::repo::PlannedWrite>,
     head: HeadSwap,
 ) -> Result<Landed, Response> {
+    let _serial = state.member_locks.lock(user.id).await;
     let landed = perform_write(state, user, writes, head).await?;
     announce(state, &did_of(user, state), &landed).await;
     ingest_written(state, user, &landed.applied.ops).await;

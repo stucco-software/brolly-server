@@ -28,6 +28,7 @@ pub mod consent;
 pub mod internal_api;
 pub mod mastodon_api;
 pub mod mastodon_oauth;
+pub mod member_locks;
 pub mod outbox;
 pub mod pod;
 pub mod profile;
@@ -111,6 +112,9 @@ pub struct AppState {
     /// refused with 507. `BROLLY_POD_QUOTA_BYTES`, read once in `main`;
     /// defaults to `media::DEFAULT_POD_QUOTA_BYTES`.
     pub pod_quota_bytes: u64,
+    /// One write at a time per member, repo commit through pod write
+    /// (stage 4b, H6). See [`member_locks`].
+    pub member_locks: std::sync::Arc<member_locks::MemberLocks>,
     pub stores: std::sync::Arc<brolly_store::StoreManager>,
     /// The Solid-OIDC provider's signing key, loaded once at startup.
     ///

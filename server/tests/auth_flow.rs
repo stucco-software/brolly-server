@@ -54,6 +54,7 @@ async fn harness_as(
         www_redirect: www_redirect.map(str::to_string),
         max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
+        member_locks: Default::default(),
         stores: std::sync::Arc::new(
             brolly_store::StoreManager::open(dir.path(), 4, 60).expect("stores"),
         ),

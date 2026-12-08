@@ -161,6 +161,7 @@ async fn harness_with((issuer_discovery, issuer_jwks, webid_documents): RemoteLo
             www_redirect: None,
             max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
             pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
+            member_locks: Default::default(),
             stores,
             provider_key: std::sync::Arc::new(
                 brolly_solid::oidc::store::load_or_create_key(&db.pool)
