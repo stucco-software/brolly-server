@@ -281,8 +281,16 @@ async fn the_developers_page_lists_the_members_connection_details() {
         "did:plc:abc123".to_string(),
         format!("@alice@{BASE}"),
         format!("https://alice.{BASE}/actor"),
+        format!("{ROOT}app.bsky.feed.post/"),
     ] {
         assert!(reply.body.contains(&value), "missing {value}");
+    }
+    assert!(
+        reply.body.contains("does not reach Bluesky"),
+        "the records row says what a Solid edit does"
+    );
+    for says in ["inherits its public read", "beside the folder"] {
+        assert!(reply.body.contains(says), "the records row says: {says}");
     }
     assert!(reply.body.contains("aria-current=\"page\""));
 }

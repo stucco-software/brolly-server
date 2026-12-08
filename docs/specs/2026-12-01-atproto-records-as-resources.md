@@ -3,7 +3,33 @@
 **Status:** Drafted 2026-12-01; design agreed with the operator the same
 day; revised twice after adversarial reviews against the tree, which added
 H0 (field names escaped), H6 (one write at a time per member) and H7
-(resync), and settled negotiation, ETags and the quota.
+(resync), and settled negotiation, ETags and the quota. Implemented
+2026-12-08: H5, H0, H6, H8, H1–H3, H7, H4, in that order
+(`docs/plans/2026-12-01-atproto-records-as-resources.md`). Chunk 1's H6
+landed inside the operator's merge commit dc5167a ("mastodon!"), completed
+by f46c2d4 (the social-graph harness gets `member_locks`). Review fixes
+after chunks 1–2: `nsid::unescape_field` refuses non-canonical escapes
+(lowercase hex, an escaped byte that is kept as itself) and
+`faithful::decode` fails when two predicates decode to one key; a
+committed write's announcement and pod copy run in their own task holding
+the member's lock, so a client disconnect cannot drop them;
+`within_quota`'s directory walk runs on the blocking pool; a collection's
+ACL is created only when neither the container nor its `.acl` exists (a
+member's ACL put first is kept, per Decision E); a delete's pod half goes
+through `ingest::remove_resource`, which refuses anything not a direct,
+non-auxiliary member of a collection container. Decision C supersedes ADR
+0022's "one-time upgrade on pod open". The member-facing statement is the
+Developers page's Records row; the front end's docs (brolly.id) are a
+follow-up. Next Solid hardening: listing bounds, and a cached usage figure
+for `within_quota`. Follow-ups: (a) RDF/XML output is malformed for a
+predicate whose fragment has no valid XML local-name ending — H0's
+escaping makes non-ASCII keys such as `ключ` hit it (keys `""` and `"123"`
+already did); (b) H0 changes how a stored raw key containing `%` decodes —
+Decision C covers development pods. Divergences from the plan: resync
+removes through `ingest::remove_resource` rather than a bare `remove`; the
+Records row also says that what a Solid app creates in a collection folder
+inherits its public read, and that a document named like a collection can
+sit beside the folder.
 **Roadmap:** `docs/specs/2026-09-17-interop-roadmap.md`, stage 4's ATProto
 half, part b (of a–e).
 **Depends on:** ADR 0022 (the pod is the core; the repo is a projection of

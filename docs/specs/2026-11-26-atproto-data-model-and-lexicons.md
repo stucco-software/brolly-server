@@ -402,6 +402,9 @@ them rather than discover them:**
   accepting e.g. a datetime with no timezone. brolly holds the data model's
   strict datetime (H4), so some clients' records the bsky PDS accepts are
   refused here.
+- **Record keys ending `.acl` or `.meta` are refused** (stage 4b, H5,
+  Decision D): a record is the resource `/~/{collection}/{rkey}`, and such
+  a key would name a Solid auxiliary resource. The reference accepts them.
 - **A collection that names a vendored lexicon whose `main` is not a
   record** (e.g. `com.atproto.repo.strongRef`) is refused under any
   `validate`, as `Invalid {collection} record: {collection} is not a record

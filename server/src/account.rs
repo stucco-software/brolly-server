@@ -232,6 +232,20 @@ pub async fn developers(State(state): State<AppState>, headers: HeaderMap) -> Re
                     value: apex.clone(),
                     hint: "The server that hosts your repository.",
                 },
+                Detail {
+                    label: "Records",
+                    value: format!(
+                        "{}app.bsky.feed.post/",
+                        routing::storage_root(username, base)
+                    ),
+                    hint: "What you write through ATProto — your posts are here — is public in \
+                           your pod, one resource per record at /~/{collection}/{rkey}. Changing \
+                           or deleting one with a Solid app does not reach Bluesky yet. Anything \
+                           a Solid app creates in a collection folder inherits its public read, \
+                           and a document named like a collection (no trailing slash) can sit \
+                           beside the folder. A collection folder you empty and delete comes \
+                           back, public again, with your next record there.",
+                },
             ],
             docs: ("https://atproto.com/guides/overview", "ATProto docs"),
         },
