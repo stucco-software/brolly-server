@@ -797,7 +797,7 @@ pub async fn put_preferences(
         Err(e) => return private(invalid_request(&e.to_string())),
     };
     // A pod write like any other, so it counts against the member's quota.
-    if !crate::pod::within_quota(&state, &user, body.len()) {
+    if !crate::pod::within_quota(&state, &user, body.len()).await {
         return private(xrpc_error(
             StatusCode::BAD_REQUEST,
             "InvalidRequest",
@@ -1426,14 +1426,15 @@ async fn ingest_written(state: &AppState, user: &User, ops: &[brolly_atproto::re
     let document = webid::profile_document(&user.username, &state.base_domain);
     for op in ops {
         let Some((collection, rkey)) = op.path.split_once('/') else {
+            tracing::error!(path = %op.path, "a committed op's path is not collection/rkey");
             continue;
         };
         let resource = ingest::resource_iri(&root, collection, rkey);
         let written = match (op.action, op.record.as_ref()) {
-            (brolly_atproto::firehose::Action::Delete, _) => pod
-                .write(|w| w.remove(&resource))
-                .map(|_| ())
-                .map_err(ingest::IngestError::from),
+            (brolly_atproto::firehose::Action::Delete, _) => {
+                ingest::in_one_write(&pod, |w| ingest::remove_resource(w, &root, &resource))
+                    .map(|_| ())
+            }
             (_, Some(committed)) => {
                 let record = brolly_atproto::data_model::to_json(committed);
                 // One transaction that commits only whole: the record and, for a
@@ -1474,7 +1475,7 @@ async fn commit_write(
     // putPreferences is (stage 4b, H8). Deletes are never refused. Before
     // the lock: a refusal waits on nobody.
     if writes.iter().any(|write| !write.is_delete())
-        && !crate::pod::within_quota(state, user, incoming)
+        && !crate::pod::within_quota(state, user, incoming).await
     {
         return Err(xrpc_error(
             StatusCode::BAD_REQUEST,
@@ -1482,11 +1483,27 @@ async fn commit_write(
             "the pod is at its quota",
         ));
     }
-    let _serial = state.member_locks.lock(user.id).await;
+    let serial = state.member_locks.lock(user.id).await;
     let landed = perform_write(state, user, writes, head).await?;
-    announce(state, &did_of(user, state), &landed).await;
-    ingest_written(state, user, &landed.applied.ops).await;
-    Ok(landed)
+    // Committed: the announcement and the pod copy are owed whether or not
+    // the client is still there. A client that disconnects drops this
+    // handler's future, so they run in their own task, which holds the
+    // member's lock until the pod copy is written (H6). The handler still
+    // waits for it, so the response follows the pod copy, as before.
+    let (state, user) = (state.clone(), user.clone());
+    let follow = crate::member_locks::finish_holding(serial, async move {
+        announce(&state, &did_of(&user, &state), &landed).await;
+        ingest_written(&state, &user, &landed.applied.ops).await;
+        landed
+    });
+    follow.await.map_err(|e| {
+        tracing::error!(error = %e, "announcing or ingesting a committed write did not finish");
+        xrpc_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            "the record was committed but its follow-through did not finish",
+        )
+    })
 }
 
 #[derive(Deserialize)]

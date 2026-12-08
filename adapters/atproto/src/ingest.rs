@@ -142,8 +142,8 @@ pub fn ingest(
     webid: &str,
     profile_document: &str,
 ) -> Result<usize, IngestError> {
-    let stored = write_resource(w, record, resource, webid)?;
     let lexicon = record_type(record).ok_or(IngestError::NoType)?;
+    let stored = put_resource(w, record, lexicon, resource, webid)?;
     // Canonical: only for mapped types, onto the WebID, in the profile
     // document — a *shared* node in the graph every protocol already reads,
     // outside the storage root.
@@ -167,9 +167,10 @@ pub fn ingest(
 /// version, and creates `{root}{collection}/` and its containment if missing.
 /// A `.acl`/`.meta` the member made for the record is untouched.
 ///
-/// The ACL rule: if the container did not exist before this write, put
-/// [`collection_acl`] beside it. An existing container keeps whatever ACL it
-/// has, or none; brolly never rewrites an ACL (Decision E).
+/// The ACL rule: if neither the container nor its ACL existed before this
+/// write, put [`collection_acl`] beside it. An existing container keeps
+/// whatever ACL it has, or none, and an ACL the member put before the
+/// container existed is theirs; brolly never rewrites an ACL (Decision E).
 pub fn write_resource(
     w: &mut PodWrite<'_>,
     record: &Value,
@@ -177,16 +178,53 @@ pub fn write_resource(
     webid: &str,
 ) -> Result<usize, IngestError> {
     let lexicon = record_type(record).ok_or(IngestError::NoType)?;
+    put_resource(w, record, lexicon, resource, webid)
+}
+
+/// [`write_resource`] with the record's `$type` already read.
+fn put_resource(
+    w: &mut PodWrite<'_>,
+    record: &Value,
+    lexicon: &str,
+    resource: &str,
+    webid: &str,
+) -> Result<usize, IngestError> {
     let container = container_of(resource)?;
-    let new_collection = w.meta(container)?.is_none();
+    let acl = format!("{container}.acl");
+    let new_collection = w.meta(container)?.is_none() && w.meta(&acl)?.is_none();
     let (subject, graph) = faithful::resource_nodes(resource);
     let quads = faithful::encode(record, &subject, &graph, lexicon)?;
     w.put(resource, Content::Rdf(&quads))?;
     if new_collection {
-        let acl = format!("{container}.acl");
         w.put(&acl, Content::Auxiliary(&collection_acl(container, webid)))?;
     }
     Ok(quads.len())
+}
+
+/// Remove a deleted record's resource (stage 4b, H2): `true` if one was
+/// there. Refuses — [`IngestError::NotARecordResource`] — anything that is
+/// not a direct member `{root}{collection}/{rkey}` of a collection container
+/// under `root`, and any auxiliary (`.acl`, `.meta`), so a delete can never
+/// take a container, an ACL, or a resource elsewhere in the pod with it.
+pub fn remove_resource(
+    w: &mut PodWrite<'_>,
+    root: &str,
+    resource: &str,
+) -> Result<bool, IngestError> {
+    let not_a_record = || IngestError::NotARecordResource(resource.to_string());
+    let (collection, rkey) = resource
+        .strip_prefix(root)
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or_else(not_a_record)?;
+    if collection.is_empty()
+        || rkey.is_empty()
+        || rkey.contains('/')
+        || rkey.ends_with(".acl")
+        || rkey.ends_with(".meta")
+    {
+        return Err(not_a_record());
+    }
+    Ok(w.remove(resource)?)
 }
 
 /// A new collection container's ACL (stage 4b, H3): the owner may read, write
@@ -619,6 +657,72 @@ mod tests {
             vocab::FOAF_AGENT,
             &acl_iri
         ));
+    }
+
+    #[test]
+    fn an_acl_made_before_its_container_is_kept() {
+        // A member can PUT `{collection}/.acl` before the container exists;
+        // the first record write must not replace it (Decision E).
+        let (_dir, store) = store();
+        let container = format!("{ROOT}com.example.thing/");
+        let acl_iri = format!("{container}.acl");
+        let theirs: Vec<Quad> = collection_acl(&container, WEBID)
+            .into_iter()
+            .filter(|q| q.subject.to_string().contains("#owner"))
+            .collect();
+        store
+            .write(|w| w.put(&acl_iri, Content::Auxiliary(&theirs)).map(|_| ()))
+            .unwrap();
+        let before = store.read_store().meta(&acl_iri).unwrap().unwrap();
+        put(
+            &store,
+            &json!({"$type": "com.example.thing", "x": 1}),
+            &resource("com.example.thing", "3kaaa"),
+        )
+        .unwrap();
+        assert_eq!(
+            store.read_store().meta(&acl_iri).unwrap().unwrap().version,
+            before.version
+        );
+        assert!(!holds(
+            &store,
+            &format!("{acl_iri}#public"),
+            &acl("agentClass"),
+            vocab::FOAF_AGENT,
+            &acl_iri
+        ));
+    }
+
+    #[test]
+    fn remove_resource_removes_a_record_and_nothing_else() {
+        let (_dir, store) = store();
+        let uri = resource("com.example.thing", "3kaaa");
+        put(&store, &json!({"$type": "com.example.thing", "x": 1}), &uri).unwrap();
+        let acl_iri = format!("{ROOT}com.example.thing/.acl");
+        for refused in [
+            acl_iri.clone(),
+            format!("{ROOT}com.example.thing/3kaaa.meta"),
+            format!("{ROOT}com.example.thing/"),
+            format!("{ROOT}com.example.thing"),
+            format!("{ROOT}com.example.thing/sub/3kaaa"),
+            format!("{ROOT}3kaaa"),
+            ROOT.to_string(),
+            "https://bob.brolly.test/~/com.example.thing/3kaaa".to_string(),
+            WEBID.to_string(),
+        ] {
+            let r = in_one_write(&store, |w| remove_resource(w, ROOT, &refused));
+            assert!(
+                matches!(r, Err(IngestError::NotARecordResource(_))),
+                "{refused}: {r:?}"
+            );
+        }
+        assert!(store.read_store().meta(&acl_iri).unwrap().is_some());
+        assert!(in_one_write(&store, |w| remove_resource(w, ROOT, &uri)).unwrap());
+        assert_eq!(read(&store.read_store(), &uri), None);
+        assert!(
+            !in_one_write(&store, |w| remove_resource(w, ROOT, &uri)).unwrap(),
+            "a second remove finds nothing"
+        );
     }
 
     #[test]

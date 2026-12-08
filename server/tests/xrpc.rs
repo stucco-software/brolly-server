@@ -1571,6 +1571,11 @@ async fn an_rkey_naming_a_solid_auxiliary_is_refused_on_every_write() {
                                "collection": "com.example.thing", "rkey": "foo.meta"}]}),
             "foo.meta",
         ),
+        (
+            "deleteRecord",
+            json!({"collection": "com.example.thing", "rkey": "foo.acl"}),
+            "foo.acl",
+        ),
     ] {
         let r = post_json(
             &h,
@@ -5850,12 +5855,23 @@ async fn a_member_at_quota_cannot_write_a_record_but_can_delete_one() {
     )
     .await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+    let cid = created.json()["cid"].as_str().unwrap().to_string();
 
     db::set_quota(&h.db.pool, user_id, Some(1), None)
         .await
         .unwrap();
     let before = commits(&h.db.pool).await.len();
     for (verb, body) in [
+        (
+            "putRecord",
+            json!({"collection": "app.bsky.feed.post", "rkey": tid(1), "record": post("no room"),
+                   "swapRecord": cid}),
+        ),
+        (
+            "swapRecord",
+            json!({"collection": "app.bsky.feed.post", "rkey": tid(1), "record": post("no room"),
+                   "swapRecord": cid, "swapCommit": "bafyreihquotaischeckedfirst"}),
+        ),
         (
             "createRecord",
             json!({"collection": "app.bsky.feed.post", "rkey": tid(2), "record": post("no room")}),
@@ -6169,6 +6185,68 @@ async fn a_container_the_member_made_first_keeps_their_acl() {
     )
     .await;
     assert!(!acl.text().contains("agentClass"), "{}", acl.text());
+}
+
+#[tokio::test]
+async fn an_acl_the_member_made_before_the_container_is_kept() {
+    // Decision E: the member may PUT `{collection}/.acl` before the
+    // container exists. The first record write must not overwrite it.
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let r = pod_request(
+        &h,
+        "PUT",
+        "/~/com.example.thing/.acl",
+        Some(&cookie),
+        &[],
+        Some(("text/turtle", OWNER_ONLY_ACL)),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let tag = |r: &Reply| r.header("etag").map(str::to_string);
+    let before = pod_request(
+        &h,
+        "GET",
+        "/~/com.example.thing/.acl",
+        Some(&cookie),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.text());
+
+    create(
+        &h,
+        &cookie,
+        "com.example.thing",
+        &tid(1),
+        json!({"$type": "com.example.thing", "x": 1}),
+    )
+    .await;
+    let r = pod_request(
+        &h,
+        "GET",
+        &path_of("com.example.thing", &tid(1)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::UNAUTHORIZED,
+        "the member's private ACL governs"
+    );
+    let after = pod_request(
+        &h,
+        "GET",
+        "/~/com.example.thing/.acl",
+        Some(&cookie),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(tag(&after), tag(&before), "the ACL is untouched");
 }
 
 #[tokio::test]

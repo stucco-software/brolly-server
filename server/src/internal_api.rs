@@ -775,7 +775,7 @@ async fn put_file(
             return validation("body", "The body must be valid Turtle.");
         }
     }
-    if !crate::pod::within_quota(&state, &target.user, bytes.len()) {
+    if !crate::pod::within_quota(&state, &target.user, bytes.len()).await {
         return (
             StatusCode::INSUFFICIENT_STORAGE,
             Json(json!({ "error": "quota_exceeded" })),

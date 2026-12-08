@@ -37,6 +37,23 @@ impl MemberLocks {
     }
 }
 
+/// Run `work` to the end in its own task, holding `serial` until it is done,
+/// whether or not anyone awaits the handle (stage 4b, H6).
+///
+/// For what a committed write still owes — its announcement and its pod copy
+/// — which must not be lost when the handler's future is dropped (a client
+/// disconnect), nor overtaken by the member's next write.
+pub fn finish_holding<T: Send + 'static>(
+    serial: OwnedMutexGuard<()>,
+    work: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::spawn(async move {
+        let finished = work.await;
+        drop(serial);
+        finished
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,6 +61,46 @@ mod tests {
     use uuid::Uuid;
 
     const BRIEFLY: Duration = Duration::from_millis(50);
+
+    #[tokio::test]
+    async fn the_follow_through_finishes_holding_the_lock_when_nobody_waits_for_it() {
+        // A client that disconnects drops the handler that awaits the
+        // follow-through; the follow-through itself must run to the end, and
+        // the member's next write must wait for it.
+        let locks = MemberLocks::default();
+        let alice = Uuid::new_v4();
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+
+        let handler = {
+            let serial = locks.lock(alice).await;
+            // What the handler awaits: dropping it is the disconnect.
+            finish_holding(serial, async move {
+                let _ = wait.await;
+                let _ = done.send(());
+            })
+        };
+        // The handler is dropped mid-flight, before the work has finished.
+        assert!(tokio::time::timeout(BRIEFLY, handler).await.is_err());
+
+        assert!(
+            tokio::time::timeout(BRIEFLY, locks.lock(alice))
+                .await
+                .is_err(),
+            "the lock is held until the follow-through is done"
+        );
+        go.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(BRIEFLY, finished).await.is_ok(),
+            "the follow-through ran to the end with nobody waiting"
+        );
+        assert!(
+            tokio::time::timeout(BRIEFLY, locks.lock(alice))
+                .await
+                .is_ok(),
+            "then the member writes again"
+        );
+    }
 
     #[tokio::test]
     async fn one_members_writes_wait_on_each_other_and_nobody_elses_do() {

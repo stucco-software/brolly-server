@@ -202,11 +202,21 @@ fn well_formed_path(decoded: &str, raw: &str, base: &str) -> Result<(), &'static
 /// log loudly, not a reason to refuse a member their own write — the quota
 /// bounds what one grant can cost the instance; it is not the thing that
 /// keeps the instance up.
-pub(crate) fn within_quota(state: &AppState, user: &User, incoming: usize) -> bool {
-    match state.stores.pod_bytes(user.id) {
-        Ok(used) => used.saturating_add(incoming as u64) <= user.quota(state.pod_quota_bytes),
+///
+/// The measure is a directory walk — blocking filesystem I/O — so it runs on
+/// the blocking pool, not on the async worker serving the request.
+pub(crate) async fn within_quota(state: &AppState, user: &User, incoming: usize) -> bool {
+    let stores = std::sync::Arc::clone(&state.stores);
+    let member = user.id;
+    let quota = user.quota(state.pod_quota_bytes);
+    match tokio::task::spawn_blocking(move || stores.pod_bytes(member)).await {
+        Ok(Ok(used)) => used.saturating_add(incoming as u64) <= quota,
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, user = %member, "could not measure the pod for its quota");
+            true
+        }
         Err(e) => {
-            tracing::error!(error = %e, user = %user.id, "could not measure the pod for its quota");
+            tracing::error!(error = %e, user = %member, "measuring the pod for its quota did not finish");
             true
         }
     }
@@ -1562,7 +1572,7 @@ pub async fn put(
     };
     // The quota, before the body is parsed or a lock is taken: a write the
     // pod has no room for is refused as cheaply as a 404.
-    if !within_quota(&state, &request.user, body.len()) {
+    if !within_quota(&state, &request.user, body.len()).await {
         return quota_exceeded();
     }
     let Some(content_type) = content_type(&headers, &body, true) else {
@@ -1636,7 +1646,7 @@ pub async fn post(
     };
     // The quota, before the body is parsed or a lock is taken: a write the
     // pod has no room for is refused as cheaply as a 404.
-    if !within_quota(&state, &request.user, body.len()) {
+    if !within_quota(&state, &request.user, body.len()).await {
         return quota_exceeded();
     }
     let Some(content_type) = content_type(&headers, &body, true) else {
@@ -1711,7 +1721,7 @@ pub async fn patch(
     };
     // The quota, before the body is parsed or a lock is taken: a write the
     // pod has no room for is refused as cheaply as a 404.
-    if !within_quota(&state, &request.user, body.len()) {
+    if !within_quota(&state, &request.user, body.len()).await {
         return quota_exceeded();
     }
     let Some(content_type) = content_type(&headers, &body, false) else {
