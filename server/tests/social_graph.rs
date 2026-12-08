@@ -1323,3 +1323,61 @@ async fn follower_lists_are_newest_first_and_paged() {
     .await;
     assert_eq!(body[0]["username"], "alice");
 }
+
+#[tokio::test]
+async fn follows_and_requests_are_notifications() {
+    let h = harness().await;
+    follow(&h, "bob", "alice").await;
+    h.set_locked("alice", true);
+    follow(&h, "mallory", "alice").await;
+    let (status, body, _) = h.api("GET", "/api/v1/notifications", "alice", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let kinds: Vec<(String, String)> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            (
+                n["type"].as_str().unwrap().to_string(),
+                n["account"]["username"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("follow_request".into(), "mallory".into()),
+            ("follow".into(), "bob".into())
+        ]
+    );
+    assert!(body[0]["id"].is_string() && body[0]["created_at"].is_string());
+
+    let (_, only, _) = h
+        .api(
+            "GET",
+            "/api/v1/notifications?types[]=follow_request",
+            "alice",
+            None,
+        )
+        .await;
+    assert_eq!(only.as_array().unwrap().len(), 1);
+    assert_eq!(only[0]["type"], "follow_request");
+
+    let (_, without, _) = h
+        .api(
+            "GET",
+            "/api/v1/notifications?exclude_types[]=follow_request",
+            "alice",
+            None,
+        )
+        .await;
+    assert_eq!(without.as_array().unwrap().len(), 1);
+    assert_eq!(without[0]["type"], "follow");
+}
+
+#[tokio::test]
+async fn notifications_need_a_session() {
+    let h = harness().await;
+    let (status, _, _) = get_public(&h, "/api/v1/notifications").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}

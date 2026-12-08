@@ -1606,6 +1606,76 @@ pub async fn reject_follow(
     resolve_request(&state, &headers, &method, &uri, &id, false).await
 }
 
+// --- notifications -----------------------------------------------------------------
+
+/// `GET /api/v1/notifications` — the follow kinds only: `follow` from the
+/// follower edges, `follow_request` from the pending ones, newest first,
+/// filtered by `types[]` and `exclude_types[]`. Mentions, favourites and the
+/// rest are not built yet; answering the kinds we have is honest, and is
+/// what lets a Mastodon app approve a request.
+pub async fn notifications(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Response {
+    if wrong_host(&state, &headers) {
+        return not_found();
+    }
+    let (user, _, _) = match authenticated(&state, &headers, &method, &uri).await {
+        Ok(member) => member,
+        Err(refused) => return refused,
+    };
+    let Ok(pod) = state.stores.pod(user.id) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
+    };
+    let types = repeated(query.as_deref(), "types");
+    let excluded = repeated(query.as_deref(), "exclude_types");
+    let wanted = |kind: &str| {
+        (types.is_empty() || types.iter().any(|t| t == kind)) && !excluded.iter().any(|t| t == kind)
+    };
+    let limit = page_limit(
+        repeated(query.as_deref(), "limit")
+            .first()
+            .and_then(|n| n.parse().ok()),
+    );
+    let me = webid::actor(&user.username, &state.base_domain);
+    // Bound before the loop, so no read of the pod is held across its awaits.
+    let mut found: Vec<(&str, follows::Edge)> = Vec::new();
+    {
+        let read = pod.read_store();
+        for (kind, role) in [
+            ("follow", Role::Follower),
+            ("follow_request", Role::Pending),
+        ] {
+            if wanted(kind) {
+                found.extend(
+                    follows::edges(&read, &me, role)
+                        .into_iter()
+                        .map(|e| (kind, e)),
+                );
+            }
+        }
+    }
+    // Newest first across both kinds; undated (pre-BR5) edges last.
+    found.sort_by(|a, b| b.1.since.cmp(&a.1.since));
+    let mut out = Vec::new();
+    for (kind, edge) in found.into_iter().take(limit) {
+        if let Some(author) = local_author(&state, &edge.actor).await {
+            let account = translate::account(&author, &state.base_domain);
+            let since = edge.since.unwrap_or_default();
+            out.push(json!({
+                "id": format!("{since}|{kind}|{}", account["id"].as_str().unwrap_or_default()),
+                "type": kind,
+                "created_at": since,
+                "account": account,
+            }));
+        }
+    }
+    Json(out).into_response()
+}
+
 // --- stubs and the catch-all -----------------------------------------------------
 
 /// Endpoints that exist, are empty, and say so in JSON.
@@ -1664,6 +1734,7 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
             axum::routing::patch(update_credentials),
         )
         .route("/api/v1/follow_requests", get(follow_requests))
+        .route("/api/v1/notifications", get(notifications))
         .route(
             "/api/v1/follow_requests/{id}/authorize",
             post(authorize_follow),
