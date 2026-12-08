@@ -1090,3 +1090,159 @@ async fn relationships_say_who_follows_whom() {
         .await;
     assert_eq!(body[0]["requested_by"], true);
 }
+
+#[tokio::test]
+async fn following_through_the_api_publishes_a_follow() {
+    let h = harness().await;
+    let (status, body, _) = h
+        .api(
+            "POST",
+            &format!("/api/v1/accounts/{}/follow", h.account_id("alice")),
+            "bob",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], h.account_id("alice"));
+    assert_eq!(body["following"], true);
+    assert!(has(&h, "alice", Role::Follower, "bob"));
+}
+
+#[tokio::test]
+async fn following_a_locked_account_through_the_api_is_requested() {
+    let h = harness().await;
+    h.set_locked("alice", true);
+    let (_, body, _) = h
+        .api(
+            "POST",
+            &format!("/api/v1/accounts/{}/follow", h.account_id("alice")),
+            "bob",
+            None,
+        )
+        .await;
+    assert_eq!(
+        (body["following"].clone(), body["requested"].clone()),
+        (json!(false), json!(true))
+    );
+}
+
+#[tokio::test]
+async fn following_twice_sends_one_follow() {
+    let h = harness().await;
+    let path = format!("/api/v1/accounts/{}/follow", h.account_id("alice"));
+    h.api("POST", &path, "bob", None).await;
+    h.api("POST", &path, "bob", None).await;
+    let follows = brolly_activitypub::inbox::timeline(
+        &h.pod("alice").read_store(),
+        &inbox_of("alice"),
+        &["Follow"],
+        10,
+        None,
+    );
+    assert_eq!(follows.len(), 1);
+}
+
+#[tokio::test]
+async fn unfollowing_through_the_api_undoes_the_follow() {
+    let h = harness().await;
+    h.api(
+        "POST",
+        &format!("/api/v1/accounts/{}/follow", h.account_id("alice")),
+        "bob",
+        None,
+    )
+    .await;
+    let (status, body, _) = h
+        .api(
+            "POST",
+            &format!("/api/v1/accounts/{}/unfollow", h.account_id("alice")),
+            "bob",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["following"], false);
+    assert!(!has(&h, "alice", Role::Follower, "bob"));
+    assert!(!has(&h, "bob", Role::Following, "alice"));
+}
+
+#[tokio::test]
+async fn unfollowing_a_request_through_the_api_withdraws_it() {
+    let h = harness().await;
+    h.set_locked("alice", true);
+    h.api(
+        "POST",
+        &format!("/api/v1/accounts/{}/follow", h.account_id("alice")),
+        "bob",
+        None,
+    )
+    .await;
+    let (status, body, _) = h
+        .api(
+            "POST",
+            &format!("/api/v1/accounts/{}/unfollow", h.account_id("alice")),
+            "bob",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["requested"], false);
+    assert!(!has(&h, "alice", Role::Pending, "bob"));
+    assert!(!has(&h, "bob", Role::Requested, "alice"));
+}
+
+#[tokio::test]
+async fn you_cannot_follow_yourself() {
+    let h = harness().await;
+    let (status, _, _) = h
+        .api(
+            "POST",
+            &format!("/api/v1/accounts/{}/follow", h.account_id("bob")),
+            "bob",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn unfollowing_a_legacy_follow_drops_both_sides() {
+    // A follow recorded before BR5 has no Follow id to Undo.
+    let h = harness().await;
+    let since = "2026-01-01T00:00:00.000000000Z";
+    h.pod("bob")
+        .write(|w| {
+            follows::put(
+                w,
+                &actor("bob"),
+                Role::Following,
+                &actor("alice"),
+                since,
+                None,
+            )
+        })
+        .unwrap();
+    h.pod("alice")
+        .write(|w| {
+            follows::put(
+                w,
+                &actor("alice"),
+                Role::Follower,
+                &actor("bob"),
+                since,
+                None,
+            )
+        })
+        .unwrap();
+    let (status, body, _) = h
+        .api(
+            "POST",
+            &format!("/api/v1/accounts/{}/unfollow", h.account_id("alice")),
+            "bob",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!has(&h, "bob", Role::Following, "alice"));
+    assert!(!has(&h, "alice", Role::Follower, "bob"));
+}

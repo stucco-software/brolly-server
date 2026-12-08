@@ -361,6 +361,120 @@ pub async fn relationships(
     Json(relationships).into_response()
 }
 
+/// `POST /api/v1/accounts/{id}/follow` — publish a Follow from the viewer's
+/// outbox, through the one delivery path. Following someone you already
+/// follow, or have asked to, sends nothing new.
+pub async fn follow_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(id): Path<String>,
+) -> Response {
+    follow_or_unfollow(&state, &headers, &method, &uri, &id, true).await
+}
+
+/// `POST /api/v1/accounts/{id}/unfollow` — Undo the Follow behind the
+/// viewer's edge (following or requested), named by the id the edge kept.
+pub async fn unfollow_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(id): Path<String>,
+) -> Response {
+    follow_or_unfollow(&state, &headers, &method, &uri, &id, false).await
+}
+
+async fn follow_or_unfollow(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    id: &str,
+    follow: bool,
+) -> Response {
+    if wrong_host(state, headers) {
+        return not_found();
+    }
+    let (user, grant, _) = match authenticated(state, headers, method, uri).await {
+        Ok(member) => member,
+        Err(refused) => return refused,
+    };
+    if !oauth::has_scope(&grant.scopes, "write:follows") {
+        return error(StatusCode::FORBIDDEN, "This action requires follow scope");
+    }
+    let Some(target) = translate::account_id_to_uuid(id) else {
+        return not_found();
+    };
+    let target = match db::find_by_id(&state.pool, target).await {
+        Ok(Some(target)) if target.is_active() => target,
+        _ => return not_found(),
+    };
+    if target.id == user.id {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "You can't follow yourself",
+        );
+    }
+    let Ok(pod) = state.stores.pod(user.id) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
+    };
+    let me = webid::actor(&user.username, &state.base_domain);
+    let them = webid::actor(&target.username, &state.base_domain);
+    let (following, requested) = {
+        let read = pod.read_store();
+        (
+            follows::edge(&read, &me, Role::Following, &them),
+            follows::edge(&read, &me, Role::Requested, &them),
+        )
+    };
+
+    // A follow recorded before BR5 kept no Follow, so there is nothing to
+    // Undo: both sides are dropped directly, each in its own pod.
+    let legacy = !follow
+        && following
+            .as_ref()
+            .or(requested.as_ref())
+            .is_some_and(|e| e.via.is_none());
+    if legacy {
+        let mine = pod.write(|w| {
+            follows::remove(w, &me, Role::Following, &them)?;
+            follows::remove(w, &me, Role::Requested, &them)
+        });
+        let theirs = state.stores.pod(target.id).map(|theirs| {
+            theirs.write(|w| {
+                follows::remove(w, &them, Role::Follower, &me)?;
+                follows::remove(w, &them, Role::Pending, &me)
+            })
+        });
+        if let Err(e) = mine.and(theirs.and_then(|written| written)) {
+            tracing::error!(error = %e, "dropping a legacy follow failed");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
+        }
+        return Json(relationship(state, &user, id, Some(&target))).into_response();
+    }
+
+    let activity = if follow {
+        (following.is_none() && requested.is_none())
+            .then(|| json!({"type": "Follow", "object": them}))
+    } else {
+        following
+            .or(requested)
+            .and_then(|e| e.via)
+            .map(|via| json!({"type": "Undo", "object": via}))
+    };
+    if let Some(body) = activity {
+        let base = format!("https://{}.{}", user.username, state.base_domain);
+        let activity = crate::outbox::as_activity_now(&body, &me, &base);
+        if let Err(e) = crate::outbox::deliver(state, &user, &me, &activity).await {
+            tracing::error!(error = ?e, "delivering the {} failed", body["type"]);
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Delivery failed");
+        }
+    }
+    Json(relationship(state, &user, id, Some(&target))).into_response()
+}
+
 // --- timelines -----------------------------------------------------------------
 
 #[derive(Deserialize, Default)]
@@ -1423,6 +1537,8 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
         )
         .route("/api/v1/accounts/relationships", get(relationships))
         .route("/api/v1/accounts/{id}", get(account))
+        .route("/api/v1/accounts/{id}/follow", post(follow_account))
+        .route("/api/v1/accounts/{id}/unfollow", post(unfollow_account))
         .route("/api/v1/timelines/home", get(home_timeline))
         .route("/api/v1/timelines/public", get(public_timeline))
         .route("/api/v1/statuses/{id}", get(status).delete(delete_status))
