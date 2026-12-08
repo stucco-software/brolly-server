@@ -643,11 +643,11 @@ fn valid_file_path(path: &str, container_ok: bool) -> Result<(), &'static str> {
         return Err("The path must start with bt/.");
     }
     let mut named = path;
-    if path.ends_with('/') {
+    if let Some(container) = path.strip_suffix('/') {
         if !container_ok {
             return Err("The path must name a file, not a container.");
         }
-        named = &path[..path.len() - 1];
+        named = container;
     }
     for segment in named.split('/') {
         if segment.is_empty() {

@@ -282,7 +282,13 @@ async fn the_login_form_prefills_a_valid_username_hint() {
 async fn the_login_form_never_echoes_an_invalid_username_hint() {
     let (_db, _dir, router) = harness().await;
     let long = "a".repeat(40);
-    for hint in ["XN--x", "a%20b", "xn--pple-43d", "%3Cscript%3E", long.as_str()] {
+    for hint in [
+        "XN--x",
+        "a%20b",
+        "xn--pple-43d",
+        "%3Cscript%3E",
+        long.as_str(),
+    ] {
         let (status, body) = get(&router, &format!("/login?username={hint}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(r#"name="username""#));
