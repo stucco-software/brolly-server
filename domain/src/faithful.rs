@@ -23,6 +23,8 @@
 //! | bool | `xsd:boolean` |
 //! | null | the IRI `brolly:null` |
 
+use std::collections::{HashMap, HashSet};
+
 use oxrdf::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
 use serde_json::{Map, Value};
 
@@ -142,101 +144,187 @@ fn encode_value(value: &Value, lexicon: &str, graph: &GraphName, out: &mut Vec<Q
     }
 }
 
+/// An array's cells are built in a loop, not by recursing on the tail: a
+/// list recurses once per item otherwise, and a record holding a few
+/// thousand-item array would overflow a worker's stack.
 fn encode_list(items: &[Value], lexicon: &str, graph: &GraphName, out: &mut Vec<Quad>) -> Term {
-    let Some((head, tail)) = items.split_first() else {
+    if items.is_empty() {
         return Term::NamedNode(iri(vocab::RDF_NIL));
-    };
-    let node = BlankNode::default();
-    let head_term = encode_value(head, lexicon, graph, out);
-    out.push(Quad::new(
-        NamedOrBlankNode::BlankNode(node.clone()),
-        iri(vocab::RDF_FIRST),
-        head_term,
-        graph.clone(),
-    ));
-    let rest = encode_list(tail, lexicon, graph, out);
-    out.push(Quad::new(
-        NamedOrBlankNode::BlankNode(node.clone()),
-        iri(vocab::RDF_REST),
-        rest,
-        graph.clone(),
-    ));
-    Term::BlankNode(node)
+    }
+    let cells: Vec<BlankNode> = items.iter().map(|_| BlankNode::default()).collect();
+    for (i, item) in items.iter().enumerate() {
+        let cell = NamedOrBlankNode::BlankNode(cells[i].clone());
+        let head = encode_value(item, lexicon, graph, out);
+        out.push(Quad::new(
+            cell.clone(),
+            iri(vocab::RDF_FIRST),
+            head,
+            graph.clone(),
+        ));
+        let rest = match cells.get(i + 1) {
+            Some(next) => Term::BlankNode(next.clone()),
+            None => Term::NamedNode(iri(vocab::RDF_NIL)),
+        };
+        out.push(Quad::new(cell, iri(vocab::RDF_REST), rest, graph.clone()));
+    }
+    Term::BlankNode(cells[0].clone())
 }
 
 /// Decode quads back into the original record.
 pub fn decode(quads: &[Quad], subject: &NamedNode) -> Result<Value, FaithfulError> {
-    let lexicon = quads
-        .iter()
-        .find(|q| {
-            q.subject == NamedOrBlankNode::NamedNode(subject.clone())
-                && q.predicate.as_str() == vocab::LEXICON
-        })
-        .and_then(|q| match &q.object {
-            Term::Literal(l) => Some(l.value().to_string()),
-            _ => None,
-        })
-        .ok_or(FaithfulError::MissingType)?;
+    // A record carries its lexicon marker; fields are read by their own
+    // predicates, so the marker is required but not otherwise consulted.
+    let record = NamedOrBlankNode::NamedNode(subject.clone());
+    let marked = quads.iter().any(|q| {
+        q.subject == record
+            && q.predicate.as_str() == vocab::LEXICON
+            && matches!(q.object, Term::Literal(_))
+    });
+    if !marked {
+        return Err(FaithfulError::MissingType);
+    }
 
-    decode_object(
-        quads,
-        &NamedOrBlankNode::NamedNode(subject.clone()),
-        &lexicon,
-    )
+    let mut by_subject: HashMap<&NamedOrBlankNode, Vec<&Quad>> = HashMap::new();
+    for quad in quads {
+        by_subject.entry(&quad.subject).or_default().push(quad);
+    }
+    Walk {
+        by_subject,
+        seen: HashSet::new(),
+    }
+    .object(&record, 0)
 }
 
-fn decode_object(
-    quads: &[Quad],
-    subject: &NamedOrBlankNode,
-    lexicon: &str,
-) -> Result<Value, FaithfulError> {
-    let mut map = Map::new();
-    for quad in quads.iter().filter(|q| &q.subject == subject) {
-        if quad.predicate.as_str() == vocab::RDF_TYPE || quad.predicate.as_str() == vocab::LEXICON {
-            continue;
-        }
-        let Some((_, field)) = nsid::split(quad.predicate.as_str()) else {
-            // A field predicate whose escape is broken (stage 4b, H0) is not
-            // a record we can give back, so the decode fails — and the JSON
-            // form falls back to RDF. Any other predicate (a triple a Solid
-            // edit added) is not a field, and is skipped as always.
-            if nsid::is_field_predicate(quad.predicate.as_str()) {
-                return Err(FaithfulError::Malformed(format!(
-                    "{} does not name a field",
-                    quad.predicate.as_str()
-                )));
-            }
-            continue;
-        };
-        let value = decode_term(quads, &quad.object, lexicon)?;
-        // Two predicates naming one key — a raw character beside its escape,
-        // one key under two lexicons, a second value a Solid edit added —
-        // have no single record to give back: which won would be an accident
-        // of order.
-        if map.contains_key(&field) {
+/// How deep a decoded value may nest. serde_json refuses JSON nested past
+/// 128 levels, so no record that arrived as JSON is deeper; a graph that is
+/// was authored as RDF, and recursing into it unbounded would overflow the
+/// stack — which aborts the process, not just the request.
+const MAX_DEPTH: usize = 128;
+
+/// One decode: the graph, and every blank node already entered. The
+/// encoding never names a blank node twice, so a second visit is a cycle or
+/// a shared node — a graph that is not a tree has no one JSON value to give
+/// back, and following it would loop. The quads are indexed by subject once,
+/// so the walk is linear in the graph, not quadratic: a long list in a
+/// stored document is read on every JSON GET of it.
+struct Walk<'a> {
+    by_subject: HashMap<&'a NamedOrBlankNode, Vec<&'a Quad>>,
+    seen: HashSet<BlankNode>,
+}
+
+impl<'a> Walk<'a> {
+    fn enter(&mut self, node: &BlankNode, depth: usize) -> Result<(), FaithfulError> {
+        if depth > MAX_DEPTH {
             return Err(FaithfulError::Malformed(format!(
-                "more than one value for the field {field:?}"
+                "nested more than {MAX_DEPTH} levels deep"
             )));
         }
-        map.insert(field, value);
+        if !self.seen.insert(node.clone()) {
+            return Err(FaithfulError::Malformed(format!(
+                "the blank node _:{} is reached twice",
+                node.as_str()
+            )));
+        }
+        Ok(())
     }
-    Ok(Value::Object(map))
-}
 
-fn decode_term(quads: &[Quad], term: &Term, lexicon: &str) -> Result<Value, FaithfulError> {
-    match term {
-        Term::NamedNode(n) if n.as_str() == vocab::JSON_NULL => Ok(Value::Null),
-        Term::NamedNode(n) if n.as_str() == vocab::RDF_NIL => Ok(Value::Array(Vec::new())),
-        Term::NamedNode(n) => Ok(Value::String(n.as_str().to_string())),
-        Term::Literal(l) => decode_literal(l),
-        Term::BlankNode(b) => {
-            let subject = NamedOrBlankNode::BlankNode(b.clone());
-            if is_list_node(quads, &subject) {
-                decode_list(quads, &subject, lexicon)
-            } else {
-                decode_object(quads, &subject, lexicon)
+    fn about(&self, subject: &NamedOrBlankNode) -> Vec<&'a Quad> {
+        self.by_subject.get(subject).cloned().unwrap_or_default()
+    }
+
+    fn object(&mut self, subject: &NamedOrBlankNode, depth: usize) -> Result<Value, FaithfulError> {
+        let mut map = Map::new();
+        for quad in self.about(subject) {
+            if quad.predicate.as_str() == vocab::RDF_TYPE
+                || quad.predicate.as_str() == vocab::LEXICON
+            {
+                continue;
+            }
+            let Some((_, field)) = nsid::split(quad.predicate.as_str()) else {
+                // A field predicate whose escape is broken (stage 4b, H0) is
+                // not a record we can give back, so the decode fails — and the
+                // JSON form falls back to RDF. Any other predicate (a triple a
+                // Solid edit added) is not a field, and is skipped as always.
+                if nsid::is_field_predicate(quad.predicate.as_str()) {
+                    return Err(FaithfulError::Malformed(format!(
+                        "{} does not name a field",
+                        quad.predicate.as_str()
+                    )));
+                }
+                continue;
+            };
+            let value = self.term(&quad.object, depth)?;
+            // Two predicates naming one key — a raw character beside its
+            // escape, one key under two lexicons, a second value a Solid edit
+            // added — have no single record to give back: which won would be
+            // an accident of order.
+            if map.contains_key(&field) {
+                return Err(FaithfulError::Malformed(format!(
+                    "more than one value for the field {field:?}"
+                )));
+            }
+            map.insert(field, value);
+        }
+        Ok(Value::Object(map))
+    }
+
+    fn term(&mut self, term: &Term, depth: usize) -> Result<Value, FaithfulError> {
+        match term {
+            Term::NamedNode(n) if n.as_str() == vocab::JSON_NULL => Ok(Value::Null),
+            Term::NamedNode(n) if n.as_str() == vocab::RDF_NIL => Ok(Value::Array(Vec::new())),
+            Term::NamedNode(n) => Ok(Value::String(n.as_str().to_string())),
+            Term::Literal(l) => decode_literal(l),
+            Term::BlankNode(b) => {
+                self.enter(b, depth + 1)?;
+                let subject = NamedOrBlankNode::BlankNode(b.clone());
+                let is_list = self
+                    .about(&subject)
+                    .iter()
+                    .any(|q| q.predicate.as_str() == vocab::RDF_FIRST);
+                if is_list {
+                    self.list(b, depth + 1)
+                } else {
+                    self.object(&subject, depth + 1)
+                }
             }
         }
+    }
+
+    /// A list's spine is walked, not recursed: its cells are one level, and
+    /// each is entered once, so a `rdf:rest` that loops is caught.
+    fn list(&mut self, head: &BlankNode, depth: usize) -> Result<Value, FaithfulError> {
+        let mut items = Vec::new();
+        let mut cursor = NamedOrBlankNode::BlankNode(head.clone());
+        loop {
+            let cell = self.about(&cursor);
+            let Some(first) = cell
+                .iter()
+                .find(|q| q.predicate.as_str() == vocab::RDF_FIRST)
+            else {
+                break;
+            };
+            items.push(self.term(&first.object, depth)?);
+
+            let Some(rest) = cell
+                .iter()
+                .find(|q| q.predicate.as_str() == vocab::RDF_REST)
+            else {
+                break;
+            };
+            match &rest.object {
+                Term::BlankNode(b) => {
+                    if !self.seen.insert(b.clone()) {
+                        return Err(FaithfulError::Malformed(format!(
+                            "the list cell _:{} is reached twice",
+                            b.as_str()
+                        )));
+                    }
+                    cursor = NamedOrBlankNode::BlankNode(b.clone());
+                }
+                _ => break,
+            }
+        }
+        Ok(Value::Array(items))
     }
 }
 
@@ -255,42 +343,6 @@ fn decode_literal(literal: &Literal) -> Result<Value, FaithfulError> {
             .map_err(|e| FaithfulError::Malformed(format!("double {value}: {e}"))),
         _ => Ok(Value::String(value.to_string())),
     }
-}
-
-fn is_list_node(quads: &[Quad], subject: &NamedOrBlankNode) -> bool {
-    quads
-        .iter()
-        .any(|q| &q.subject == subject && q.predicate.as_str() == vocab::RDF_FIRST)
-}
-
-fn decode_list(
-    quads: &[Quad],
-    subject: &NamedOrBlankNode,
-    lexicon: &str,
-) -> Result<Value, FaithfulError> {
-    let mut items = Vec::new();
-    let mut cursor = subject.clone();
-    loop {
-        let Some(first) = quads
-            .iter()
-            .find(|q| q.subject == cursor && q.predicate.as_str() == vocab::RDF_FIRST)
-        else {
-            break;
-        };
-        items.push(decode_term(quads, &first.object, lexicon)?);
-
-        let Some(rest) = quads
-            .iter()
-            .find(|q| q.subject == cursor && q.predicate.as_str() == vocab::RDF_REST)
-        else {
-            break;
-        };
-        match &rest.object {
-            Term::BlankNode(b) => cursor = NamedOrBlankNode::BlankNode(b.clone()),
-            _ => break,
-        }
-    }
-    Ok(Value::Array(items))
 }
 
 /// Convenience: the subject and graph a record occupies, given its resource IRI.
