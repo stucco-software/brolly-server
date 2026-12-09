@@ -2478,6 +2478,114 @@ async fn primary_access(h: &Harness, username: &str) -> String {
     login.json()["accessJwt"].as_str().unwrap().to_string()
 }
 
+/// One segment of a compact JWS, decoded the way `jwt-decode` does: base64url
+/// JSON. Fails on anything that is not three dot-separated parts.
+fn jwt_part(token: &str, index: usize) -> serde_json::Value {
+    let parts: Vec<&str> = token.split('.').collect();
+    assert_eq!(parts.len(), 3, "not a compact JWS: {token}");
+    serde_json::from_slice(&B64.decode(parts[index]).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn legacy_session_tokens_are_jwts_bluesky_can_decode() {
+    // The live check, 2026-12-09: bsky.app's login reached a 200, then threw
+    // "InvalidTokenError: Invalid token specified: missing part #2". Its
+    // session code decodes the access token as a JWT (`isSignupQueued`,
+    // `isJwtExpired`, `isAppPassword` in social-app's src/lib/jwt.ts and
+    // src/state/session/session-data.ts), whatever the HTTP API spec says
+    // about opacity. The reference PDS's token shapes are the contract.
+    let h = harness().await;
+    let user = a_login_member(&h, "alice").await;
+    let did = user.did_plc.clone().unwrap();
+    const ACCESS: i64 = 900;
+    const REFRESH: i64 = 14 * 24 * 60 * 60;
+
+    let check = |token: &str, typ: &str, scope: &str, lifetime: i64| {
+        let header = jwt_part(token, 0);
+        assert_eq!(header["alg"], "HS256", "{header}");
+        assert_eq!(header["typ"], typ, "{header}");
+        let claims = jwt_part(token, 1);
+        assert_eq!(claims["scope"], scope, "{claims}");
+        assert_eq!(claims["sub"], did.as_str(), "{claims}");
+        assert_eq!(claims["aud"], format!("did:web:{BASE}"), "{claims}");
+        let iat = claims["iat"].as_i64().unwrap();
+        let exp = claims["exp"].as_i64().unwrap();
+        assert_eq!(exp - iat, lifetime, "{claims}");
+        // The unguessable part: the database row is the authority, and a
+        // token is only as secret as what it carries.
+        assert!(
+            claims["jti"].as_str().is_some_and(|jti| jti.len() >= 32),
+            "{claims}"
+        );
+    };
+
+    let login = create_session(&h, &format!("alice.{BASE}"), LOGIN_PASSWORD).await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+    let access = login.json()["accessJwt"].as_str().unwrap().to_string();
+    let refresh = login.json()["refreshJwt"].as_str().unwrap().to_string();
+    check(&access, "at+jwt", "com.atproto.access", ACCESS);
+    check(&refresh, "refresh+jwt", "com.atproto.refresh", REFRESH);
+
+    // A rotated pair has the same shapes, and still works.
+    let rotated = post_with_token(
+        &h,
+        "/xrpc/com.atproto.server.refreshSession",
+        &refresh,
+        json!({}),
+    )
+    .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.text());
+    let access = rotated.json()["accessJwt"].as_str().unwrap().to_string();
+    let refresh = rotated.json()["refreshJwt"].as_str().unwrap().to_string();
+    check(&access, "at+jwt", "com.atproto.access", ACCESS);
+    check(&refresh, "refresh+jwt", "com.atproto.refresh", REFRESH);
+    let reply = get_with_token(&h, "/xrpc/com.atproto.server.getSession", &access).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+
+    // An app-password session says so in its scope, which is how
+    // `isAppPassword` tells.
+    for (privileged, scope) in [
+        (false, "com.atproto.appPass"),
+        (true, "com.atproto.appPassPrivileged"),
+    ] {
+        let created = post_with_token(
+            &h,
+            "/xrpc/com.atproto.server.createAppPassword",
+            &access,
+            json!({"name": format!("app-{privileged}"), "privileged": privileged}),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+        let password = created.json()["password"].as_str().unwrap().to_string();
+        let login = create_session(&h, &format!("alice.{BASE}"), &password).await;
+        assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+        let app_refresh = login.json()["refreshJwt"].as_str().unwrap().to_string();
+        check(
+            login.json()["accessJwt"].as_str().unwrap(),
+            "at+jwt",
+            scope,
+            ACCESS,
+        );
+        check(&app_refresh, "refresh+jwt", "com.atproto.refresh", REFRESH);
+
+        // Rotation keeps the app-password scope.
+        let rotated = post_with_token(
+            &h,
+            "/xrpc/com.atproto.server.refreshSession",
+            &app_refresh,
+            json!({}),
+        )
+        .await;
+        assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.text());
+        check(
+            rotated.json()["accessJwt"].as_str().unwrap(),
+            "at+jwt",
+            scope,
+            ACCESS,
+        );
+    }
+}
+
 #[tokio::test]
 async fn create_session_accepts_every_identifier_form() {
     // 2, A: handle, `did:plc` (stored), `did:web` (derived), email — DID forms

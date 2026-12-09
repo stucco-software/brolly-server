@@ -1,19 +1,35 @@
-//! The legacy session surface: `com.atproto.server`'s opaque token pairs and
-//! the app passwords that log into them.
+//! The legacy session surface: `com.atproto.server`'s token pairs and the app
+//! passwords that log into them.
 //!
-//! The HTTP API spec's own words are the design: clients "should treat the
-//! tokens as opaque string tokens", and JWT shape "is not a stable part of the
-//! specification". So the tokens are 32 random bytes, hex, stored
-//! SHA-256-hashed like every other credential in the tree, in their own table
-//! — `atproto_tokens` is `dpop_jkt NOT NULL` and `client_id NOT NULL`, two
-//! columns a legacy session can never fill, and ADR 0008's rule for surfaces
-//! that disagree is separate tables, not mostly-null columns (stage 2, A).
+//! The tokens are stored SHA-256-hashed like every other credential in the
+//! tree, in their own table — `atproto_tokens` is `dpop_jkt NOT NULL` and
+//! `client_id NOT NULL`, two columns a legacy session can never fill, and ADR
+//! 0008's rule for surfaces that disagree is separate tables, not mostly-null
+//! columns (stage 2, A). **The row is the authority:** a token is whatever
+//! string hashes to a live row, and nothing reads its contents back.
+//!
+//! **What a token looks like is the reference PDS's shape, not opaque.** The
+//! HTTP API spec says clients "should treat the tokens as opaque" and that JWT
+//! shape "is not a stable part of the specification", and stage 2 issued 32
+//! random hex bytes on that reading. The live check (2026-12-09) found
+//! bsky.app decoding the access token as a JWT the moment a login succeeds
+//! (`isSignupQueued`, `isJwtExpired`, `isAppPassword` in social-app's
+//! `src/state/session/session-data.ts` and `src/lib/jwt.ts`), and abandoning
+//! the login with "Invalid token specified: missing part #2" when it is not
+//! one. So each token is an HS256 JWT carrying the claims the app reads
+//! (`scope`, `sub`, `exp`) and a random `jti` that makes it unguessable —
+//! [`Minter`]. The signature is honest but nothing here relies on it.
 //!
 //! App passwords (stage 2, B) are the same decision at a smaller scale: a
 //! server-chosen high-entropy secret, SHA-256-hashed for the indexed lookup
 //! `createSession` reads first, created once, shown once, revoked by row.
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use brolly_identity::db::{DbError, generate_secret, hash_secret};
+use hmac::{KeyInit, Mac, SimpleHmac};
+use serde_json::json;
+use sha2::Sha256;
 use sqlx::PgConnection;
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -21,11 +37,88 @@ use uuid::Uuid;
 
 /// Access tokens live as long as the OAuth ones the profile caps (stage 2, A
 /// and G): 900 s, the value the OAuth constant converges to.
-pub const ACCESS_TTL_SECONDS: f64 = 900.0;
+const ACCESS_TTL: i64 = 900;
 /// Refresh tokens live two weeks, rolling (stage 2, A): every refresh issues
 /// a new pair, so a client that keeps refreshing stays signed in and an idle
 /// one re-enters its password after a fortnight.
-pub const REFRESH_TTL_SECONDS: f64 = 60.0 * 60.0 * 24.0 * 14.0;
+const REFRESH_TTL: i64 = 60 * 60 * 24 * 14;
+/// The same lifetimes as the database's `make_interval` takes them.
+pub const ACCESS_TTL_SECONDS: f64 = ACCESS_TTL as f64;
+pub const REFRESH_TTL_SECONDS: f64 = REFRESH_TTL as f64;
+
+/// The access token's `scope`, the reference PDS's values — how bsky.app's
+/// `isAppPassword` tells an app-password session from a full one.
+const SCOPE_ACCESS: &str = "com.atproto.access";
+const SCOPE_APP_PASS: &str = "com.atproto.appPass";
+const SCOPE_APP_PASS_PRIVILEGED: &str = "com.atproto.appPassPrivileged";
+const SCOPE_REFRESH: &str = "com.atproto.refresh";
+
+/// The label the token key is derived under, so the instance secret it comes
+/// from and the token key can never stand in for one another.
+const KEY_LABEL: &[u8] = b"brolly legacy session jwt v1";
+
+/// Mints a pair's tokens (see the module docs): HS256 JWTs in the reference
+/// PDS's shapes — `typ` `at+jwt` or `refresh+jwt`, and `scope`, `sub` (the
+/// DID), `aud` (the instance's `did:web`), `iat`, `exp` and a random `jti`.
+pub struct Minter {
+    /// The 32-byte derived key, zero-padded to SHA-256's block size: exactly
+    /// the padding HMAC applies to a short key itself, so the key is the same
+    /// and `KeyInit::new` takes it with no error path.
+    key: [u8; 64],
+    audience: String,
+}
+
+impl Minter {
+    /// `secret` is an instance secret (the server passes its DPoP nonce
+    /// secret); the signing key is derived from it under [`KEY_LABEL`].
+    pub fn new(secret: &[u8; 64], base_domain: &str) -> Self {
+        let mut mac = SimpleHmac::<Sha256>::new(secret.into());
+        mac.update(KEY_LABEL);
+        let mut key = [0u8; 64];
+        key[..32].copy_from_slice(&mac.finalize().into_bytes());
+        Minter {
+            key,
+            audience: format!("did:web:{base_domain}"),
+        }
+    }
+
+    fn mint(&self, typ: &str, scope: &str, did: &str, ttl: i64) -> String {
+        let iat = OffsetDateTime::now_utc().unix_timestamp();
+        let header = json!({"alg": "HS256", "typ": typ});
+        let claims = json!({
+            "scope": scope,
+            "sub": did,
+            "aud": self.audience,
+            "iat": iat,
+            "exp": iat + ttl,
+            "jti": generate_secret(),
+        });
+        let signing_input = format!(
+            "{}.{}",
+            B64.encode(header.to_string()),
+            B64.encode(claims.to_string())
+        );
+        let mut mac = SimpleHmac::<Sha256>::new((&self.key).into());
+        mac.update(signing_input.as_bytes());
+        format!(
+            "{signing_input}.{}",
+            B64.encode(mac.finalize().into_bytes())
+        )
+    }
+
+    /// One pair: the access token scoped by how the session logged in.
+    fn pair(&self, did: &str, app_password_id: Option<Uuid>, privileged: bool) -> LegacyPair {
+        let scope = match (app_password_id, privileged) {
+            (None, _) => SCOPE_ACCESS,
+            (Some(_), true) => SCOPE_APP_PASS_PRIVILEGED,
+            (Some(_), false) => SCOPE_APP_PASS,
+        };
+        LegacyPair {
+            access: self.mint("at+jwt", scope, did, ACCESS_TTL),
+            refresh: self.mint("refresh+jwt", SCOPE_REFRESH, did, REFRESH_TTL),
+        }
+    }
+}
 
 // --- app passwords ---------------------------------------------------------
 
@@ -201,16 +294,19 @@ async fn insert_token(
     Ok(())
 }
 
-/// Issue a session's first pair (stage 2, A): one `session_id`, two opaque
-/// tokens, both rows or neither.
+/// Issue a session's first pair (stage 2, A): one `session_id`, two tokens,
+/// both rows or neither. `privileged` is the app password's, when the session
+/// logged in with one.
 pub async fn issue_pair(
     pool: &PgPool,
+    minter: &Minter,
+    did: &str,
     user_id: Uuid,
     app_password_id: Option<Uuid>,
+    privileged: bool,
 ) -> Result<LegacyPair, DbError> {
     let session_id = Uuid::new_v4();
-    let access = generate_secret();
-    let refresh = generate_secret();
+    let LegacyPair { access, refresh } = minter.pair(did, app_password_id, privileged);
     let mut tx = pool.begin().await?;
     insert_token(
         &mut tx,
@@ -317,6 +413,8 @@ pub async fn inspect_refresh(pool: &PgPool, token: &str) -> Result<RefreshToken,
 /// `InvalidToken`, which is the replay answer the rotation exists to give.
 pub async fn rotate_pair(
     pool: &PgPool,
+    minter: &Minter,
+    did: &str,
     grant: &LegacyGrant,
 ) -> Result<Option<LegacyPair>, DbError> {
     let mut tx = pool.begin().await?;
@@ -330,8 +428,7 @@ pub async fn rotate_pair(
     if revoked.rows_affected() == 0 {
         return Ok(None);
     }
-    let access = generate_secret();
-    let refresh = generate_secret();
+    let LegacyPair { access, refresh } = minter.pair(did, grant.app_password_id, grant.privileged);
     insert_token(
         &mut tx,
         "access",

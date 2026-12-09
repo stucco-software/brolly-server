@@ -201,6 +201,23 @@ exploitable ones and explicitly deferred the rest here
 
 ### A. Legacy sessions are opaque token pairs in their own table
 
+> **Amended 2026-12-09 (the live check):** the tokens' *shape* is no longer
+> opaque. bsky.app decodes the access token as a JWT as soon as a login
+> succeeds (`isSignupQueued`, `isJwtExpired`, `isAppPassword` in social-app's
+> `src/state/session/session-data.ts` and `src/lib/jwt.ts`). Given 32 hex
+> bytes, it threw "Invalid token specified: missing part #2" and abandoned
+> the login. Each token is now an HS256 JWT in the reference PDS's shape:
+> `typ` `at+jwt` / `refresh+jwt`, and `scope` (`com.atproto.access`,
+> `com.atproto.appPass`, `com.atproto.appPassPrivileged`,
+> `com.atproto.refresh`), `sub` (the DID), `aud` (`did:web:{base}`), `iat`,
+> `exp` and a random 32-byte `jti`. The key is derived from the instance's
+> DPoP nonce secret under its own label (`legacy::Minter`). Everything else
+> below stands. **The row is still the authority:** a token is whatever
+> string hashes to a live row, nothing reads its claims back, and revocation,
+> rotation and the app-password cascade are unchanged. Opaque tokens issued
+> before the change keep working until they expire. Test:
+> `legacy_session_tokens_are_jwts_bluesky_can_decode`.
+
 The lexicon names the tokens `accessJwt`/`refreshJwt`; the HTTP API spec says
 clients "should treat the tokens as opaque string tokens" and that JWT shape
 "is not a stable part of the specification". So they are opaque secrets here

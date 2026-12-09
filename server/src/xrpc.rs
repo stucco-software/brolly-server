@@ -2252,6 +2252,12 @@ async fn login_user(state: &AppState, identifier: &str) -> Option<User> {
     None
 }
 
+/// The legacy session tokens' minter, keyed by the instance secret the DPoP
+/// nonces already use (under its own label, `legacy::Minter::new`).
+fn session_minter(state: &AppState) -> legacy::Minter {
+    legacy::Minter::new(&state.dpop_nonce_secret, &state.base_domain)
+}
+
 /// `com.atproto.server.createSession` (2, A).
 pub async fn create_session(
     State(state): State<AppState>,
@@ -2303,7 +2309,18 @@ pub async fn create_session(
         );
     }
 
-    let pair = match legacy::issue_pair(&state.pool, user.id, app_password_id).await {
+    // An app password's `privileged` is what `email_visible` holds for one;
+    // a primary login has no app password and the flag goes unread.
+    let pair = match legacy::issue_pair(
+        &state.pool,
+        &session_minter(&state),
+        &did_of(&user, &state),
+        user.id,
+        app_password_id,
+        email_visible,
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(e) => {
             tracing::error!(error = %e, "issuing a legacy session failed");
@@ -2393,7 +2410,14 @@ pub async fn refresh_session(State(state): State<AppState>, headers: HeaderMap) 
             ),
         );
     }
-    let pair = match legacy::rotate_pair(&state.pool, &grant).await {
+    let pair = match legacy::rotate_pair(
+        &state.pool,
+        &session_minter(&state),
+        &did_of(&user, &state),
+        &grant,
+    )
+    .await
+    {
         Ok(Some(pair)) => pair,
         // The classification above is a snapshot; the rotation is the race's
         // arbiter (2, A): `None` means another refresh of the same session

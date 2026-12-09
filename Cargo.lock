@@ -819,6 +819,7 @@ dependencies = [
  "brolly-store",
  "brolly-test-support",
  "futures",
+ "hmac 0.13.0",
  "include_dir",
  "ipld-core",
  "oxigraph",

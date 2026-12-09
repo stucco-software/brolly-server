@@ -43,6 +43,9 @@ p256 = { version = "0.14.0", features = ["ecdsa"] }
 # userinfo, origin); string prefixes are how is_valid_client_id went wrong.
 url = "2.5.8"
 sha2 = "0.11.0"
+# Legacy session tokens are HS256 JWTs (the live check, 2026-12-09): bsky.app
+# decodes them. The same copy identity's DPoP nonces use.
+hmac = "0.13.0"
 oxigraph = "0.5.9"
 # The DID is derived from the DAG-CBOR of the genesis operation, so the same
 # encoder atrium uses is the one that has to produce it.
