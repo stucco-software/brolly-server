@@ -63,7 +63,9 @@ answers half the lexicons the app expects and nothing else:
   it waits on this stage's surface and lands after it.
 - **`chat.bsky.*` and every other service namespace** — the proxy forwards
   `app.bsky.*` only. Chat is a separate service in the reference world, not
-  a hole in ours.
+  a hole in ours. *Superseded 2026-12-09 (D's amendment): implementing chat
+  stays a non-goal, but forwarding to the chat service a client names in
+  `atproto-proxy` is a PDS's job, and bsky.app needs it.*
 - **Writable preferences as repo records.** The reference PDS keeps
   preferences in actor storage, not the repo: they are per-account UI state,
   not content a relay should index or a member should sign. Storing them in
@@ -105,6 +107,13 @@ All five sit on what stage 1 built and none writes anything.
   resynchronising consumer asks with; the honest answer is the subset.
   CIDs parse with atrium's own `Cid` grammar; unparseable ones are a
   `InvalidRequest`, not a 500.
+- **`sync.getRecord`** (`did`, `collection`, `rkey`; added 2026-12-09 from
+  the live check, where the AppView asked for it and got 501): a CAR rooted
+  at the current commit holding the commit, the MST path to the key, and
+  the record if it is there — atrium's `extract_raw`. An absent record is a
+  200 with its non-existence proof, as the lexicon describes; a bad path is
+  `InvalidRequest`. Alongside it, `/xrpc/_health` answers `{version}`, the
+  reference's liveness probe.
 - **`sync.getLatestCommit`** (`did`): `{cid, rev}` (the lexicon names the head `cid`) straight off the
   `atproto_repos` row — the state table's whole job. The commit CID is the
   repo's current root; `rev` is the row's own TID, the same 13 characters
@@ -206,6 +215,57 @@ Postgres-is-admin-only rule: what a member made leaves with their export.
   own answer to a body that is not preferences.
 
 ### D. The AppView proxy
+
+> **Amended 2026-12-09 (the live check): the proxy follows `atproto-proxy`
+> to any service, as the reference PDS does (`packages/pds/src/pipethrough.ts`).**
+> On test.brolly.cc, bsky.app's `chat.bsky.convo.*` (`atproto-proxy:
+> did:web:api.bsky.chat#bsky_chat`) and `tools.ozone.*` calls got 501s, so
+> DMs failed. What changes from the text below:
+>
+> - **Two kinds of target.** With no header, an unmounted `app.bsky.*`
+>   method goes to the configured AppView, as before. With
+>   `atproto-proxy: {did}#{id}`, **any** unmounted method goes to the service
+>   `#{id}` in `{did}`'s DID document. The exception is `{did}#bsky_appview`
+>   naming the configured AppView's DID, which uses the configured origin.
+>   Every other unmounted method with no header stays 501.
+> - **The header** must be exactly one `#` with a non-empty DID and id on
+>   either side, and no spaces. Otherwise 400 `InvalidRequest`, as the
+>   reference answers.
+> - **Resolution:**
+>   - `did:plc` → `https://plc.directory/{did}`; `did:web:{host}` →
+>     `https://{host}/.well-known/did.json`. A `did:web` with a port or a path
+>     is refused.
+>   - The fetch goes through the hardened client (https only, public
+>     addresses only, no redirects), with a 10 s timeout and a 64 KiB cap.
+>   - The service is the entry whose `id` is `#{id}` or `{did}#{id}`. Its
+>     `serviceEndpoint` must be an `https` URL with no path, query or
+>     fragment. The forwarded request goes to the path and query on that
+>     origin.
+>   - A resolved origin is cached for ten minutes (1,000 entries); failures
+>     aren't cached.
+>   - A DID or service that can't be resolved is 400 `InvalidRequest`
+>     ("could not resolve proxy did service url"). A target that can't be
+>     reached is 502 `UpstreamFailure`, as before.
+> - **Credentials.** The configured AppView still takes anonymous calls. A
+>   **resolved** target requires an `Authorization` caller (401 without one):
+>   the server isn't an anonymous relay to any DID's service. The service
+>   token is the same as before, with `aud` the target's bare DID (no
+>   fragment, as the reference's "phase 1" keeps it) and `lxm` the method.
+> - **Protected methods never forward,** with or without a header. The
+>   reference's list (account management: `getSession`, the app-password
+>   and email methods, `updateHandle`, the PLC-signing methods,
+>   `activateAccount`/`deactivateAccount`, `requestAccountDelete`,
+>   `getAccountInviteCodes`, `admin.sendEmail`), plus our two preferences
+>   methods. 400 `InvalidToken`, "Bad token method", as the reference.
+> - **Chat is privileged.** `chat.bsky.*` needs a primary-password session
+>   or a privileged app password (the reference's `isPrivilegedMethod`). An
+>   OAuth token needs `transition:chat.bsky`, which this server doesn't grant
+>   yet. Otherwise 400 `InvalidToken`, "Bad token method".
+> - **Headers.** Requests also forward every `x-atproto-*` header. Responses
+>   also return `retry-after`.
+> - **Still gated:** proxying as a whole stays off unless `BROLLY_APPVIEW_*`
+>   is configured, so the deployment contract ("the AppView proxy is the
+>   gated behaviour") is unchanged.
 
 *Revised 2026-11-25, as built* — the draft's protected list, its outbound
 `atproto-proxy` header and its silence on cookies and on a client's own

@@ -239,6 +239,7 @@ enum CallerKind {
 /// `getServiceAuth` — is granted by.
 const SCOPE_ATPROTO: &str = "atproto";
 const SCOPE_TRANSITION_GENERIC: &str = "transition:generic";
+const SCOPE_TRANSITION_CHAT: &str = "transition:chat.bsky";
 
 impl CallerKind {
     /// The management half of the privilege matrix (2, B): app-password
@@ -264,6 +265,17 @@ impl CallerKind {
     /// The scope gate (stage 2, D): an OAuth token holds only the scopes it
     /// was granted; the cookie and legacy arms predate scopes and carry the
     /// full authority of a primary-password login.
+    /// The chat half: direct messages need a full session, a privileged app
+    /// password, or an OAuth grant of `transition:chat.bsky` — the
+    /// reference's `isPrivilegedMethod` gate.
+    fn may_use_chat(&self) -> bool {
+        match self {
+            CallerKind::Cookie | CallerKind::PrimaryPassword => true,
+            CallerKind::AppPassword { privileged } => *privileged,
+            CallerKind::Oauth { scopes } => scopes.iter().any(|s| s == SCOPE_TRANSITION_CHAT),
+        }
+    }
+
     fn has_scope(&self, scope: &str) -> bool {
         match self {
             CallerKind::Oauth { scopes } => scopes.iter().any(|granted| granted == scope),
@@ -1076,6 +1088,57 @@ pub async fn get_blocks(
             )
         }
     }
+}
+
+#[derive(Deserialize)]
+pub struct SyncGetRecordQuery {
+    did: String,
+    collection: String,
+    rkey: String,
+}
+
+/// `com.atproto.sync.getRecord`: one record with the blocks that prove it —
+/// or prove its absence — against the current signed commit, as a CAR.
+pub async fn sync_get_record(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SyncGetRecordQuery>,
+) -> Response {
+    if wrong_host(&state, &headers) {
+        return not_found("no such repository on this host");
+    }
+    let Some(user) = resolve_repo(&state, &query.did).await else {
+        return not_found("could not resolve that repository");
+    };
+    let handle = match open_repo(&state, user).await {
+        Ok(handle) => handle,
+        Err(response) => return response,
+    };
+    let Some(blocks) = handle.blocks() else {
+        return storage_unavailable();
+    };
+    match repo::record_proof_car(blocks, handle.root, &query.collection, &query.rkey).await {
+        Ok(car) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/vnd.ipld.car")],
+            car,
+        )
+            .into_response(),
+        Err(repo::RepoError::BadPath(e)) => invalid_request(&e),
+        Err(e) => {
+            tracing::error!(error = %e, "record proof CAR failed");
+            xrpc_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "could not read the record's proof",
+            )
+        }
+    }
+}
+
+/// `/xrpc/_health`: the reference's liveness answer, `{version}`.
+pub async fn health() -> Response {
+    Json(json!({ "version": env!("CARGO_PKG_VERSION") })).into_response()
 }
 
 /// `com.atproto.sync.getLatestCommit` (stage 3, A): the repo's current root
@@ -3061,31 +3124,78 @@ pub async fn unknown_method(
     let Some(appview) = state.appview.clone() else {
         return not_implemented();
     };
-    if wrong_host(&state, &headers) || !crate::appview::forwardable(&nsid) {
+    if wrong_host(&state, &headers) {
         return not_implemented();
     }
-    // A client naming a different service than ours is asking for a route
-    // this server does not have; forwarding it to our AppView anyway would
-    // answer from the wrong service.
-    if let Some(target) = headers.get("atproto-proxy").and_then(|h| h.to_str().ok()) {
-        let did = target.split('#').next().unwrap_or_default();
-        if did != appview.did() {
-            return not_implemented();
+    // Account management never leaves, whoever the header names: the
+    // reference's "Bad token method".
+    if crate::appview::is_protected(&nsid) {
+        return xrpc_error(StatusCode::BAD_REQUEST, "InvalidToken", "Bad token method");
+    }
+    let has_credential = headers.contains_key(header::AUTHORIZATION);
+
+    // Where the call goes. With no `atproto-proxy`, only `app.bsky.*` has a
+    // default; a named service is resolved through its DID document — but
+    // only for an authenticated caller, so an anonymous one cannot make this
+    // server fetch documents on its behalf.
+    let route = match headers.get("atproto-proxy") {
+        None if crate::appview::forwardable(&nsid) => crate::appview::Route::Configured,
+        None => return not_implemented(),
+        Some(value) => {
+            let Some(to) = value
+                .to_str()
+                .ok()
+                .and_then(crate::appview::parse_proxy_header)
+            else {
+                return xrpc_error(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidRequest",
+                    "the atproto-proxy header must be {did}#{service}",
+                );
+            };
+            let configured = to.did == appview.did() && to.service == "bsky_appview";
+            if !configured && !has_credential {
+                return auth_required(&state);
+            }
+            match appview.route(&to).await {
+                Ok(route) => route,
+                Err(crate::appview::Unresolved) => {
+                    return xrpc_error(
+                        StatusCode::BAD_REQUEST,
+                        "InvalidRequest",
+                        "could not resolve proxy did service url",
+                    );
+                }
+            }
         }
+    };
+    let audience = match &route {
+        crate::appview::Route::Configured => appview.did().to_owned(),
+        crate::appview::Route::Resolved { did, .. } => did.clone(),
+    };
+    if crate::appview::is_privileged(&nsid) && !has_credential {
+        return auth_required(&state);
     }
 
     // Credentials only from `Authorization`: the dashboard's cookie is a
     // browser session on this origin, and a cross-site page must not be able
     // to make the member's key vouch for a call they never made. A request
-    // with no `Authorization` forwards anonymously; one with a bad credential
-    // is refused, not downgraded.
-    let token = if headers.contains_key(header::AUTHORIZATION) {
+    // with no `Authorization` forwards anonymously, to the configured AppView
+    // only; one with a bad credential is refused, not downgraded.
+    let token = if has_credential {
         let caller = match caller(&state, &headers, &method, &uri).await {
             Ok(caller) => caller,
             Err(response) => return response,
         };
         if !caller.kind.has_scope(SCOPE_TRANSITION_GENERIC) {
             return private(scope_missing(SCOPE_TRANSITION_GENERIC));
+        }
+        if crate::appview::is_privileged(&nsid) && !caller.kind.may_use_chat() {
+            return private(xrpc_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidToken",
+                "Bad token method",
+            ));
         }
         let key = match signing_key(&state, &caller.user).await {
             Ok(key) => key,
@@ -3095,18 +3205,18 @@ pub async fn unknown_method(
         match service_auth::issue(
             &key,
             &did_of(&caller.user, &state),
-            appview.did(),
+            &audience,
             Some(&nsid),
             at + service_auth::TTL_SECONDS,
             at,
         ) {
             Ok(token) => Some(token),
             Err(e) => {
-                tracing::error!(error = %e, "minting a service token for the AppView failed");
+                tracing::error!(error = %e, "minting a service token for a proxied call failed");
                 return private(xrpc_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "InternalServerError",
-                    "could not authorize the call to the AppView",
+                    "could not authorize the proxied call",
                 ));
             }
         }
@@ -3120,7 +3230,7 @@ pub async fn unknown_method(
         .to_owned();
     let authenticated = token.is_some();
     let response = appview
-        .forward(method, &path_and_query, &headers, body, token)
+        .forward(&route, method, &path_and_query, &headers, body, token)
         .await;
     if authenticated {
         private(response)
@@ -3142,6 +3252,8 @@ pub fn routes() -> Router<AppState> {
         .route("/xrpc/app.bsky.actor.putPreferences", post(put_preferences))
         .route("/xrpc/com.atproto.sync.getRepo", get(get_repo))
         .route("/xrpc/com.atproto.sync.getBlocks", get(get_blocks))
+        .route("/xrpc/com.atproto.sync.getRecord", get(sync_get_record))
+        .route("/xrpc/_health", get(health))
         .route(
             "/xrpc/com.atproto.sync.getLatestCommit",
             get(get_latest_commit),

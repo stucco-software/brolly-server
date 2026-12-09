@@ -4696,6 +4696,108 @@ async fn get_blocks_answers_the_subset_it_holds() {
 }
 
 #[tokio::test]
+async fn sync_get_record_is_the_record_and_its_proof() {
+    // The live check, 2026-12-09: the AppView and relays ask
+    // `com.atproto.sync.getRecord` for a single record, and got 501.
+    let h = harness().await;
+    let (alice_id, cookie) = a_member(&h, "alice").await;
+    for (rkey, text) in FIVE.iter().zip(["one", "two", "three", "four", "five"]) {
+        write_post(&h, &cookie, POST, rkey, text).await;
+    }
+    let wanted = get(
+        &h,
+        &format!(
+            "/xrpc/com.atproto.repo.getRecord?repo=alice.{BASE}&collection={POST}&rkey={}",
+            FIVE[2]
+        ),
+    )
+    .await
+    .json();
+    let record_cid = wanted["cid"].as_str().unwrap().to_owned();
+    let root = brolly_atproto::state::load(&h.db.pool, alice_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .root_cid;
+
+    let read = |reply: &Reply| {
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        assert_eq!(
+            reply.content_type.as_deref(),
+            Some("application/vnd.ipld.car")
+        );
+        let (blocks, header) =
+            rs_car_sync::car_read_all(&mut std::io::Cursor::new(&reply.body), true)
+                .expect("an independent reader must accept the CAR");
+        let roots: Vec<String> = header.roots.iter().map(ToString::to_string).collect();
+        let cids: Vec<String> = blocks.iter().map(|(cid, _)| cid.to_string()).collect();
+        (roots, cids)
+    };
+
+    // Present: the commit, the tree path to the record, and the record.
+    let reply = get(
+        &h,
+        &format!(
+            "/xrpc/com.atproto.sync.getRecord?did=alice.{BASE}&collection={POST}&rkey={}",
+            FIVE[2]
+        ),
+    )
+    .await;
+    let (roots, cids) = read(&reply);
+    assert_eq!(roots, vec![root.clone()]);
+    assert!(cids.contains(&root), "the signed commit");
+    assert!(cids.contains(&record_cid), "the record");
+    assert!(
+        cids.len() >= 3,
+        "and at least the tree's root node: {cids:?}"
+    );
+
+    // Absent: still 200 — the lexicon's "existence or non-existence" — with
+    // the commit and the path that proves there is nothing there.
+    let reply = get(
+        &h,
+        &format!(
+            "/xrpc/com.atproto.sync.getRecord?did=alice.{BASE}&collection={POST}&rkey=3zzzzzzzzzzzz"
+        ),
+    )
+    .await;
+    let (roots, cids) = read(&reply);
+    assert_eq!(roots, vec![root.clone()]);
+    assert!(cids.contains(&root));
+    assert!(!cids.contains(&record_cid));
+
+    // No such repo, and a malformed path.
+    let reply = get(
+        &h,
+        &format!(
+            "/xrpc/com.atproto.sync.getRecord?did=nobody.{BASE}&collection={POST}&rkey={}",
+            FIVE[2]
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+    let reply = get(
+        &h,
+        &format!(
+            "/xrpc/com.atproto.sync.getRecord?did=alice.{BASE}&collection=not%20an%20nsid&rkey=x"
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "InvalidRequest");
+}
+
+#[tokio::test]
+async fn health_answers_a_version() {
+    // The live check, 2026-12-09: `/xrpc/_health` is what relays and
+    // operators poll, and it answered 501.
+    let h = harness().await;
+    let reply = get(&h, "/xrpc/_health").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(reply.json()["version"].is_string(), "{}", reply.text());
+}
+
+#[tokio::test]
 async fn get_latest_commit_is_the_head_the_write_landed() {
     let h = harness().await;
     let (alice_id, cookie) = a_member(&h, "alice").await;
@@ -5475,19 +5577,22 @@ async fn what_is_not_the_appviews_is_not_forwarded() {
         assert_eq!(reply.json()["error"], "MethodNotImplemented");
     }
 
-    // A client asking for a different service than the configured one.
+    // A client asking for a different service than the configured one is
+    // routed by that service's DID document (the 2026-12-09 amendment), and
+    // one that does not resolve is the reference's 400 — never our AppView.
     let reply = send(
         &h,
         Request::builder()
             .uri("/xrpc/app.bsky.feed.getTimeline")
             .header(header::HOST, BASE)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header("atproto-proxy", "did:web:elsewhere.example#bsky_appview")
+            .header("atproto-proxy", "did:web:elsewhere.invalid#bsky_appview")
             .body(Body::empty())
             .unwrap(),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "InvalidRequest");
 
     // The protected preferences are answered here, never upstream.
     let reply = get_with_token(&h, "/xrpc/app.bsky.actor.getPreferences", &token).await;
@@ -5525,6 +5630,266 @@ async fn without_an_appview_unimplemented_stays_501_and_a_dead_one_is_502() {
     let reply = get(&h, "/xrpc/app.bsky.feed.getTimeline").await;
     assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
     assert_eq!(reply.json()["error"], "UpstreamFailure");
+}
+
+// --- atproto-proxy to any service (stage 3, D's 2026-12-09 amendment) -----------
+
+/// A chat service's DID, in the stub directory below: 24 base32 characters.
+const CHAT_DID: &str = "did:plc:chatchatchatchatchatchat";
+/// A DID whose document names an endpoint with a path, which is refused.
+const PATHED_DID: &str = "did:plc:pathpathpathpathpathpath";
+
+/// A stand-in PLC directory: `GET /{did}` answers that DID's document, and
+/// anything else 404, as plc.directory does.
+async fn stub_plc(docs: Vec<(&'static str, serde_json::Value)>) -> String {
+    let docs = std::sync::Arc::new(docs);
+    let app = axum::Router::new().fallback(move |request: Request<Body>| {
+        let docs = docs.clone();
+        async move {
+            let did = request.uri().path().trim_start_matches('/').to_string();
+            match docs.iter().find(|(known, _)| *known == did) {
+                Some((_, doc)) => axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/did+ld+json")
+                    .body(Body::from(doc.to_string()))
+                    .unwrap(),
+                None => axum::response::Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Body::empty())
+                    .unwrap(),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    origin
+}
+
+/// A proxy whose DIDs resolve through a stub directory, in which `CHAT_DID`
+/// names `#bsky_chat` at a stub service that records what reaches it.
+async fn chat_harness() -> (Harness, std::sync::Arc<std::sync::Mutex<Vec<Seen>>>) {
+    let (appview_origin, _) = stub_appview().await;
+    let (chat_origin, seen) = stub_appview().await;
+    let plc = stub_plc(vec![
+        (
+            CHAT_DID,
+            json!({
+                "id": CHAT_DID,
+                "service": [
+                    {"id": "#atproto_labeler", "type": "AtprotoLabeler", "serviceEndpoint": "https://labeler.invalid"},
+                    {"id": "#bsky_chat", "type": "BskyChatService", "serviceEndpoint": chat_origin},
+                ],
+            }),
+        ),
+        (
+            PATHED_DID,
+            json!({
+                "id": PATHED_DID,
+                "service": [{"id": format!("{PATHED_DID}#bsky_chat"), "type": "BskyChatService", "serviceEndpoint": format!("{chat_origin}/elsewhere")}],
+            }),
+        ),
+    ])
+    .await;
+    let appview = brolly_server::appview::AppView::for_tests(&appview_origin, APPVIEW_DID)
+        .unwrap()
+        .with_plc_directory(&plc)
+        .unwrap();
+    (harness_with(Some(std::sync::Arc::new(appview))).await, seen)
+}
+
+/// One proxied call: `token` as the bearer, if any, and `proxy` as the
+/// `atproto-proxy` header, if any.
+async fn proxied(h: &Harness, uri: &str, token: Option<&str>, proxy: Option<&str>) -> Reply {
+    let mut request = Request::builder()
+        .uri(uri)
+        .header(header::HOST, BASE)
+        .header("x-atproto-client", "bsky.app");
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(proxy) = proxy {
+        request = request.header("atproto-proxy", proxy);
+    }
+    send(h, request.body(Body::empty()).unwrap()).await
+}
+
+#[tokio::test]
+async fn atproto_proxy_reaches_the_service_its_did_document_names() {
+    // The live check, 2026-12-09: bsky.app's DMs go to
+    // `did:web:api.bsky.chat#bsky_chat` through the PDS, and got 501s.
+    let (h, seen) = chat_harness().await;
+    let token = a_proxied_member(&h).await;
+    let proxy = format!("{CHAT_DID}#bsky_chat");
+
+    let reply = proxied(
+        &h,
+        "/xrpc/chat.bsky.convo.listConvos?limit=5",
+        Some(&token),
+        Some(&proxy),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json(), json!({"feed": [], "from": "appview"}));
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "the chat service, not the AppView, answered");
+    let request = &seen[0];
+    assert_eq!(
+        request.path_and_query,
+        "/xrpc/chat.bsky.convo.listConvos?limit=5"
+    );
+    // `x-atproto-*` travels; the routing header and the client's credential
+    // do not.
+    assert_eq!(request.headers["x-atproto-client"], "bsky.app");
+    assert!(request.headers.get("atproto-proxy").is_none());
+    let authorization = request.headers["authorization"].to_str().unwrap();
+    let service = authorization.strip_prefix("Bearer ").unwrap();
+    assert_ne!(service, token);
+    let key = signing_key_of(&h, "alice").await;
+    // `aud` is the bare DID, no fragment: the reference's "phase 1".
+    brolly_atproto::service_auth::verify(
+        service,
+        &key.did_key(),
+        CHAT_DID,
+        "chat.bsky.convo.listConvos",
+        unix_now(),
+    )
+    .expect("a service token the chat service can verify");
+
+    // The service id may also be written `{did}#{id}` in the document.
+    let reply = proxied(
+        &h,
+        "/xrpc/chat.bsky.convo.getLog",
+        Some(&token),
+        Some(&format!("{PATHED_DID}#bsky_chat")),
+    )
+    .await;
+    // ...but an endpoint with a path is not an origin, and is refused.
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "InvalidRequest");
+}
+
+#[tokio::test]
+async fn chat_needs_a_full_session_or_a_privileged_app_password() {
+    // The reference's `isPrivilegedMethod`: `chat.bsky.*` is refused to an
+    // ordinary app password.
+    let (h, seen) = chat_harness().await;
+    let primary = a_proxied_member(&h).await;
+    let proxy = format!("{CHAT_DID}#bsky_chat");
+
+    for (privileged, status) in [(false, StatusCode::BAD_REQUEST), (true, StatusCode::OK)] {
+        let created = post_with_token(
+            &h,
+            "/xrpc/com.atproto.server.createAppPassword",
+            &primary,
+            json!({"name": format!("app-{privileged}"), "privileged": privileged}),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+        let password = created.json()["password"].as_str().unwrap().to_string();
+        let login = create_session(&h, &format!("alice.{BASE}"), &password).await;
+        let access = login.json()["accessJwt"].as_str().unwrap().to_string();
+
+        let reply = proxied(
+            &h,
+            "/xrpc/chat.bsky.convo.listConvos",
+            Some(&access),
+            Some(&proxy),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            status,
+            "privileged={privileged}: {}",
+            reply.text()
+        );
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(reply.json()["error"], "InvalidToken");
+        }
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "only the privileged call went up"
+    );
+}
+
+#[tokio::test]
+async fn a_resolved_service_is_refused_what_the_reference_refuses() {
+    let (h, seen) = chat_harness().await;
+    let token = a_proxied_member(&h).await;
+    let proxy = format!("{CHAT_DID}#bsky_chat");
+
+    // No anonymous relaying to a DID's service: only the configured AppView
+    // takes anonymous calls.
+    let reply = proxied(&h, "/xrpc/chat.bsky.convo.listConvos", None, Some(&proxy)).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
+
+    // Malformed headers.
+    for bad in [
+        "did:plc:chatchatchatchatchatchat",
+        "#bsky_chat",
+        "did:plc:chatchatchatchatchatchat#",
+        "did:plc:chatchatchatchatchatchat#a#b",
+        "did:plc:chatchatchatchatchatchat# bsky_chat",
+    ] {
+        let reply = proxied(
+            &h,
+            "/xrpc/chat.bsky.convo.listConvos",
+            Some(&token),
+            Some(bad),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{bad}: {}",
+            reply.text()
+        );
+        assert_eq!(reply.json()["error"], "InvalidRequest", "{bad}");
+    }
+
+    // A DID the directory does not know, and a service its document lacks.
+    for unresolvable in [
+        "did:plc:nobodynobodynobodynobody#bsky_chat".to_string(),
+        format!("{CHAT_DID}#nope"),
+    ] {
+        let reply = proxied(
+            &h,
+            "/xrpc/chat.bsky.convo.listConvos",
+            Some(&token),
+            Some(&unresolvable),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{unresolvable}: {}",
+            reply.text()
+        );
+        assert_eq!(reply.json()["error"], "InvalidRequest");
+    }
+
+    // Account management never leaves, whoever the header names.
+    let reply = proxied(
+        &h,
+        "/xrpc/com.atproto.identity.signPlcOperation",
+        Some(&token),
+        Some(&proxy),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "InvalidToken");
+
+    // With no header, only `app.bsky.*` has a default service.
+    let reply = proxied(&h, "/xrpc/chat.bsky.convo.listConvos", Some(&token), None).await;
+    assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED);
+
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "nothing reached the service"
+    );
 }
 
 // --- validate and validationStatus on the wire (stage 4a, H6) --------------------

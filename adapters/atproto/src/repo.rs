@@ -979,6 +979,33 @@ pub async fn blocks_car(
     Ok(buffer.take())
 }
 
+/// The blocks that prove a record's existence or absence, as a CARv1 rooted
+/// at the commit: `com.atproto.sync.getRecord`.
+///
+/// The signed commit, every MST node on the path to the record's key, and the
+/// record itself when it is there — atrium's `extract_raw`, the walk the
+/// reference's `getRecords` makes. An absent key is not an error: the path
+/// to where it would be is its proof.
+pub async fn record_proof_car(
+    blocks: PodBlocks,
+    root: Cid,
+    collection: &str,
+    rkey: &str,
+) -> Result<Vec<u8>, RepoError> {
+    let path = record_path(collection, rkey)?;
+    let mut blocks = blocks;
+    let mut cids: Vec<Cid> = Vec::new();
+    {
+        let mut repo = Repository::open(&mut blocks, root).await?;
+        for cid in repo.extract_raw(&path).await? {
+            if !cids.contains(&cid) {
+                cids.push(cid);
+            }
+        }
+    }
+    blocks_car(&mut blocks, root, &cids).await
+}
+
 /// Export the repo as a CARv1 archive.
 ///
 /// The archive is what `com.atproto.sync.getRepo` serves and what a member's
