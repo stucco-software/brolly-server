@@ -227,7 +227,7 @@ impl From<StoreError> for LdpError {
             StoreError::ContainerNotEmpty => LdpError::NotEmpty,
             StoreError::BlobMissing => LdpError::BlobMissing,
             // Stage 4c, H0: the store's guard, reached through any write.
-            StoreError::Reserved => LdpError::Reserved,
+            StoreError::Reserved(_) => LdpError::Reserved,
             StoreError::Malformed(resource) => LdpError::Malformed(resource),
             other => LdpError::Store(other.to_string()),
         }
@@ -909,19 +909,17 @@ pub fn put(
 
 /// Give back the bytes a refused binary write left in the blob store.
 ///
-/// [`prepare`] writes a binary body before the lock is taken, and a failed
-/// precondition or a refused kind change (spec 5c, H8) then records no digest,
-/// so the file would sit there unreferenced. Under the lock, `release_blob`
-/// deletes it only if nothing
-/// references it: bytes identical to a live resource (this one's own, sent
-/// with a stale tag, say) survive, and a concurrent upload of the same bytes
-/// either committed first or gets `BlobMissing` and writes them again (R12).
-/// A failure here leaves an orphan file, not a wrong answer, so the 412 or
-/// 422 still stands.
+/// [`prepare`] writes a binary body before the lock is taken, and any write
+/// refused after that — a failed precondition, a refused kind change (spec
+/// 5c, H8), the reserved-space guard (stage 4c, H0), whatever comes next —
+/// records no digest, so the file would sit there unreferenced. Under the
+/// lock, `release_blob` deletes it only if nothing references it: bytes
+/// identical to a live resource (this one's own, sent with a stale tag, say)
+/// survive, and a concurrent upload of the same bytes either committed first
+/// or gets `BlobMissing` and writes them again (R12). A failure here leaves an
+/// orphan file, not a wrong answer, so the refusal still stands.
 fn release_refused_bytes<T>(pod: &Pod, body: &Body, written: &Result<T, LdpError>) {
-    let (Err(LdpError::PreconditionFailed | LdpError::KindChange { .. }), Body::Binary(blob)) =
-        (written, body)
-    else {
+    let (Err(_), Body::Binary(blob)) = (written, body) else {
         return;
     };
     let _swept: Result<(), StoreError> = pod.write(|w| {

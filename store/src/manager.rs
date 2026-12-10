@@ -42,14 +42,18 @@ pub enum StoreError {
     /// IRI, a quad outside the resource's graph, removing the storage root.
     Invalid(String),
     /// A Solid-style write to a position the installed guard reserves for its
-    /// protocol's records (stage 4c, H0).
-    Reserved,
+    /// protocol's records (stage 4c, H0). Carries the resource's IRI.
+    Reserved(String),
     /// A write inside a reserved space at no place its protocol names. Carries
     /// the resource's IRI.
     Malformed(String),
     /// `put_record` or `remove_record` on a pod with no guard installed: no
     /// position is reserved, so there are no records to write.
     NoGuard,
+    /// `put_record` or `remove_record` at a position the guard doesn't
+    /// reserve: the protocol's writer named something that isn't a record.
+    /// Carries the resource's IRI.
+    NotARecord(String),
 }
 
 impl std::fmt::Display for StoreError {
@@ -64,11 +68,12 @@ impl std::fmt::Display for StoreError {
             StoreError::ContainerNotEmpty => write!(f, "container is not empty"),
             StoreError::BlobMissing => write!(f, "blob bytes are missing"),
             StoreError::Invalid(e) => write!(f, "invalid write: {e}"),
-            StoreError::Reserved => {
-                write!(f, "this position is reserved for its protocol's records")
+            StoreError::Reserved(r) => {
+                write!(f, "{r} is reserved for its protocol's records")
             }
             StoreError::Malformed(r) => write!(f, "{r} is no place in its reserved space"),
             StoreError::NoGuard => write!(f, "no reserved-space guard is installed"),
+            StoreError::NotARecord(r) => write!(f, "{r} is not a record's position"),
         }
     }
 }
@@ -143,9 +148,17 @@ impl StoreManager {
     }
 
     /// Install the guard every pod this manager opens enforces (stage 4c,
-    /// H0). Call it on a fresh manager, before the first [`pod`](Self::pod):
-    /// a pod keeps the guard it was opened with.
+    /// H0). Install it right after [`open`](Self::open), before any pod is
+    /// opened: a pod keeps the guard it was opened with, so one opened
+    /// earlier would stay unguarded. Debug builds assert it.
     pub fn with_reserved(mut self, guard: Arc<dyn ReservedSpace>) -> Self {
+        debug_assert!(
+            self.live
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "install the reserved-space guard before any pod is opened"
+        );
         self.reserved = Some(guard);
         self
     }

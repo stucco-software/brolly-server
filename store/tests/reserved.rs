@@ -79,13 +79,19 @@ fn put_and_append_refuse_reserved_and_malformed_positions_and_record_nothing() {
         ("ns/c1/r", "reserved"),
         ("ns/x", "malformed"),
         ("ns/c1/a/b", "malformed"),
+        ("ns/c1/r/", "malformed"),
     ] {
         let resource = iri(path);
-        let put = pod.write(|w| w.put(&resource, Content::Rdf(&doc(&resource))).map(|_| ()));
+        let content = if resource.ends_with('/') {
+            Content::Container(&[])
+        } else {
+            Content::Rdf(&doc(&resource))
+        };
+        let put = pod.write(|w| w.put(&resource, content).map(|_| ()));
         let append = pod.write(|w| w.append(&resource, &doc(&resource)).map(|_| ()));
         for result in [put, append] {
             match (refusal, result) {
-                ("reserved", Err(StoreError::Reserved)) => {}
+                ("reserved", Err(StoreError::Reserved(named))) => assert_eq!(named, resource),
                 ("malformed", Err(StoreError::Malformed(named))) => assert_eq!(named, resource),
                 (_, other) => panic!("{path}: {other:?}"),
             }
@@ -151,18 +157,25 @@ fn records_are_written_and_removed_only_at_reserved_positions() {
         "contained like any put"
     );
 
+    // Open, Collection, Malformed, and an auxiliary (always Open).
     for elsewhere in ["notes/y", "ns/c1/", "ns/x", "ns/c1/r.acl"] {
         let resource = iri(elsewhere);
-        assert!(
-            matches!(
-                pod.write(|w| w.put_record(&resource, &doc(&resource)).map(|_| ())),
-                Err(StoreError::Invalid(_))
-            ),
-            "{elsewhere}"
-        );
+        match pod.write(|w| w.put_record(&resource, &doc(&resource)).map(|_| ())) {
+            Err(StoreError::NotARecord(named)) => assert_eq!(named, resource, "{elsewhere}"),
+            other => panic!("{elsewhere}: {other:?}"),
+        }
     }
     assert!(
-        matches!(pod.write(|w| w.remove(&record)), Err(StoreError::Reserved)),
+        matches!(
+            pod.write(|w| w
+                .put_record("https://elsewhere.test/~/ns/c1/r", &[])
+                .map(|_| ())),
+            Err(StoreError::NotUnderRoot)
+        ),
+        "a record outside the root is no record of this pod's"
+    );
+    assert!(
+        matches!(pod.write(|w| w.remove(&record)), Err(StoreError::Reserved(named)) if named == record),
         "remove refuses a record"
     );
     assert!(pod.write(|w| w.remove_record(&record)).unwrap());
@@ -170,7 +183,7 @@ fn records_are_written_and_removed_only_at_reserved_positions() {
     assert!(
         matches!(
             pod.write(|w| w.remove_record(&iri("notes/x"))),
-            Err(StoreError::Invalid(_))
+            Err(StoreError::NotARecord(_))
         ),
         "remove_record removes records only"
     );
@@ -223,7 +236,7 @@ fn a_resource_left_at_a_malformed_position_can_be_removed_and_not_overwritten() 
     ));
     assert!(pod.write(|w| w.remove(&stray)).unwrap(), "deletable");
     assert!(
-        matches!(pod.write(|w| w.remove(&mine)), Err(StoreError::Reserved)),
+        matches!(pod.write(|w| w.remove(&mine)), Err(StoreError::Reserved(_))),
         "a non-record at a record's position waits for its protocol"
     );
 }
@@ -270,4 +283,77 @@ fn a_layout_1_pod_upgrades_under_a_guard() {
             "{resource}"
         );
     }
+}
+
+/// A guard that forgets auxiliaries: everything under `ns/c1/` that isn't the
+/// collection itself is a record, `.acl` and `.meta` included.
+struct Careless;
+
+impl ReservedSpace for Careless {
+    fn classify(&self, root: &str, resource: &str) -> Class {
+        match resource
+            .strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix("ns/c1/"))
+        {
+            Some("") => Class::Collection,
+            Some(_) => Class::Reserved,
+            None => Class::Open,
+        }
+    }
+}
+
+#[test]
+fn auxiliaries_stay_the_members_whatever_the_guard_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = StoreManager::open(dir.path(), 4, 60)
+        .unwrap()
+        .with_reserved(Arc::new(Careless));
+    let pod = stores.pod(Uuid::new_v4()).unwrap();
+    pod.write(|w| w.create_root(ROOT)).unwrap();
+    for path in ["ns/c1/r.acl", "ns/c1/r.meta"] {
+        let resource = iri(path);
+        assert_eq!(pod.classify(&resource).unwrap(), Class::Open, "{path}");
+        pod.write(|w| w.put(&resource, Content::Auxiliary(&[])).map(|_| ()))
+            .unwrap();
+        assert!(exists(&pod, &resource), "{path}");
+        assert!(pod.write(|w| w.remove(&resource)).unwrap(), "{path}");
+    }
+    assert_eq!(pod.classify(&iri("ns/c1/r")).unwrap(), Class::Reserved);
+}
+
+#[test]
+fn an_auxiliary_under_a_malformed_position_is_open() {
+    let (_dir, _stores, pod) = pod();
+    let acl = iri("ns/c1/a/b.acl");
+    assert_eq!(pod.classify(&acl).unwrap(), Class::Open);
+    pod.write(|w| w.put(&acl, Content::Auxiliary(&[])).map(|_| ()))
+        .unwrap();
+    assert!(exists(&pod, &acl));
+}
+
+#[test]
+fn appending_to_a_collection_makes_the_namespace_on_the_way() {
+    let (_dir, _stores, pod) = pod();
+    let collection = iri("ns/c1/");
+    pod.write(|w| w.append(&collection, &[]).map(|_| ()))
+        .unwrap();
+    assert!(exists(&pod, &collection));
+    assert!(exists(&pod, &iri("ns/")));
+    assert!(
+        pod.read(|r| r.members(&iri("ns/")))
+            .unwrap()
+            .contains(&collection)
+    );
+}
+
+/// A pod keeps the guard it was opened with, so installing one after a pod
+/// is open would leave that pod unguarded: debug builds refuse it.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "before any pod is opened")]
+fn a_guard_installed_after_a_pod_is_open_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = StoreManager::open(dir.path(), 4, 60).unwrap();
+    let _pod = stores.pod(Uuid::new_v4()).unwrap();
+    let _late = stores.with_reserved(Arc::new(Shaped));
 }

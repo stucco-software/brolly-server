@@ -330,19 +330,10 @@ impl Pod {
     }
 
     /// What the guard says about `resource` (stage 4c, H0). `Open` with no
-    /// guard, with no storage root, and outside the root: the guard is asked
-    /// only about resources under it.
+    /// guard, with no storage root, outside the root (the guard is asked only
+    /// about resources under it), and for an auxiliary.
     pub fn classify(&self, resource: &str) -> Result<Class, StoreError> {
-        let Some(guard) = &self.reserved else {
-            return Ok(Class::Open);
-        };
-        let Some(root) = self.read_store().storage_root()? else {
-            return Ok(Class::Open);
-        };
-        if !resource.starts_with(&root) {
-            return Ok(Class::Open);
-        }
-        Ok(guard.classify(&root, resource))
+        classify_in(&self.read_store(), self.reserved.as_deref(), resource)
     }
 
     /// A consistent read: metadata and content from one snapshot, no lock.
@@ -722,23 +713,35 @@ impl PodWrite<'_> {
         resource: &str,
         content: Content<'_>,
     ) -> Result<ResourceMeta, StoreError> {
+        let Some(guard) = self.reserved else {
+            return self.put_unguarded(resource, content);
+        };
         let root = self.root_for(resource)?;
-        self.refuse_reserved(&root, resource)?;
-        self.put_unguarded(resource, content)
+        refuse_reserved(guard, &root, resource)?;
+        self.put_under(&root, resource, content)
     }
 
-    /// [`put`](Self::put) without the guard: for the layout upgrade, which
-    /// records every graph it finds wherever it sits, and for
-    /// [`put_record`](Self::put_record).
-    pub(crate) fn put_unguarded(
+    /// [`put`](Self::put) without the guard, for the layout upgrade, which
+    /// records every graph it finds wherever it sits.
+    fn put_unguarded(
         &mut self,
         resource: &str,
         content: Content<'_>,
     ) -> Result<ResourceMeta, StoreError> {
         let root = self.root_for(resource)?;
+        self.put_under(&root, resource, content)
+    }
+
+    /// `put`'s body, for a `resource` already found under `root`.
+    fn put_under(
+        &mut self,
+        root: &str,
+        resource: &str,
+        content: Content<'_>,
+    ) -> Result<ResourceMeta, StoreError> {
         let kind = kind_of(&content);
         refuse_double_auxiliary(resource)?;
-        check_kind(resource, &root, kind)?;
+        check_kind(resource, root, kind)?;
         let (quads, blob): (&[Quad], _) = match content {
             Content::Rdf(quads) | Content::Container(quads) | Content::Auxiliary(quads) => {
                 (quads, None)
@@ -768,7 +771,7 @@ impl PodWrite<'_> {
             self.release_blob(&old.digest);
         }
         if kind != Kind::Auxiliary {
-            self.contain(resource, &root)?;
+            self.contain(resource, root)?;
         }
         Ok(meta)
     }
@@ -778,18 +781,31 @@ impl PodWrite<'_> {
     /// existing resource's kind and blob, so alt text can go on a binary.
     /// Refuses a `Reserved` or `Malformed` position (stage 4c, H0).
     pub fn append(&mut self, resource: &str, quads: &[Quad]) -> Result<ResourceMeta, StoreError> {
+        let Some(guard) = self.reserved else {
+            return self.append_unguarded(resource, quads);
+        };
         let root = self.root_for(resource)?;
-        self.refuse_reserved(&root, resource)?;
-        self.append_unguarded(resource, quads)
+        refuse_reserved(guard, &root, resource)?;
+        self.append_under(&root, resource, quads)
     }
 
     /// [`append`](Self::append) without the guard, for the layout upgrade.
-    pub(crate) fn append_unguarded(
+    fn append_unguarded(
         &mut self,
         resource: &str,
         quads: &[Quad],
     ) -> Result<ResourceMeta, StoreError> {
         let root = self.root_for(resource)?;
+        self.append_under(&root, resource, quads)
+    }
+
+    /// `append`'s body, for a `resource` already found under `root`.
+    fn append_under(
+        &mut self,
+        root: &str,
+        resource: &str,
+        quads: &[Quad],
+    ) -> Result<ResourceMeta, StoreError> {
         refuse_double_auxiliary(resource)?;
         check_graph(resource, quads)?;
         let previous = self.meta(resource)?;
@@ -797,11 +813,11 @@ impl PodWrite<'_> {
             Some(meta) => (meta.kind, meta.blob.clone()),
             None => (kind_for_iri(resource), None),
         };
-        check_kind(resource, &root, kind)?;
+        check_kind(resource, root, kind)?;
         insert_quads_in(&mut self.transaction, quads);
         let meta = self.record(resource, kind, previous.as_ref(), blob)?;
         if kind != Kind::Auxiliary {
-            self.contain(resource, &root)?;
+            self.contain(resource, root)?;
         }
         Ok(meta)
     }
@@ -844,39 +860,6 @@ impl PodWrite<'_> {
         self.record(&meta, Kind::Auxiliary, previous_meta.as_ref(), None)
     }
 
-    /// Remove `resource` if present, returning whether it was there: see
-    /// [`remove_unguarded`](Self::remove_unguarded). Refuses a `Reserved`
-    /// position (stage 4c, H0) whether or not anything is there; a resource
-    /// at a `Malformed` one, left from before the guard, can go.
-    pub fn remove(&mut self, resource: &str) -> Result<bool, StoreError> {
-        if let Some(root) = self.storage_root()?
-            && resource.starts_with(&root)
-            && self.class_of(&root, resource) == Class::Reserved
-        {
-            return Err(StoreError::Reserved);
-        }
-        self.remove_unguarded(resource)
-    }
-
-    /// Store a record: `quads` as the RDF document `resource` (stage 4c,
-    /// H0). The protocol's own writer: refuses anything but a `Reserved`
-    /// position, and refuses outright (`NoGuard`) when no guard is installed.
-    pub fn put_record(
-        &mut self,
-        resource: &str,
-        quads: &[Quad],
-    ) -> Result<ResourceMeta, StoreError> {
-        self.require_reserved(resource)?;
-        self.put_unguarded(resource, Content::Rdf(quads))
-    }
-
-    /// Remove a record (stage 4c, H0), as [`remove`](Self::remove) does, at a
-    /// `Reserved` position only.
-    pub fn remove_record(&mut self, resource: &str) -> Result<bool, StoreError> {
-        self.require_reserved(resource)?;
-        self.remove_unguarded(resource)
-    }
-
     /// Remove `resource` if present, returning whether it was there: a no-op
     /// on a missing resource, so a Delete that reaches one graph twice doesn't
     /// fail.
@@ -888,11 +871,68 @@ impl PodWrite<'_> {
     /// takes it out of its container (whose version moves); releases its
     /// blob. Refuses a container that still has members, and the storage
     /// root.
+    ///
+    /// Refuses a `Reserved` position (stage 4c, H0) whether or not anything
+    /// is there; a resource at a `Malformed` one, left from before the guard,
+    /// can go.
+    pub fn remove(&mut self, resource: &str) -> Result<bool, StoreError> {
+        let Some(guard) = self.reserved else {
+            return self.remove_unguarded(resource);
+        };
+        let root = self.storage_root()?;
+        if let Some(root) = &root
+            && resource.starts_with(root.as_str())
+            && guard_class(guard, root, resource) == Class::Reserved
+        {
+            return Err(StoreError::Reserved(resource.to_string()));
+        }
+        let Some(meta) = self.meta(resource)? else {
+            return Ok(false);
+        };
+        let root = under_root(root, resource)?;
+        self.remove_under(&root, resource, meta)
+    }
+
+    /// Store a record: `quads` as the RDF document `resource` (stage 4c,
+    /// H0). The protocol's own writer: refuses anything but a `Reserved`
+    /// position (`NotARecord`), and refuses outright (`NoGuard`) when no
+    /// guard is installed.
+    pub fn put_record(
+        &mut self,
+        resource: &str,
+        quads: &[Quad],
+    ) -> Result<ResourceMeta, StoreError> {
+        let root = self.require_reserved(resource)?;
+        self.put_under(&root, resource, Content::Rdf(quads))
+    }
+
+    /// Remove a record (stage 4c, H0), as [`remove`](Self::remove) does, at a
+    /// `Reserved` position only.
+    pub fn remove_record(&mut self, resource: &str) -> Result<bool, StoreError> {
+        let root = self.require_reserved(resource)?;
+        let Some(meta) = self.meta(resource)? else {
+            return Ok(false);
+        };
+        self.remove_under(&root, resource, meta)
+    }
+
+    /// [`remove`](Self::remove) without the guard.
     fn remove_unguarded(&mut self, resource: &str) -> Result<bool, StoreError> {
         let Some(meta) = self.meta(resource)? else {
             return Ok(false);
         };
         let root = self.root_for(resource)?;
+        self.remove_under(&root, resource, meta)
+    }
+
+    /// `remove`'s body, for a `resource` found under `root` and recorded as
+    /// `meta`.
+    fn remove_under(
+        &mut self,
+        root: &str,
+        resource: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, StoreError> {
         if resource == root {
             return Err(StoreError::Invalid(
                 "the storage root can't be removed".into(),
@@ -912,7 +952,7 @@ impl PodWrite<'_> {
             // grants and the stale description back.
             self.forget(&format!("{resource}.acl"))?;
             self.forget(&format!("{resource}.meta"))?;
-            if let Some(parent) = parent_container(resource, &root) {
+            if let Some(parent) = parent_container(resource, root) {
                 let contains = containment(&parent, resource);
                 remove_quads_in(&mut self.transaction, &[contains]);
                 self.touch(&parent)?;
@@ -966,55 +1006,30 @@ impl PodWrite<'_> {
 
     /// The storage root, if `resource` is under it.
     fn root_for(&self, resource: &str) -> Result<String, StoreError> {
-        let root = self.storage_root()?.ok_or(StoreError::NoRoot)?;
-        if !resource.starts_with(&root) {
-            return Err(StoreError::NotUnderRoot);
-        }
-        Ok(root)
+        under_root(self.storage_root()?, resource)
     }
 
     /// What the guard says about `resource` (stage 4c, H0), as
     /// [`Pod::classify`] does but against this write's own view: `Open` with
-    /// no guard, with no storage root, and outside the root. For a caller
-    /// that adds to a write what the guard's class calls for, in the same
-    /// transaction (the pod route's collection ACL).
+    /// no guard, with no storage root, outside the root, and for an
+    /// auxiliary. For a caller that adds to a write what the guard's class
+    /// calls for, in the same transaction (the pod route's collection ACL).
     pub fn classify(&self, resource: &str) -> Result<Class, StoreError> {
-        let Some(root) = self.storage_root()? else {
-            return Ok(Class::Open);
-        };
-        if !resource.starts_with(&root) {
-            return Ok(Class::Open);
-        }
-        Ok(self.class_of(&root, resource))
-    }
-
-    /// What the guard says about `resource`, under `root`; `Open` with none.
-    fn class_of(&self, root: &str, resource: &str) -> Class {
-        self.reserved
-            .map_or(Class::Open, |guard| guard.classify(root, resource))
-    }
-
-    /// `put` and `append`'s refusal (stage 4c, H0).
-    fn refuse_reserved(&self, root: &str, resource: &str) -> Result<(), StoreError> {
-        match self.class_of(root, resource) {
-            Class::Open | Class::Collection => Ok(()),
-            Class::Reserved => Err(StoreError::Reserved),
-            Class::Malformed => Err(StoreError::Malformed(resource.to_string())),
-        }
+        classify_in(self, self.reserved, resource)
     }
 
     /// `put_record` and `remove_record`'s admission: a guard, and a
-    /// `Reserved` position under the root.
-    fn require_reserved(&self, resource: &str) -> Result<(), StoreError> {
+    /// `Reserved` position under the root. Answers the root.
+    fn require_reserved(&self, resource: &str) -> Result<String, StoreError> {
         let Some(guard) = self.reserved else {
             return Err(StoreError::NoGuard);
         };
         let root = self.root_for(resource)?;
-        match guard.classify(&root, resource) {
-            Class::Reserved => Ok(()),
-            other => Err(StoreError::Invalid(format!(
-                "{resource} is not a record's position ({other:?})"
-            ))),
+        match guard_class(guard, &root, resource) {
+            Class::Reserved => Ok(root),
+            Class::Open | Class::Collection | Class::Malformed => {
+                Err(StoreError::NotARecord(resource.to_string()))
+            }
         }
     }
 
@@ -1194,6 +1209,61 @@ fn kind_for_iri(resource: &str) -> Kind {
 /// (spec 5d, H1)?
 fn is_auxiliary(resource: &str) -> bool {
     resource.ends_with(".acl") || resource.ends_with(".meta")
+}
+
+/// The storage root, if `resource` is under it: `NoRoot` when the pod has
+/// none, `NotUnderRoot` when `resource` is elsewhere.
+fn under_root(root: Option<String>, resource: &str) -> Result<String, StoreError> {
+    let root = root.ok_or(StoreError::NoRoot)?;
+    if !resource.starts_with(&root) {
+        return Err(StoreError::NotUnderRoot);
+    }
+    Ok(root)
+}
+
+/// What `guard` says about `resource` as `reader` sees the pod (stage 4c,
+/// H0): `Open` with no guard, with no storage root, and outside the root.
+/// [`Pod::classify`] and [`PodWrite::classify`] both answer from here.
+fn classify_in(
+    reader: &impl PodRead,
+    guard: Option<&dyn ReservedSpace>,
+    resource: &str,
+) -> Result<Class, StoreError> {
+    let Some(guard) = guard else {
+        return Ok(Class::Open);
+    };
+    let Some(root) = reader.storage_root()? else {
+        return Ok(Class::Open);
+    };
+    if !resource.starts_with(&root) {
+        return Ok(Class::Open);
+    }
+    Ok(guard_class(guard, &root, resource))
+}
+
+/// What `guard` says about `resource` under `root`, except that an auxiliary
+/// (`.acl`, `.meta`) is always `Open`: it stays the member's whatever the
+/// guard says (stage 4c, H0), so no guard has to remember it.
+fn guard_class(guard: &dyn ReservedSpace, root: &str, resource: &str) -> Class {
+    if is_auxiliary(resource) {
+        Class::Open
+    } else {
+        guard.classify(root, resource)
+    }
+}
+
+/// `put` and `append`'s refusal (stage 4c, H0): `Reserved` and `Malformed`
+/// positions are not theirs to write.
+fn refuse_reserved(
+    guard: &dyn ReservedSpace,
+    root: &str,
+    resource: &str,
+) -> Result<(), StoreError> {
+    match guard_class(guard, root, resource) {
+        Class::Open | Class::Collection => Ok(()),
+        Class::Reserved => Err(StoreError::Reserved(resource.to_string())),
+        Class::Malformed => Err(StoreError::Malformed(resource.to_string())),
+    }
 }
 
 /// Is this the IRI of an auxiliary of an auxiliary — a path ending in two

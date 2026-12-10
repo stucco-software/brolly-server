@@ -31,6 +31,15 @@ pub enum Class {
 }
 
 /// A protocol's reserved space, as the store enforces it.
+///
+/// Two rules a guard can rely on, and one it must keep:
+///
+/// - the store asks only about resources under the storage root;
+/// - an auxiliary (`.acl`, `.meta`) is always [`Class::Open`], whatever the
+///   guard answers, so a guard needn't special-case them;
+/// - every ancestor of an `Open` or `Collection` position must itself be
+///   `Open` or `Collection`: `put` and `append` create missing intermediate
+///   containers without asking the guard about them.
 pub trait ReservedSpace: Send + Sync {
     /// Classify `resource`, an IRI under the storage root `root` (which ends
     /// in `/`).

@@ -10,6 +10,7 @@ use brolly_identity::{Scope, Subject, Via};
 use brolly_solid::ldp::{self, LdpError, PatchBody};
 use brolly_solid::patch::PatchError;
 use brolly_store::BlobStore;
+use brolly_store::reserved::{Class, ReservedSpace};
 use brolly_store::resources::{Content, Kind, Pod, PodRead, ResourceMeta};
 use oxigraph::model::{GraphName, GraphNameRef, NamedNode, NamedOrBlankNode, Quad, Term};
 use uuid::Uuid;
@@ -75,6 +76,45 @@ struct Fixture {
 fn pod() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let stores = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+    fixture(dir, stores)
+}
+
+/// A reserved-space guard of the test's own making (stage 4c, H0): `ns/` is
+/// the namespace, `ns/c…/` its collections, `ns/c…/{name}` their records, and
+/// anything else under `ns/` is malformed.
+struct Shaped;
+
+impl ReservedSpace for Shaped {
+    fn classify(&self, root: &str, resource: &str) -> Class {
+        let Some(rest) = resource
+            .strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix("ns/"))
+        else {
+            return Class::Open;
+        };
+        if rest.is_empty() {
+            return Class::Open;
+        }
+        match rest.split_once('/') {
+            Some((collection, "")) if collection.starts_with('c') => Class::Collection,
+            Some((collection, name)) if collection.starts_with('c') && !name.contains('/') => {
+                Class::Reserved
+            }
+            _ => Class::Malformed,
+        }
+    }
+}
+
+/// [`pod`], behind [`Shaped`].
+fn guarded_pod() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = brolly_store::StoreManager::open(dir.path(), 4, 60)
+        .unwrap()
+        .with_reserved(std::sync::Arc::new(Shaped));
+    fixture(dir, stores)
+}
+
+fn fixture(dir: tempfile::TempDir, stores: brolly_store::StoreManager) -> Fixture {
     let user = Uuid::new_v4();
     let store = stores.pod(user).unwrap();
     let blobs = stores.blobs(user).unwrap();
@@ -620,4 +660,46 @@ fn describing_a_binary_never_asks_for_its_bytes() {
     let blob = d.meta.expect("it exists").blob.expect("a binary has bytes");
     assert_eq!(blob.media_type, "image/png");
     assert_eq!(blob.byte_size, PNG.len() as u64);
+}
+
+/// `prepare` writes a binary's bytes before the lock; a write the guard then
+/// refuses (stage 4c, H0) must give them back, or a refused PUT costs quota
+/// for ever.
+#[test]
+fn a_binary_put_the_guard_refuses_leaves_no_bytes_behind() {
+    let pod = guarded_pod();
+    let err = ldp::put(
+        &pod.store,
+        Some(&pod.blobs),
+        BASE,
+        "/~/ns/c1/r",
+        &alice(),
+        PNG,
+        "image/png",
+        ROOT,
+    )
+    .unwrap_err();
+    assert!(matches!(err, LdpError::Reserved), "{err:?}");
+    assert!(meta(&pod.store, &format!("{ROOT}ns/c1/r")).is_none());
+    assert!(pod.blobs.orphans(&[]).unwrap().is_empty());
+}
+
+#[test]
+fn a_binary_post_minting_a_malformed_member_leaves_no_bytes_behind() {
+    let pod = guarded_pod();
+    let err = ldp::append(
+        &pod.store,
+        Some(&pod.blobs),
+        BASE,
+        "/~/ns/",
+        &alice(),
+        PNG,
+        "image/png",
+        ROOT,
+        Some("picture"),
+        ldp::RequestedKind::Auto,
+    )
+    .unwrap_err();
+    assert!(matches!(err, LdpError::Malformed(_)), "{err:?}");
+    assert!(pod.blobs.orphans(&[]).unwrap().is_empty());
 }
