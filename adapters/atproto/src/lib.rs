@@ -11,6 +11,7 @@ pub mod client_assertion;
 pub mod client_metadata;
 pub mod data_model;
 pub mod firehose;
+pub mod head;
 pub mod identity;
 pub mod ingest;
 pub mod keys;
