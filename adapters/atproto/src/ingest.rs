@@ -193,13 +193,26 @@ fn put_resource(
     let container = container_of(resource)?;
     let acl = format!("{container}.acl");
     let new_collection = w.meta(container)?.is_none() && w.meta(&acl)?.is_none();
-    let (subject, graph) = faithful::resource_nodes(resource);
-    let quads = faithful::encode(record, &subject, &graph, lexicon)?;
+    let quads = encode(record, lexicon, resource)?;
     w.put(resource, Content::Rdf(&quads))?;
     if new_collection {
         w.put(&acl, Content::Auxiliary(&collection_acl(container, webid)))?;
     }
     Ok(quads.len())
+}
+
+/// A record's faithful encoding as the content of `resource`: what
+/// [`write_resource`] puts, for a writer that puts it itself (relocation,
+/// stage 4c, H10).
+pub fn record_quads(record: &Value, resource: &str) -> Result<Vec<Quad>, IngestError> {
+    let lexicon = record_type(record).ok_or(IngestError::NoType)?;
+    encode(record, lexicon, resource)
+}
+
+/// [`record_quads`] with the record's `$type` already read.
+fn encode(record: &Value, lexicon: &str, resource: &str) -> Result<Vec<Quad>, IngestError> {
+    let (subject, graph) = faithful::resource_nodes(resource);
+    Ok(faithful::encode(record, &subject, &graph, lexicon)?)
 }
 
 /// Remove a deleted record's resource (stage 4b, H2): `true` if one was

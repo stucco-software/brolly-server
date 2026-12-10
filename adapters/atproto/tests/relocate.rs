@@ -1,0 +1,685 @@
+//! Relocation (stage 4c, H10): a pod in 4b's layout brought to `/~/at/`,
+//! once. Every pod here has the ATProto guard installed, as every pod will
+//! from Task 3.4 on.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use atrium_api::types::string::Tid;
+use brolly_atproto::blocks::PodBlocks;
+use brolly_atproto::head::{self, Current};
+use brolly_atproto::layout::{self, AtLayout};
+use brolly_atproto::relocate::{self, Moved, RelocateError, Relocated};
+use brolly_atproto::resync::RepoRecord;
+use brolly_atproto::{ingest, keys, record, repo, state};
+use brolly_domain::vocab;
+use brolly_identity::db::{self, MIGRATOR};
+use brolly_store::reserved::{Class, ReservedSpace};
+use brolly_store::resources::{Content, Pod, PodRead};
+use brolly_store::{StoreError, StoreManager};
+use oxigraph::model::{GraphNameRef, NamedNode, NamedNodeRef, Quad, TermRef};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const ROOT: &str = "https://alice.brolly.test/~/";
+const AT: &str = "https://alice.brolly.test/~/at/";
+const WEBID: &str = "https://alice.brolly.test/profile#me";
+const POST: &str = "app.bsky.feed.post";
+
+fn post(text: &str) -> Value {
+    json!({"$type": POST, "text": text, "createdAt": "2026-12-09T00:00:00.000Z"})
+}
+
+fn record(rkey: &str, value: Value) -> RepoRecord {
+    RepoRecord {
+        collection: POST.into(),
+        rkey: rkey.into(),
+        value: Ok(value),
+    }
+}
+
+/// 4b's place for a post, and this part's.
+fn old(rkey: &str) -> String {
+    format!("{ROOT}{POST}/{rkey}")
+}
+fn new(rkey: &str) -> String {
+    format!("{AT}{POST}/{rkey}")
+}
+
+/// The head relocation ends at.
+fn head() -> Current {
+    Current {
+        root: "bafyreihead".into(),
+        rev: Tid::new("3kccccccccccc".into()).unwrap(),
+        pod_behind: true,
+    }
+}
+
+/// A cutover after every write in these tests, and one before.
+fn later() -> i64 {
+    layout::now_ms() + 600_000
+}
+fn earlier() -> i64 {
+    layout::now_ms() - 600_000
+}
+
+fn guarded(dir: &std::path::Path) -> StoreManager {
+    StoreManager::open(dir, 4, 60)
+        .unwrap()
+        .with_reserved(Arc::new(AtLayout))
+}
+
+fn a_pod() -> (tempfile::TempDir, StoreManager, Arc<Pod>) {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = guarded(dir.path());
+    let pod = stores.pod(Uuid::new_v4()).unwrap();
+    pod.write(|w| w.create_root(ROOT)).unwrap();
+    (dir, stores, pod)
+}
+
+/// `value` at `resource` as the old path wrote it: plain `put`, at 4b's
+/// (open) location.
+fn old_copy(pod: &Pod, resource: &str, value: &Value) {
+    let quads = ingest::record_quads(value, resource).unwrap();
+    pod.write(|w| w.put(resource, Content::Rdf(&quads)).map(|_| ()))
+        .unwrap();
+}
+
+fn exists(pod: &Pod, resource: &str) -> bool {
+    pod.read_store().meta(resource).unwrap().is_some()
+}
+
+fn graph(pod: &Pod, iri: &str) -> Vec<Quad> {
+    pod.read_store()
+        .quads_for_pattern(
+            None,
+            None,
+            None,
+            Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(iri))),
+        )
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Whether the ACL at `acl` grants something `acl:accessTo` `target`.
+fn grants_access_to(pod: &Pod, acl: &str, target: &str) -> bool {
+    let access_to = format!("{}accessTo", vocab::ACL);
+    pod.read_store()
+        .quads_for_pattern(
+            None,
+            Some(NamedNodeRef::new_unchecked(&access_to)),
+            Some(TermRef::NamedNode(NamedNodeRef::new_unchecked(target))),
+            Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(acl))),
+        )
+        .next()
+        .is_some()
+}
+
+fn done(relocated: Result<Relocated, RelocateError>) -> Moved {
+    match relocated.unwrap() {
+        Relocated::Done(moved) => moved,
+        Relocated::AlreadyMarked => panic!("expected a relocation, got AlreadyMarked"),
+    }
+}
+
+fn marked(pod: &Pod) -> bool {
+    head::relocated(&pod.read_store()).unwrap()
+}
+
+/// An ACL with an app grant and the owner, on 4b's collection.
+fn an_app_grant(container: &str) -> Vec<Quad> {
+    let acl = format!("{container}.acl");
+    let n = |s: &str| NamedNode::new_unchecked(s);
+    let t = |s: &str, p: &str, o: &str| {
+        Quad::new(n(s), n(&format!("{}{p}", vocab::ACL)), n(o), n(&acl))
+    };
+    let app = format!("{acl}#app");
+    let owner = format!("{acl}#owner");
+    vec![
+        t(&app, "origin", "https://app.example"),
+        t(&app, "agent", WEBID),
+        t(&app, "accessTo", container),
+        t(&app, "default", container),
+        t(&app, "mode", &format!("{}Read", vocab::ACL)),
+        t(&owner, "agent", WEBID),
+        t(&owner, "accessTo", container),
+        t(&owner, "default", container),
+        t(&owner, "mode", &format!("{}Control", vocab::ACL)),
+    ]
+}
+
+#[test]
+fn records_move_under_at_and_the_copies_they_replace_go() {
+    let (_dir, _stores, pod) = a_pod();
+    let records = [record("3kaaa", post("one")), record("3kbbb", post("two"))];
+    for r in &records {
+        old_copy(&pod, &old(&r.rkey), r.value.as_ref().unwrap());
+    }
+    let old_container = format!("{ROOT}{POST}/");
+    let old_acl = format!("{old_container}.acl");
+    let grants = ingest::collection_acl(&old_container, WEBID);
+    pod.write(|w| w.put(&old_acl, Content::Auxiliary(&grants)).map(|_| ()))
+        .unwrap();
+
+    let moved = done(relocate::relocate(
+        &pod,
+        ROOT,
+        WEBID,
+        &records,
+        &head(),
+        later(),
+    ));
+    assert_eq!(
+        (
+            moved.written,
+            moved.unchanged,
+            moved.removed,
+            moved.cleared,
+            moved.carried,
+            moved.chunks
+        ),
+        (2, 0, 0, 3, 1, 1),
+        "{moved:?}"
+    );
+    for r in &records {
+        assert_eq!(
+            ingest::read(&pod.read_store(), &new(&r.rkey)).as_ref(),
+            r.value.as_ref().ok()
+        );
+        assert!(!exists(&pod, &old(&r.rkey)), "{}", r.rkey);
+    }
+    assert!(!exists(&pod, &old_container) && !exists(&pod, &old_acl));
+
+    let new_container = format!("{AT}{POST}/");
+    let new_acl = format!("{new_container}.acl");
+    assert!(grants_access_to(&pod, &new_acl, &new_container), "rebased");
+    assert!(
+        graph(&pod, &new_acl)
+            .iter()
+            .all(|q| !q.to_string().contains(&old_container)),
+        "nothing still names the old container"
+    );
+    assert!(grants_access_to(&pod, &format!("{AT}.acl"), AT));
+
+    let written = head::read(&pod.read_store()).unwrap().unwrap();
+    assert_eq!(
+        (
+            written.root.as_str(),
+            written.rev.as_str(),
+            written.relocated
+        ),
+        ("bafyreihead", "3kccccccccccc", true)
+    );
+    assert!(matches!(
+        relocate::relocate(&pod, ROOT, WEBID, &records, &head(), later()),
+        Ok(Relocated::AlreadyMarked)
+    ));
+}
+
+#[test]
+fn a_drifted_copy_goes_only_when_it_predates_the_cutover() {
+    // The repo wins once, at relocation (Decision H). A copy a Solid app
+    // changed, or wrote, before Rollout 3 is a stale copy; one it wrote
+    // after is the member's, at what is by then ordinary storage.
+    for (cutover, gone) in [(later(), true), (earlier(), false)] {
+        let (_dir, _stores, pod) = a_pod();
+        let records = [record("3kaaa", post("from the repo"))];
+        old_copy(&pod, &old("3kaaa"), &post("edited over Solid"));
+        old_copy(&pod, &old("3kzzz"), &post("written over Solid"));
+
+        let moved = done(relocate::relocate(
+            &pod,
+            ROOT,
+            WEBID,
+            &records,
+            &head(),
+            cutover,
+        ));
+        assert_eq!(
+            ingest::read(&pod.read_store(), &new("3kaaa")).unwrap()["text"],
+            "from the repo"
+        );
+        for rkey in ["3kaaa", "3kzzz"] {
+            assert_eq!(exists(&pod, &old(rkey)), !gone, "{rkey}, cutover {cutover}");
+            assert_eq!(moved.kept.contains(&old(rkey)), !gone, "{moved:?}");
+        }
+        assert_eq!(exists(&pod, &format!("{ROOT}{POST}/")), !gone);
+        assert!(marked(&pod));
+    }
+}
+
+#[test]
+fn a_copy_equal_to_the_repo_goes_even_after_the_cutover() {
+    let (_dir, _stores, pod) = a_pod();
+    let records = [record("3kaaa", post("same"))];
+    old_copy(&pod, &old("3kaaa"), &post("same"));
+    let moved = done(relocate::relocate(
+        &pod,
+        ROOT,
+        WEBID,
+        &records,
+        &head(),
+        earlier(),
+    ));
+    assert!(!exists(&pod, &old("3kaaa")));
+    assert_eq!(
+        moved.cleared, 2,
+        "the copy and its emptied container: {moved:?}"
+    );
+}
+
+#[test]
+fn a_record_the_repo_no_longer_holds_goes_from_at_and_a_foreign_one_stays() {
+    let (_dir, _stores, pod) = a_pod();
+    let other = json!({"$type": "com.example.other", "x": 1});
+    for (rkey, value) in [
+        ("3kaaa", post("kept")),
+        ("3kgone", post("gone")),
+        ("3kforeign", other),
+    ] {
+        let quads = ingest::record_quads(&value, &new(rkey)).unwrap();
+        pod.write(|w| w.put_record(&new(rkey), &quads).map(|_| ()))
+            .unwrap();
+    }
+    let moved = done(relocate::relocate(
+        &pod,
+        ROOT,
+        WEBID,
+        &[record("3kaaa", post("kept"))],
+        &head(),
+        later(),
+    ));
+    assert_eq!((moved.unchanged, moved.removed), (1, 1), "{moved:?}");
+    assert!(exists(&pod, &new("3kaaa")) && !exists(&pod, &new("3kgone")));
+    assert!(
+        exists(&pod, &new("3kforeign")),
+        "another lexicon's marker is not this collection's record"
+    );
+    assert!(moved.kept.contains(&new("3kforeign")));
+}
+
+#[test]
+fn a_dotted_folder_that_holds_no_records_is_untouched() {
+    let (_dir, _stores, pod) = a_pod();
+    let site = format!("{ROOT}www.example.com/index.html");
+    let notes = format!("{ROOT}notes/x");
+    pod.write(|w| {
+        w.put(&site, Content::Rdf(&[]))?;
+        w.put(&notes, Content::Rdf(&[]))?;
+        Ok(())
+    })
+    .unwrap();
+    let moved = done(relocate::relocate(&pod, ROOT, WEBID, &[], &head(), later()));
+    assert_eq!(moved.cleared, 0, "{moved:?}");
+    assert!(exists(&pod, &site) && exists(&pod, &format!("{ROOT}www.example.com/")));
+    assert!(exists(&pod, &notes));
+    assert!(
+        exists(&pod, AT),
+        "the namespace exists for a member with no records"
+    );
+}
+
+#[test]
+fn a_customised_collection_acl_moves_rebased_and_an_existing_one_is_never_rewritten() {
+    let (_dir, _stores, pod) = a_pod();
+    let old_container = format!("{ROOT}{POST}/");
+    let grants = an_app_grant(&old_container);
+    pod.write(|w| {
+        w.put(&format!("{old_container}.acl"), Content::Auxiliary(&grants))
+            .map(|_| ())
+    })
+    .unwrap();
+    old_copy(&pod, &old("3kaaa"), &post("one"));
+
+    let moved = done(relocate::relocate(
+        &pod,
+        ROOT,
+        WEBID,
+        &[record("3kaaa", post("one"))],
+        &head(),
+        later(),
+    ));
+    assert_eq!(moved.carried, 1);
+    let new_container = format!("{AT}{POST}/");
+    let new_acl = format!("{new_container}.acl");
+    let carried = graph(&pod, &new_acl);
+    assert_eq!(carried.len(), grants.len());
+    assert!(grants_access_to(&pod, &new_acl, &new_container));
+    assert!(
+        carried
+            .iter()
+            .any(|q| q.subject.to_string() == format!("<{new_acl}#app>")),
+        "the app grant, rebased onto the new ACL"
+    );
+    assert!(
+        carried
+            .iter()
+            .all(|q| !q.to_string().contains("agentClass")),
+        "never the public default"
+    );
+
+    // A second pod whose /~/at/ collection already has an ACL of its own.
+    let (_dir2, _stores2, pod2) = a_pod();
+    let theirs = an_app_grant(&new_container);
+    pod2.write(|w| {
+        w.put(&new_container, Content::Container(&[]))?;
+        w.put(&new_acl, Content::Auxiliary(&theirs))?;
+        Ok(())
+    })
+    .unwrap();
+    let before = pod2.read_store().meta(&new_acl).unwrap().unwrap().version;
+    done(relocate::relocate(
+        &pod2,
+        ROOT,
+        WEBID,
+        &[record("3kaaa", post("one"))],
+        &head(),
+        later(),
+    ));
+    assert_eq!(
+        pod2.read_store().meta(&new_acl).unwrap().unwrap().version,
+        before
+    );
+}
+
+#[test]
+fn a_records_own_acl_and_meta_move_with_it() {
+    let (_dir, _stores, pod) = a_pod();
+    old_copy(&pod, &old("3kaaa"), &post("one"));
+    let acl = format!("{}.acl", old("3kaaa"));
+    let meta = format!("{}.meta", old("3kaaa"));
+    let n = |s: &str| NamedNode::new_unchecked(s);
+    let grant = vec![Quad::new(
+        n(&format!("{acl}#me")),
+        n(&format!("{}accessTo", vocab::ACL)),
+        n(&old("3kaaa")),
+        n(&acl),
+    )];
+    let note = vec![Quad::new(
+        n(&old("3kaaa")),
+        n("https://example.org/note"),
+        n("https://example.org/x"),
+        n(&meta),
+    )];
+    pod.write(|w| {
+        w.put(&acl, Content::Auxiliary(&grant))?;
+        w.put(&meta, Content::Auxiliary(&note))?;
+        Ok(())
+    })
+    .unwrap();
+
+    let moved = done(relocate::relocate(
+        &pod,
+        ROOT,
+        WEBID,
+        &[record("3kaaa", post("one"))],
+        &head(),
+        later(),
+    ));
+    assert_eq!(moved.carried, 2, "{moved:?}");
+    let new_acl = format!("{}.acl", new("3kaaa"));
+    assert!(grants_access_to(&pod, &new_acl, &new("3kaaa")));
+    let described = graph(&pod, &format!("{}.meta", new("3kaaa")));
+    assert_eq!(described.len(), 1);
+    assert_eq!(
+        described[0].subject.to_string(),
+        format!("<{}>", new("3kaaa"))
+    );
+    assert!(
+        !exists(&pod, &acl) && !exists(&pod, &meta),
+        "gone with the old copy"
+    );
+}
+
+#[test]
+fn an_existing_namespace_acl_is_untouched() {
+    let (_dir, _stores, pod) = a_pod();
+    let at_acl = format!("{AT}.acl");
+    pod.write(|w| {
+        w.put(AT, Content::Container(&[]))?;
+        w.put(&at_acl, Content::Auxiliary(&[]))?;
+        Ok(())
+    })
+    .unwrap();
+    let before = pod.read_store().meta(&at_acl).unwrap().unwrap().version;
+    done(relocate::relocate(
+        &pod,
+        ROOT,
+        WEBID,
+        &[record("3kaaa", post("one"))],
+        &head(),
+        later(),
+    ));
+    assert_eq!(
+        pod.read_store().meta(&at_acl).unwrap().unwrap().version,
+        before
+    );
+    assert!(graph(&pod, &at_acl).is_empty());
+}
+
+#[test]
+fn what_the_member_put_in_an_at_that_predates_this_part_is_left_and_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = Uuid::new_v4();
+    let mine = format!("{AT}com.example.notes/mine");
+    let readme = format!("{AT}readme");
+    {
+        let bare = StoreManager::open(dir.path(), 4, 60).unwrap();
+        let pod = bare.pod(user).unwrap();
+        pod.write(|w| {
+            w.create_root(ROOT)?;
+            w.put(&mine, Content::Rdf(&[]))?;
+            w.put(&readme, Content::Rdf(&[]))?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let stores = guarded(dir.path());
+    let pod = stores.pod(user).unwrap();
+    let moved = done(relocate::relocate(&pod, ROOT, WEBID, &[], &head(), later()));
+    assert!(exists(&pod, &mine) && exists(&pod, &readme));
+    assert!(
+        moved.kept.contains(&mine) && moved.kept.contains(&readme),
+        "{moved:?}"
+    );
+    assert!(marked(&pod));
+}
+
+#[test]
+fn a_record_whose_key_names_an_auxiliary_is_skipped_and_logged() {
+    // A pre-4b rkey ending .acl or .meta has no place under /~/at/: an
+    // auxiliary there is the member's, never a record. Failing on it would
+    // leave the pod unrelocatable for ever, so it stays in the repo.
+    let (_dir, _stores, pod) = a_pod();
+    let records = [
+        record("3kaaa", post("one")),
+        record("3kaaa.acl", post("aux")),
+    ];
+    let moved = done(relocate::relocate(
+        &pod,
+        ROOT,
+        WEBID,
+        &records,
+        &head(),
+        later(),
+    ));
+    assert_eq!(moved.written, 1, "{moved:?}");
+    assert_eq!(moved.skipped, vec![new("3kaaa.acl")]);
+    assert!(exists(&pod, &new("3kaaa")) && !exists(&pod, &new("3kaaa.acl")));
+    assert!(marked(&pod));
+}
+
+#[test]
+fn an_unreadable_record_stops_relocation_before_anything_is_written() {
+    let (_dir, _stores, pod) = a_pod();
+    let records = [
+        record("3kaaa", post("fine")),
+        RepoRecord {
+            collection: POST.into(),
+            rkey: "3kbbb".into(),
+            value: Err("the block is missing".into()),
+        },
+    ];
+    match relocate::relocate(&pod, ROOT, WEBID, &records, &head(), later()) {
+        Err(RelocateError::Unreadable { resource, error }) => {
+            assert_eq!(
+                (resource, error.as_str()),
+                (new("3kbbb"), "the block is missing")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!exists(&pod, AT) && !marked(&pod));
+}
+
+/// AtLayout, except that one position stops being a record's position the
+/// second time it is asked about: planning sees it `Reserved`, the write
+/// is refused, as any store failure mid-relocation would be.
+struct FailsOnSecondLook {
+    target: String,
+    looks: AtomicUsize,
+}
+
+impl ReservedSpace for FailsOnSecondLook {
+    fn classify(&self, root: &str, resource: &str) -> Class {
+        if resource == self.target && self.looks.fetch_add(1, Ordering::SeqCst) >= 1 {
+            return Class::Malformed;
+        }
+        layout::classify(root, resource)
+    }
+}
+
+#[test]
+fn a_failed_chunk_stops_before_the_mark_and_the_next_run_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = Uuid::new_v4();
+    let rkeys: Vec<String> = (0..600).map(|n| format!("3k{n:011}")).collect();
+    let records: Vec<RepoRecord> = rkeys.iter().map(|rkey| record(rkey, post(rkey))).collect();
+    {
+        let stores = StoreManager::open(dir.path(), 4, 60)
+            .unwrap()
+            .with_reserved(Arc::new(FailsOnSecondLook {
+                target: new(&rkeys[550]),
+                looks: AtomicUsize::new(0),
+            }));
+        let pod = stores.pod(user).unwrap();
+        pod.write(|w| w.create_root(ROOT)).unwrap();
+        match relocate::relocate(&pod, ROOT, WEBID, &records, &head(), later()) {
+            Err(RelocateError::Write {
+                chunk: 1,
+                error: StoreError::NotARecord(_),
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(exists(&pod, &new(&rkeys[0])), "the first chunk landed");
+        assert!(!exists(&pod, &new(&rkeys[550])) && !exists(&pod, &new(&rkeys[599])));
+        assert!(!marked(&pod), "no mark until every chunk has landed");
+    } // the crash: closed between chunks
+
+    let stores = guarded(dir.path());
+    let pod = stores.pod(user).unwrap();
+    let moved = done(relocate::relocate(
+        &pod,
+        ROOT,
+        WEBID,
+        &records,
+        &head(),
+        later(),
+    ));
+    assert_eq!(
+        (moved.unchanged, moved.written, moved.chunks),
+        (497, 103, 1),
+        "starts over and skips what landed: {moved:?}"
+    );
+    assert!(marked(&pod));
+}
+
+#[test]
+fn a_pod_already_marked_is_not_moved_again() {
+    let (_dir, _stores, pod) = a_pod();
+    pod.write(head::mark_relocated).unwrap();
+    old_copy(&pod, &old("3kaaa"), &post("left"));
+    assert!(matches!(
+        relocate::relocate(
+            &pod,
+            ROOT,
+            WEBID,
+            &[record("3kaaa", post("left"))],
+            &head(),
+            later()
+        ),
+        Ok(Relocated::AlreadyMarked)
+    ));
+    assert!(exists(&pod, &old("3kaaa")) && !exists(&pod, AT));
+}
+
+async fn flags(pool: &PgPool, user: Uuid) -> (bool, bool) {
+    sqlx::query_as(
+        "SELECT relocation_attempted_at IS NOT NULL, relocated_at IS NOT NULL \
+         FROM atproto_repos WHERE user_id = $1",
+    )
+    .bind(user)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn run_records_its_attempt_and_finishes_a_crash_between_the_mark_and_postgres() {
+    let db = brolly_test_support::postgres().await;
+    MIGRATOR.run(&db.pool).await.expect("migrations run");
+    let pool = db.pool.clone();
+    let user = db::create_user(&pool, "alice", None, "correct-horse-battery", "member")
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let stores = guarded(dir.path());
+    stores
+        .pod(user.id)
+        .unwrap()
+        .write(|w| w.create_root(ROOT))
+        .unwrap();
+    let (private, _) = keys::generate_pair().unwrap();
+    let key = keys::SigningKey::from_bytes(&private).unwrap();
+    let blocks = || PodBlocks::new(stores.repo_blocks(user.id).unwrap());
+    let (root, rev) = repo::create(blocks(), "did:web:alice.brolly.test", &key)
+        .await
+        .unwrap();
+    let write = repo::PlannedWrite::create(
+        POST,
+        Some("3kaaaaaaaaaaa"),
+        &post("from the repo"),
+        record::Validate::Optimistic,
+    )
+    .unwrap();
+    let applied = repo::apply(blocks(), root, &key, vec![write], &rev)
+        .await
+        .unwrap();
+    state::create(&pool, user.id, &applied.commit.to_string(), &applied.rev)
+        .await
+        .unwrap();
+    assert_eq!(relocate::due(&pool, 20).await.unwrap(), vec![user.id]);
+
+    let moved = done(relocate::run(&pool, &stores, &user, "brolly.test", later()).await);
+    assert_eq!(moved.written, 1);
+    assert_eq!(flags(&pool, user.id).await, (true, true));
+    let pod = stores.pod(user.id).unwrap();
+    let written = head::read(&pod.read_store()).unwrap().unwrap();
+    assert_eq!(written.root, applied.commit.to_string());
+    assert!(written.relocated);
+    assert!(relocate::due(&pool, 20).await.unwrap().is_empty());
+
+    // The pod was marked, and the process died before Postgres heard.
+    sqlx::query("UPDATE atproto_repos SET relocated_at = NULL WHERE user_id = $1")
+        .bind(user.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        relocate::run(&pool, &stores, &user, "brolly.test", later()).await,
+        Ok(Relocated::AlreadyMarked)
+    ));
+    assert_eq!(flags(&pool, user.id).await, (true, true));
+}

@@ -257,7 +257,11 @@ pub fn reconcile_at(
 }
 
 /// Is `resource` an RDF document carrying the faithful marker for `nsid`?
-fn is_record_resource(read: &impl PodRead, resource: &str, nsid: &str) -> Result<bool, StoreError> {
+pub(crate) fn is_record_resource(
+    read: &impl PodRead,
+    resource: &str,
+    nsid: &str,
+) -> Result<bool, StoreError> {
     if read
         .meta(resource)?
         .is_none_or(|meta| meta.kind != Kind::RdfSource)

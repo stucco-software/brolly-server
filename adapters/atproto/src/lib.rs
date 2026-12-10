@@ -23,6 +23,7 @@ pub mod oauth;
 pub mod plc;
 pub mod preferences;
 pub mod record;
+pub mod relocate;
 pub mod repo;
 pub mod resync;
 pub mod service_auth;

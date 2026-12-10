@@ -109,9 +109,12 @@ fn value(r: &impl PodRead, predicate: &str) -> Result<Option<String>, StoreError
     }
 }
 
-/// Whether the layout mark is present. A value this server doesn't know is
+/// Whether the layout mark is present (H10), with or without a `brolly:root`
+/// beside it: relocation's "already done" and the old path's "relocate
+/// first" ask this, not [`read`], so a pod whose head was lost after it was
+/// relocated still reads as relocated. A value this server doesn't know is
 /// an error, not "unrelocated": a newer server wrote it.
-fn relocated(r: &impl PodRead) -> Result<bool, StoreError> {
+pub fn relocated(r: &impl PodRead) -> Result<bool, StoreError> {
     match value(r, LAYOUT)?.as_deref() {
         None => Ok(false),
         Some(LAYOUT_AT) => Ok(true),
