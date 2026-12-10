@@ -1,0 +1,179 @@
+# A social layer for a front-end-only app
+
+A browser app with no backend can give its users follows, follow requests, notifications and posts, all on the brolly instance they already sign in to. There's no second login and no server of your own. The social data lives in your members' pods, next to everything else your app stores there.
+
+This page uses `https://id.example.org` for the instance. Replace it with yours (for example `https://id.stucco.software`).
+
+## How it fits together
+
+- **One sign-in.** Your app signs the member in with Solid-OIDC, as any Solid app does. The same DPoP-bound token also works on the instance's Mastodon API (the REST API Mastodon apps use, which Mastodon calls its Client API), with full read, write and follow rights (ADR 0025).
+- **One graph.** A follow is a real Follow → Accept/Reject exchange, recorded with its date in both members' pods. Every app on the instance sees the same connections.
+- **Local only, for now.** Federation is off (ADR 0016). Follows and posts reach members of this instance. A remote handle such as `bob@mastodon.social` returns 404 until the instance federates.
+
+## 1. Sign in
+
+Use [`@uvdsl/solid-oidc-client-browser`](https://github.com/uvdsl/solid-oidc-client-browser). It keeps the DPoP key in IndexedDB, so a reload restores the session without a redirect. The instance is the OIDC issuer:
+
+```sh
+npm install @uvdsl/solid-oidc-client-browser
+```
+
+```js
+import { Session } from "@uvdsl/solid-oidc-client-browser";
+
+const INSTANCE = "https://id.example.org";
+const REDIRECT = location.origin + location.pathname;
+
+export const session = new Session({
+  redirect_uris: [REDIRECT],
+  client_name: "My App",
+});
+
+// On every page load: finish a login that just came back, or restore the last one.
+export async function start() {
+  if (new URL(location.href).searchParams.has("code")) {
+    await session.handleRedirectFromLogin();
+  } else {
+    await session.restore().catch(() => {}); // no stored session: stay logged out
+  }
+  return session.webId; // e.g. https://alice.id.example.org/profile#me
+}
+
+export const signIn = () => session.login(INSTANCE, REDIRECT);
+export const signOut = () => session.logout();
+```
+
+Without a `client_id`, the library registers your app with the instance dynamically. To use a Client ID Document instead, pass `{ client_id: "https://myapp.example/client.json" }` to `new Session(...)`.
+
+`session.authFetch` attaches `Authorization: DPoP …` and a fresh `DPoP` proof to every request. You never handle the token yourself. When nobody is logged in, it behaves like plain `fetch`.
+
+## 2. Call the Mastodon API
+
+The Mastodon API lives on the **apex** (`https://id.example.org/api/…`), never on a member's subdomain. CORS is open to any origin, and `authorization` and `dpop` are allowed headers, so a page served from anywhere can call it.
+
+```js
+async function api(path, { method = "GET", body } = {}) {
+  const res = await session.authFetch(`${INSTANCE}${path}`, {
+    method,
+    headers: body ? { "content-type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(`${method} ${path} → ${res.status}`);
+  return res.json();
+}
+```
+
+Responses are standard Mastodon entities (Account, Relationship, Status, Notification), so Mastodon's API docs describe their shapes.
+
+## 3. Social features
+
+### Who am I
+
+```js
+const me = await api("/api/v1/accounts/verify_credentials");
+// me.id is the Mastodon account id; me.acct is the username
+```
+
+### Find someone
+
+This call is public. `alice`, `@alice` and `alice@id.example.org` all work.
+
+```js
+const alice = await api("/api/v1/accounts/lookup?acct=alice");
+```
+
+### List the instance's members (stopgap)
+
+There's no member directory yet (Mastodon's `/api/v1/directory` returns 404). Until there is, the public Bluesky endpoint `com.atproto.sync.listRepos` lists every member who has a Bluesky repo. It returns DIDs, so you need one call per member for the handle:
+
+```js
+async function members() {
+  const out = [];
+  let cursor;
+  do {
+    const q = new URLSearchParams({ limit: "100", ...(cursor && { cursor }) });
+    const page = await fetch(`${INSTANCE}/xrpc/com.atproto.sync.listRepos?${q}`).then(r => r.json());
+    for (const { did, active } of page.repos) {
+      if (!active) continue;
+      const { handle } = await fetch(
+        `${INSTANCE}/xrpc/com.atproto.repo.describeRepo?repo=${did}`
+      ).then(r => r.json());
+      out.push({ did, handle, username: handle.split(".")[0] }); // "alice" for /api/v1/accounts/lookup
+    }
+    cursor = page.cursor;
+  } while (cursor);
+  return out;
+}
+```
+
+This list has no opt-out: relays need to crawl every repo, so it includes members who never chose to be listed. Treat it as a stopgap. Don't build a public "members" page on it. The planned directory will list only members who opt in, the way Mastodon's does.
+
+### Follow and unfollow
+
+Both return the Relationship *after* the action. If the other member approves follows by hand, `requested` is `true` until they decide.
+
+```js
+const rel = await api(`/api/v1/accounts/${alice.id}/follow`, { method: "POST" });
+rel.following; // true once accepted
+rel.requested; // true while pending
+
+await api(`/api/v1/accounts/${alice.id}/unfollow`, { method: "POST" });
+```
+
+### Relationships, followers, following
+
+```js
+const [r] = await api(`/api/v1/accounts/relationships?id[]=${alice.id}`);
+const followers = await api(`/api/v1/accounts/${me.id}/followers`);
+const following = await api(`/api/v1/accounts/${me.id}/following`);
+```
+
+### Approve or reject follow requests
+
+```js
+const pending = await api("/api/v1/follow_requests");
+for (const account of pending) {
+  await api(`/api/v1/follow_requests/${account.id}/authorize`, { method: "POST" });
+  // or …/reject
+}
+```
+
+### Notifications
+
+Follows and follow requests arrive here:
+
+```js
+const notes = await api("/api/v1/notifications");
+// [{ type: "follow" | "follow_request", account: {...}, created_at }, ...]
+```
+
+### Post and read
+
+```js
+const status = await api("/api/v1/statuses", {
+  method: "POST",
+  body: { status: "Hello from My App", visibility: "public" },
+});
+
+const home = await api("/api/v1/timelines/home");
+await api(`/api/v1/statuses/${status.id}`, { method: "DELETE" });
+```
+
+## 4. Your app's own data
+
+For anything the Mastodon API doesn't cover, use the pod directly with the same `session.authFetch`: read and write Turtle or JSON-LD under the member's storage root, and set ACLs. Social actions and your app's data share one login, one owner and one export.
+
+```js
+const root = new URL("/~/", session.webId).href; // https://alice.id.example.org/~/
+await session.authFetch(`${root}my-app/settings.ttl`, {
+  method: "PUT",
+  headers: { "content-type": "text/turtle" },
+  body: `<#it> <https://schema.org/name> "My App" .`,
+});
+```
+
+## Things to know
+
+- **Apex only.** A Mastodon API call sent to `alice.id.example.org` is refused. The DPoP proof is checked against the apex URL with the query removed, and `session.authFetch` builds it that way.
+- **Inactive members can't act.** A suspended or deleted member's session gets a 401, the same as a missing one.
+- **Mastodon apps work too.** Phanpy and other stock clients sign in through the instance's own Mastodon OAuth (`POST /api/v1/apps`), and they see the same follows and posts as your app.
