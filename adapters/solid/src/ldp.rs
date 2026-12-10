@@ -139,10 +139,11 @@ pub enum LdpError {
     /// names (stage 4c, H0). Carries the resource's IRI; `pod.rs` answers 422
     /// naming its path. After the WAC check, like [`LdpError::Reserved`].
     Malformed(String),
-    /// A POST whose `Slug` names a member that exists, where the name
-    /// disambiguation would pick is no `Open` place in the pod's
-    /// reserved space (stage 4c, H0): `c-1` beside a collection `c` would be
-    /// another collection, not the one asked for. Carries the taken
+    /// A POST whose `Slug` names a collection that exists, where the name
+    /// disambiguation would pick is no `Open` place in the pod's reserved
+    /// space (stage 4c, H0): `c-1` beside a collection `c` would be another
+    /// collection, not the one asked for. (A slug naming a record that
+    /// exists is [`LdpError::Reserved`].) Carries the taken
     /// member's IRI; `pod.rs` answers 409 naming its path.
     NameTaken(String),
 }
@@ -1660,7 +1661,8 @@ fn encode_segment(slug: &str) -> String {
 /// Except in a reserved space (stage 4c, H0): a `-N` name is taken only where
 /// the guard calls it `Open`. Anywhere else it would be another place (`c-1`
 /// beside the collection `c` is another collection), so a taken name there
-/// is [`LdpError::NameTaken`].
+/// is refused: [`LdpError::NameTaken`] for a collection, [`LdpError::Reserved`]
+/// for a record's position, [`LdpError::Malformed`] for no place.
 fn disambiguate(
     w: &PodWrite<'_>,
     container: &str,
@@ -1691,10 +1693,13 @@ fn disambiguate(
                 RequestedKind::Container => format!("{container}{slug}/"),
                 RequestedKind::Auto => format!("{container}{slug}"),
             };
-            // A stray at a malformed position is no place to begin with.
+            // A slug naming a record is the record's position, which a POST
+            // doesn't write; a stray at a malformed position is no place to
+            // begin with; only a taken collection (or Open place) is a name.
             return Err(match w.classify(&taken)? {
+                Class::Reserved => LdpError::Reserved,
                 Class::Malformed => LdpError::Malformed(taken),
-                Class::Open | Class::Collection | Class::Reserved => LdpError::NameTaken(taken),
+                Class::Open | Class::Collection => LdpError::NameTaken(taken),
             });
         }
         if w.meta(&member)?.is_none() {

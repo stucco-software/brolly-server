@@ -644,6 +644,23 @@ fn the_hook_learns_whether_the_write_made_the_collections_parent() {
     )
     .unwrap();
     let g = fixture();
+    // A POST into a namespace that isn't there yet makes it on the way.
+    ldp::append_if(
+        &g.pod,
+        None,
+        BASE,
+        "/~/ns/",
+        &alice(),
+        b"",
+        "text/turtle",
+        ROOT,
+        &none,
+        Some("c6"),
+        RequestedKind::Container,
+        &record,
+    )
+    .unwrap();
+    let g = fixture();
     ldp::patch_if(
         &g.pod,
         BASE,
@@ -663,7 +680,33 @@ fn the_hook_learns_whether_the_write_made_the_collections_parent() {
             (c("c2"), false),
             (c("c3"), false),
             (c("c4"), false),
+            (c("c6"), true),
             (c("c5"), true),
         ]
     );
+}
+
+/// A Slug naming a record that exists, in a collection, is the record's
+/// position: refused as one, not as a taken name.
+#[test]
+fn a_slug_naming_an_existing_record_is_refused_as_a_record() {
+    let f = fixture();
+    let record = format!("{ROOT}ns/c1/r");
+    f.pod
+        .write(|w| w.put_record(&record, &[]).map(|_| ()))
+        .unwrap();
+    let posted = ldp::append(
+        &f.pod,
+        Some(&f.blobs),
+        BASE,
+        "/~/ns/c1/",
+        &alice(),
+        TURTLE,
+        "text/turtle",
+        ROOT,
+        Some("r"),
+        RequestedKind::Auto,
+    );
+    assert!(matches!(posted, Err(LdpError::Reserved)), "{posted:?}");
+    assert!(!exists(&f, &format!("{ROOT}ns/c1/r-1")));
 }

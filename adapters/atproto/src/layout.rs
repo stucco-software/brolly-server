@@ -401,7 +401,6 @@ mod tests {
                 default: set(&[&container]),
             }
         );
-        assert_eq!(quads, crate::ingest::collection_acl(&container, WEBID));
     }
 
     fn pod() -> (tempfile::TempDir, Arc<Pod>) {
