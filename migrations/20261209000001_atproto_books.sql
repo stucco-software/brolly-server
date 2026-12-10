@@ -43,63 +43,79 @@ CREATE TABLE atproto_dirty_repos (
 --                            announced_rev`, never a comparison against
 --                            `rev`, which the old path moves before it
 --                            announces. TIDs, so COLLATE "C", as `rev`.
+--                            The default is the zero TID, below every rev:
+--                            a row inserted without it (an older image's
+--                            genesis, after a rollback) reads as
+--                            unannounced, and costs one #sync to heal.
 --   relocated_at             set once the relocation has written the layout
 --                            mark into the pod (Rollout 3);
 --   relocation_attempted_at  set on every attempt, so pods that keep failing
 --                            can't starve the rest.
 ALTER TABLE atproto_repos
-    ADD COLUMN announced_rev TEXT COLLATE "C",
+    ADD COLUMN announced_rev TEXT COLLATE "C" NOT NULL DEFAULT '2222222222222',
     ADD COLUMN relocated_at TIMESTAMPTZ,
     ADD COLUMN relocation_attempted_at TIMESTAMPTZ;
 
--- The backfill: each repo's latest #commit in the log, or its own rev where
--- the log has none (genesis is announced by no event, and the log may have
--- been pruned). The log is keyed by DID and the mirror by member, and the
--- base domain is not in the database, so a did:plc member is matched exactly
--- (through the log's (did, seq) index) and a did:web member by the prefix
--- `did:web:{username}.` — compared as a prefix, not with LIKE, so no
--- character of a username is a wildcard, and the trailing dot keeps `bob`
--- from matching `bobby`.
+-- The backfill never errs high. Where the log can't vouch for a head, the
+-- head is treated as unannounced, which costs one #sync at that head (always
+-- safe: it can't rewind a consumer, Decision I). An announced_rev too high
+-- would hide an unannounced commit for good.
 --
--- Never past the head: nothing announced can be later than the commit it
+-- So every repo starts at the zero TID above, unannounced, except one that
+-- provably never moved past genesis, which no event announces: the genesis
+-- insert sets created_at and updated_at from one now(), and every head
+-- update since the first (state::advance, and the counter before it) has
+-- set updated_at = now() in a later transaction.
+UPDATE atproto_repos SET announced_rev = rev WHERE updated_at = created_at;
+
+-- Then each repo whose member the log names takes its latest #commit there,
+-- never past its head. The log is keyed by DID and the mirror by member, and
+-- the base domain is not in the database, so a member is matched by their
+-- did:plc exactly, and by the did:web their username forms
+-- (`did:web:{username}.{base}`, whose first host label is the username —
+-- usernames are single DNS labels, [a-z0-9-]). A did:plc member's did:web
+-- rows count too: they are the same member's announcements from before the
+-- PLC era, and the latest by seq across both wins. A deleted member's
+-- did:web rows under a reused username can only lower the result.
+--
+-- Never past the head: nothing announced is later than the commit it
 -- announced, but the TID conversion (20261007000001) derived event revs and
 -- head revs from separate timestamps and raised only did:plc heads to their
 -- events, so a did:web member's last derived event rev can sit just past
--- their derived head. Such a head was announced; it starts clean.
+-- their derived head. That event announced that head.
 --
--- Where the match is wrong, it errs low, never high: a deleted member's
--- did:web rows under a reused username can only lower announced_rev, which
--- costs one #sync at the head (always safe, Decision I); a too-high value
--- would hide an unannounced commit for good.
+-- One pass over the log: each DID's latest commit once, then equality joins.
+WITH latest AS (
+    SELECT DISTINCT ON (did)
+           did,
+           seq,
+           rev,
+           CASE WHEN left(did, 8) = 'did:web:' AND position('.' IN substr(did, 9)) > 0
+                THEN split_part(substr(did, 9), '.', 1) END AS web_label
+      FROM atproto_firehose
+     WHERE kind = 'commit'
+     ORDER BY did, seq DESC
+),
+candidates AS (
+    SELECT u.id AS user_id, l.seq, l.rev
+      FROM users u JOIN latest l ON l.did = u.did_plc
+    UNION ALL
+    SELECT u.id AS user_id, l.seq, l.rev
+      FROM users u JOIN latest l ON l.web_label = u.username
+),
+best AS (
+    SELECT DISTINCT ON (user_id) user_id, rev
+      FROM candidates
+     ORDER BY user_id, seq DESC
+)
 UPDATE atproto_repos r
-SET announced_rev = LEAST(
-    COALESCE(
-        CASE
-            WHEN u.did_plc IS NOT NULL THEN
-                (SELECT f.rev
-                   FROM atproto_firehose f
-                  WHERE f.did = u.did_plc
-                    AND f.kind = 'commit'
-                  ORDER BY f.seq DESC
-                  LIMIT 1)
-            ELSE
-                (SELECT f.rev
-                   FROM atproto_firehose f
-                  WHERE left(f.did, length('did:web:' || u.username || '.'))
-                          = 'did:web:' || u.username || '.'
-                    AND f.kind = 'commit'
-                  ORDER BY f.seq DESC
-                  LIMIT 1)
-        END,
-        r.rev),
-    r.rev)
-FROM users u
-WHERE u.id = r.user_id;
-
-ALTER TABLE atproto_repos ALTER COLUMN announced_rev SET NOT NULL;
+   SET announced_rev = LEAST(b.rev, r.rev)
+  FROM best b
+ WHERE b.user_id = r.user_id;
 
 -- A trailing gap from before this part — a head whose last announcement
--- failed — is the pass's to announce, with one #sync at the head. Interior
--- gaps are already visible to consumers through each event's `since`.
+-- failed, or that the log can't vouch for — is the pass's to announce, with
+-- one #sync at the head. Interior gaps are already visible to consumers
+-- through each event's `since`.
 INSERT INTO atproto_dirty_repos (user_id)
 SELECT user_id FROM atproto_repos WHERE announced_rev < rev;

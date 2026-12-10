@@ -69,6 +69,28 @@ use time::OffsetDateTime;
 /// what is always true.
 pub const NOTIFY_CHANNEL: &str = "atproto_events";
 
+/// The key of the log's append lock: `pg_advisory_xact_lock` on it serializes
+/// every append on the instance until the appending transaction ends
+/// (stage 4c, H4).
+///
+/// A `BIGSERIAL` seq is taken at `INSERT` but becomes visible at `COMMIT`, so
+/// without it two appends can commit out of seq order, and a reader past its
+/// high-water mark ([`listen`], a consumer's cursor) would step over the
+/// earlier seq for good. Under the lock, a seq is taken only once every
+/// earlier one has committed or rolled back. The value is ASCII `brollylg`.
+pub const LOG_APPEND_LOCK: i64 = 0x6272_6f6c_6c79_6c67;
+
+/// Take the log's append lock for the rest of the caller's transaction
+/// ([`LOG_APPEND_LOCK`]). Outside a transaction it would be released at the
+/// end of this statement and order nothing, so every appender runs inside one.
+async fn lock_the_log(conn: &mut sqlx::PgConnection) -> Result<(), DbError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LOG_APPEND_LOCK)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// What happened to one record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -251,10 +273,15 @@ impl Event {
 /// ops were half-logged is not a commit a consumer can invert (1, B), and the
 /// books append the event and move `announced_rev` in one commit, so an
 /// announcement that rolled back claims nothing.
+///
+/// Call it last in the transaction and commit promptly: it holds the log's
+/// append lock ([`LOG_APPEND_LOCK`]) until commit, and every other append on
+/// the instance waits on it.
 pub async fn record_in(
     tx: &mut Transaction<'_, Postgres>,
     commit: &NewCommit<'_>,
 ) -> Result<CommitEvent, DbError> {
+    lock_the_log(tx).await?;
     let (seq, time): (i64, OffsetDateTime) = sqlx::query_as(
         "INSERT INTO atproto_firehose
            (kind, did, commit_cid, prev_cid, rev, since_rev, prev_data)
@@ -327,12 +354,17 @@ pub async fn record(pool: &PgPool, commit: &NewCommit<'_>) -> Result<CommitEvent
 /// Record a `#sync` at `commit_cid`/`rev` inside the caller's transaction
 /// (stage 4c, H4): the books append it and move `announced_rev` in one
 /// commit, and the notify rides the same transaction (1, G).
+///
+/// Call it last in the transaction and commit promptly: it holds the log's
+/// append lock ([`LOG_APPEND_LOCK`]) until commit, and every other append on
+/// the instance waits on it.
 pub async fn record_sync_in(
     tx: &mut Transaction<'_, Postgres>,
     did: &str,
     commit_cid: &str,
     rev: &Tid,
 ) -> Result<SyncEvent, DbError> {
+    lock_the_log(tx).await?;
     let (seq, time): (i64, OffsetDateTime) = sqlx::query_as(
         "INSERT INTO atproto_firehose (kind, did, commit_cid, rev)
          VALUES ('sync', $1, $2, $3) RETURNING seq, created_at",
@@ -449,9 +481,14 @@ pub async fn since(pool: &PgPool, cursor: Option<i64>, limit: i64) -> Result<Vec
                 commit_cid: row
                     .commit_cid
                     .ok_or_else(|| decode_fault("a sync row with no commit CID"))?,
-                rev: row
-                    .rev
-                    .ok_or_else(|| decode_fault("a sync row with no rev"))?,
+                // Validated like a commit's: a rev that is not a TID is
+                // corruption, not a string to pass to the wire.
+                rev: parse_rev(
+                    row.rev
+                        .ok_or_else(|| decode_fault("a sync row with no rev"))?,
+                )?
+                .as_str()
+                .to_string(),
                 time: row.created_at,
             }),
             // The kind column's own CHECK holds the values; a row outside
@@ -499,6 +536,10 @@ fn decode_fault(what: &str) -> DbError {
 /// with a warning rather than stored unframeable — the Sync spec makes the
 /// field optional for exactly this case, and a first-party PDS carries the
 /// handle whenever it can (1, E).
+///
+/// `conn` must be inside a transaction. Call it last there and commit
+/// promptly: it holds the log's append lock ([`LOG_APPEND_LOCK`]) until
+/// commit.
 pub async fn record_identity(
     conn: &mut sqlx::PgConnection,
     did: &str,
@@ -512,6 +553,7 @@ pub async fn record_identity(
         rides
     });
 
+    lock_the_log(&mut *conn).await?;
     let (seq, time): (i64, OffsetDateTime) = sqlx::query_as(
         "INSERT INTO atproto_firehose (kind, did, handle)
          VALUES ('identity', $1, $2) RETURNING seq, created_at",
@@ -549,12 +591,17 @@ pub async fn record_identity(
 ///
 /// `status` takes the Sync spec's known values; the column's own CHECK holds
 /// the vocabulary, so an invented status is refused at the write (1, E).
+///
+/// `conn` must be inside a transaction. Call it last there and commit
+/// promptly: it holds the log's append lock ([`LOG_APPEND_LOCK`]) until
+/// commit.
 pub async fn record_account(
     conn: &mut sqlx::PgConnection,
     did: &str,
     active: bool,
     status: Option<&str>,
 ) -> Result<AccountEvent, DbError> {
+    lock_the_log(&mut *conn).await?;
     let (seq, time): (i64, OffsetDateTime) = sqlx::query_as(
         "INSERT INTO atproto_firehose (kind, did, active, status)
          VALUES ('account', $1, $2, $3) RETURNING seq, created_at",

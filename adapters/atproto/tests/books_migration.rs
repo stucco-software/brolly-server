@@ -37,8 +37,11 @@ const R1: &str = "3kaaaaaaaaaab";
 const R2: &str = "3kaaaaaaaaaac";
 const R3: &str = "3kaaaaaaaaaad";
 const R9: &str = "3kaaaaaaaaaaj";
+/// The zero TID: below every rev, so "nothing is known to be announced".
+const ZERO: &str = "2222222222222";
 
-/// A member and their repo's head, as the old binary wrote them.
+/// A member and their repo's head, as the old binary's genesis wrote them:
+/// one insert, so `created_at` and `updated_at` are one `now()`.
 async fn a_repo(pool: &PgPool, username: &str, did_plc: Option<&str>, rev: &str) -> Uuid {
     let id = db::create_user(pool, username, None, "correct-horse-battery", "member")
         .await
@@ -58,6 +61,18 @@ async fn a_repo(pool: &PgPool, username: &str, did_plc: Option<&str>, rev: &str)
         .await
         .unwrap();
     id
+}
+
+/// The head moved since genesis, as `state::advance` leaves it: a later
+/// `updated_at`.
+async fn advanced(pool: &PgPool, user: Uuid) {
+    sqlx::query(
+        "UPDATE atproto_repos SET updated_at = created_at + interval '1 minute' WHERE user_id = $1",
+    )
+    .bind(user)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn a_commit_row(pool: &PgPool, did: &str, rev: &str) {
@@ -96,14 +111,16 @@ async fn every_repo_gets_what_was_announced_and_a_gap_is_marked_dirty() {
     // alice, did:plc, every commit announced.
     let alice_did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
     let alice = a_repo(&pool, "alice", Some(alice_did), R2).await;
+    advanced(&pool, alice).await;
     a_commit_row(&pool, alice_did, R1).await;
     a_commit_row(&pool, alice_did, R2).await;
 
     // bob, did:web, whose last announcement failed: the head is at R3, the
     // log's last commit for him at R1. An identity row after it is not an
-    // announcement, and bobby's later commit is not bob's: the backfill
-    // matches `did:web:{username}.` with the dot.
+    // announcement, and bobby's later commit is not bob's: the match is the
+    // DID's whole first host label.
     let bob = a_repo(&pool, "bob", None, R3).await;
+    advanced(&pool, bob).await;
     a_commit_row(&pool, "did:web:bob.brolly.test", R1).await;
     sqlx::query("INSERT INTO atproto_firehose (kind, did) VALUES ('identity', $1)")
         .bind("did:web:bob.brolly.test")
@@ -112,7 +129,8 @@ async fn every_repo_gets_what_was_announced_and_a_gap_is_marked_dirty() {
         .unwrap();
     a_commit_row(&pool, "did:web:bobby.brolly.test", R9).await;
 
-    // carol, never announced anything: her genesis is her starting value.
+    // carol, still at genesis and never announced: genesis is her starting
+    // value, since no event announces it.
     let carol = a_repo(&pool, "carol", None, R1).await;
 
     MIGRATOR
@@ -140,26 +158,39 @@ async fn every_repo_gets_what_was_announced_and_a_gap_is_marked_dirty() {
 }
 
 #[tokio::test]
-async fn the_backfill_survives_the_older_shapes_of_the_log() {
-    // Shapes a deployed log can hold that the happy path does not: a member
-    // with a did:plc whose log rows (pruned, or from before the PLC era)
-    // name no commit under it; a did:web member whose derived event rev sits
-    // past their derived head (the TID conversion raised only did:plc heads
-    // to their events, 1, A); and a deleted member's rows, which cascade
-    // nothing in the log.
+async fn the_backfill_never_errs_high_on_the_older_shapes_of_the_log() {
+    // Where the log can't vouch for a head, the head is unannounced: that
+    // costs one #sync at the head (Decision I), while a value too high would
+    // hide an unannounced commit for good.
     let (_db, pool) = pre_change_schema().await;
 
-    // dan has a did:plc, and the log holds commits only under a did:web.
+    // dan has a did:plc, and the log holds commits for him only under his
+    // did:web, from before the PLC era. They are his announcements: the last
+    // is at R1, and his head moved on to R2 without one.
     let dan = a_repo(&pool, "dan", Some("did:plc:dddddddddddddddddddddddd"), R2).await;
+    advanced(&pool, dan).await;
     a_commit_row(&pool, "did:web:dan.brolly.test", R1).await;
 
-    // erin's last event's derived rev is past her derived head. Nothing
-    // announced can be past the head, so her books start at her head.
+    // erin's last event's derived rev is past her derived head (the TID
+    // conversion raised only did:plc heads to their events). That event
+    // announced that head, so her books start at her head.
     let erin = a_repo(&pool, "erin", None, R2).await;
+    advanced(&pool, erin).await;
     a_commit_row(&pool, "did:web:erin.brolly.test", R1).await;
     a_commit_row(&pool, "did:web:erin.brolly.test", R3).await;
 
-    // A member who left: their repo cascaded, their log rows did not.
+    // frank's head moved past genesis, and the log holds nothing for him:
+    // his first write's announcement failed, or the log was pruned.
+    let frank = a_repo(&pool, "frank", Some("did:plc:ffffffffffffffffffffffff"), R2).await;
+    advanced(&pool, frank).await;
+
+    // gina is still at genesis, with nothing in the log: genesis is announced
+    // by no event, so she is clean.
+    let gina = a_repo(&pool, "gina", Some("did:plc:gggggggggggggggggggggggg"), R1).await;
+
+    // A member who left: their repo cascaded, their did:web rows did not. A
+    // newcomer with the same username, still at genesis, inherits only a
+    // lower announced_rev: one #sync, never a hidden commit.
     let gone = a_repo(&pool, "gone", None, R1).await;
     a_commit_row(&pool, "did:web:gone.brolly.test", R1).await;
     sqlx::query("DELETE FROM users WHERE id = $1")
@@ -167,27 +198,41 @@ async fn the_backfill_survives_the_older_shapes_of_the_log() {
         .execute(&pool)
         .await
         .unwrap();
+    let newcomer = a_repo(&pool, "gone", Some("did:plc:nnnnnnnnnnnnnnnnnnnnnnnn"), R2).await;
 
     MIGRATOR
         .run(&pool)
         .await
         .expect("the books migration applies");
 
-    assert_eq!(books_of(&pool, dan).await, (R2.into(), R2.into(), false));
+    assert_eq!(books_of(&pool, dan).await, (R2.into(), R1.into(), true));
     assert_eq!(
         books_of(&pool, erin).await,
         (R2.into(), R2.into(), false),
         "announced_rev never starts past the head"
     );
+    assert_eq!(
+        books_of(&pool, frank).await,
+        (R2.into(), ZERO.into(), true),
+        "a moved head the log can't vouch for is unannounced"
+    );
+    assert_eq!(books_of(&pool, gina).await, (R1.into(), R1.into(), false));
+    assert_eq!(
+        books_of(&pool, newcomer).await,
+        (R2.into(), R1.into(), true)
+    );
     let (dirty,): (i64,) = sqlx::query_as("SELECT count(*) FROM atproto_dirty_repos")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(dirty, 0);
+    assert_eq!(dirty, 3);
+
+    // The zero TID is a TID: whoever reads it back parses it.
+    atrium_api::types::string::Tid::new(ZERO.into()).expect("the zero TID parses");
 
     // A second run at startup applies nothing and changes nothing.
     MIGRATOR.run(&pool).await.expect("a re-run is a no-op");
-    assert_eq!(books_of(&pool, erin).await, (R2.into(), R2.into(), false));
+    assert_eq!(books_of(&pool, frank).await, (R2.into(), ZERO.into(), true));
 }
 
 #[tokio::test]
@@ -208,8 +253,13 @@ async fn the_log_takes_sync_rows_and_only_well_formed_ones() {
     // Without its commit, or carrying a commit's pointers, it is refused.
     for refused in [
         "INSERT INTO atproto_firehose (kind, did, rev) VALUES ('sync', $1, '3kaaaaaaaaaab')",
+        "INSERT INTO atproto_firehose (kind, did, commit_cid) VALUES ('sync', $1, 'bafyreicommit')",
         "INSERT INTO atproto_firehose (kind, did, commit_cid, rev, since_rev)
          VALUES ('sync', $1, 'bafyreicommit', '3kaaaaaaaaaac', '3kaaaaaaaaaab')",
+        "INSERT INTO atproto_firehose (kind, did, commit_cid, rev, prev_cid)
+         VALUES ('sync', $1, 'bafyreicommit', '3kaaaaaaaaaac', 'bafyreiprev')",
+        "INSERT INTO atproto_firehose (kind, did, commit_cid, rev, prev_data)
+         VALUES ('sync', $1, 'bafyreicommit', '3kaaaaaaaaaac', 'bafyreidata')",
         "INSERT INTO atproto_firehose (kind, did, commit_cid, rev) VALUES ('reset', $1, 'bafyreicommit', '3kaaaaaaaaaab')",
     ] {
         assert!(
@@ -218,22 +268,38 @@ async fn the_log_takes_sync_rows_and_only_well_formed_ones() {
         );
     }
 
-    // announced_rev is NOT NULL: an insert that forgets it is refused, and
-    // genesis names it.
+    // announced_rev is NOT NULL. An insert that forgets it (an older image's
+    // genesis, after a rollback) gets the zero TID, so the repo reads as
+    // unannounced and heals with one #sync; genesis names it.
+    let older = db::create_user(&pool, "older", None, "correct-horse-battery", "member")
+        .await
+        .unwrap()
+        .id;
+    sqlx::query(
+        "INSERT INTO atproto_repos (user_id, root_cid, rev) VALUES ($1, 'bafyreiroot', $2)",
+    )
+    .bind(older)
+    .bind(R1)
+    .execute(&pool)
+    .await
+    .expect("an older image's genesis still inserts");
+    assert_eq!(
+        books_of(&pool, older).await,
+        (R1.into(), ZERO.into(), false)
+    );
+    assert!(
+        sqlx::query("UPDATE atproto_repos SET announced_rev = NULL WHERE user_id = $1")
+            .bind(older)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "announced_rev is never null"
+    );
+
     let user = db::create_user(&pool, "dave", None, "correct-horse-battery", "member")
         .await
         .unwrap()
         .id;
-    assert!(
-        sqlx::query(
-            "INSERT INTO atproto_repos (user_id, root_cid, rev) VALUES ($1, 'bafyreiroot', $2)"
-        )
-        .bind(user)
-        .bind(R1)
-        .execute(&pool)
-        .await
-        .is_err()
-    );
     let genesis = atrium_api::types::string::Tid::new(R1.into()).unwrap();
     brolly_atproto::state::create(&pool, user, "bafyreiroot", &genesis)
         .await

@@ -3051,6 +3051,11 @@ async fn frame_commit(state: &AppState, event: &CommitEvent) -> Option<Vec<u8>> 
 /// block (D5). `None` is a skip for the same reasons as [`frame_commit`]'s:
 /// a member who can't be resolved, or whose commit block can't be read, has
 /// no frame a consumer could act on.
+///
+/// A skipped `#sync` is an unrepaired gap that only an operator can see:
+/// `announced_rev` already moved when the row was appended, so the books
+/// count it as announced and the recovery pass won't log another. That is
+/// why every skip logs at `error`.
 async fn frame_sync(state: &AppState, event: &firehose::SyncEvent) -> Option<Vec<u8>> {
     let Some(user) = resolve_repo(state, &event.did).await else {
         tracing::error!(
@@ -3108,10 +3113,10 @@ async fn frame_sync(state: &AppState, event: &firehose::SyncEvent) -> Option<Vec
 ///
 /// `#commit` and `#sync` are the kinds that need the member — their blocks
 /// are read at emission time from the member's storage (D5) — so each has
-/// its own path with its own failure handling. `#identity` and `#account` are self-contained:
-/// the DID is the subject, and they must *not* resolve the member, because an
-/// `#account` event's whole job is to be emittable about a member who is
-/// already gone.
+/// its own path with its own failure handling. `#identity` and `#account`
+/// are self-contained: the DID is the subject, and they must *not* resolve
+/// the member, because an `#account` event's whole job is to be emittable
+/// about a member who is already gone.
 async fn frame_event(state: &AppState, event: &firehose::Event) -> Option<Vec<u8>> {
     match event {
         firehose::Event::Commit(commit) => frame_commit(state, commit).await,

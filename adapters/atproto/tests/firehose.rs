@@ -632,6 +632,85 @@ async fn events_recorded_in_a_rolled_back_transaction_are_not_logged() {
 }
 
 #[tokio::test]
+async fn an_append_waits_for_every_earlier_one_to_commit() {
+    // A seq is taken at INSERT and visible at COMMIT, so two appends that
+    // commit out of seq order would let a reader past the later one step over
+    // the earlier one for good. The log's append lock means a second append
+    // takes no seq until the first has committed (stage 4c, H4).
+    //
+    // Deterministic without timing: the second append is seen *waiting* on
+    // the lock in pg_locks before the first commits.
+    let (_db, pool) = fresh().await;
+    let mut revs = Revs::new();
+    let first_rev = revs.next();
+    let second_rev = revs.next();
+
+    let mut first = pool.begin().await.unwrap();
+    let synced = firehose::record_sync_in(&mut first, DID, &a_cid("commit1"), &first_rev)
+        .await
+        .unwrap();
+
+    let second = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            firehose::record(
+                &pool,
+                &NewCommit {
+                    did: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+                    commit_cid: &a_cid("commit2"),
+                    prev_cid: None,
+                    rev: &second_rev,
+                    since_rev: None,
+                    prev_data: None,
+                    ops: vec![an_op(1)],
+                },
+            )
+            .await
+            .unwrap()
+        }
+    });
+
+    let key = firehose::LOG_APPEND_LOCK;
+    let waiting = async {
+        loop {
+            let (waiting,): (i64,) = sqlx::query_as(
+                "SELECT count(*) FROM pg_locks
+                  WHERE locktype = 'advisory' AND NOT granted
+                    AND classid::bigint = $1 AND objid::bigint = $2",
+            )
+            .bind(key >> 32)
+            .bind(key & 0xffff_ffff)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+        .await
+        .expect("the second append waits on the log's append lock");
+    assert!(!second.is_finished(), "nothing appends past an open append");
+    assert!(
+        firehose::since(&pool, None, 10).await.unwrap().is_empty(),
+        "and nothing is visible yet"
+    );
+
+    first.commit().await.unwrap();
+    let committed = second.await.unwrap();
+    assert!(committed.seq > synced.seq);
+    let seqs: Vec<i64> = firehose::since(&pool, None, 10)
+        .await
+        .unwrap()
+        .iter()
+        .map(firehose::Event::seq)
+        .collect();
+    assert_eq!(seqs, vec![synced.seq, committed.seq]);
+}
+
+#[tokio::test]
 async fn the_log_holds_all_kinds_on_one_sequence() {
     // One table, one cursor: a consumer's position has to cross kinds without
     // a gap or a duplicate, exactly as it crosses repos (1, E).

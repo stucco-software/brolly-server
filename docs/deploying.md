@@ -366,6 +366,12 @@ the upgrade were never checked, and one can still be approved for up to five
 minutes after the deploy, which is how long a pushed request lives. Nothing
 needs doing: they expire on their own.
 
+### The firehose's `#sync` rows (`20261209000001_atproto_books`)
+
+Once the firehose log holds a `sync` row, an image older than this migration
+can't serve `subscribeRepos`: its reader fails on the row's kind. Roll back
+past it only if no `#sync` has been logged yet.
+
 ## Before pointing a live domain at it
 
 - **`FEDERATION_ENABLED` is `false`.** ActivityPub delivery to remote inboxes is
