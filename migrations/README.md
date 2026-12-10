@@ -23,6 +23,12 @@ tracks what applied.
 5. **No user content.** Postgres holds operational state only (D2/D5); content
    lives in pods. The predecessor drifted from this four times in one week and
    once more seven weeks later.
+6. **Never edit a migration that has been pushed.** `main` deploys to
+   production, which applies it at once; sqlx then refuses to start against a
+   file whose checksum changed (`VersionMismatch`). Correct it with a new
+   migration. `checksums.txt` pins every file, and
+   `identity/tests/migrations_are_never_edited.rs` fails on a change; a new
+   migration appends its line there.
 
 ## The staleness gotcha, and why it is handled
 

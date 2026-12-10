@@ -306,3 +306,98 @@ async fn the_log_takes_sync_rows_and_only_well_formed_ones() {
         .unwrap();
     assert_eq!(books_of(&pool, user).await, (R1.into(), R1.into(), false));
 }
+
+/// Everything through the books' first migration, as id.stucco.software
+/// applied it: the full migrator then applies only what came after.
+async fn first_books_schema() -> (brolly_test_support::TestDb, PgPool) {
+    let db = brolly_test_support::postgres().await;
+    let through = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MIGRATOR
+                .iter()
+                .filter(|m| m.version <= 20261209000001)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: MIGRATOR.ignore_missing,
+        locking: MIGRATOR.locking,
+        no_tx: MIGRATOR.no_tx,
+    };
+    through
+        .run(&db.pool)
+        .await
+        .expect("the first books schema applies");
+    let pool = db.pool.clone();
+    (db, pool)
+}
+
+/// A member as the binary that ran 20261209000001 made them: genesis names
+/// announced_rev (its own rev), and every later write moved the head and
+/// appended to the log through firehose::record, which never touches it.
+async fn a_repo_after_the_first_books(pool: &PgPool, username: &str, rev: &str) -> Uuid {
+    let id = db::create_user(pool, username, None, "correct-horse-battery", "member")
+        .await
+        .unwrap()
+        .id;
+    sqlx::query(
+        "INSERT INTO atproto_repos (user_id, root_cid, rev, announced_rev) VALUES ($1, $2, $3, $3)",
+    )
+    .bind(id)
+    .bind(format!("bafyreiroot{username}"))
+    .bind(rev)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn moved_to(pool: &PgPool, user: Uuid, rev: &str) {
+    sqlx::query(
+        "UPDATE atproto_repos SET rev = $2, updated_at = created_at + interval '1 minute'
+          WHERE user_id = $1",
+    )
+    .bind(user)
+    .bind(rev)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_database_that_ran_the_first_backfill_is_backfilled_again() {
+    // id.stucco.software applied 20261209000001 as first written, whose
+    // backfill read a head the log couldn't vouch for as announced, then ran
+    // the old path on top of it. The follow-up migration redoes the backfill.
+    let (_db, pool) = first_books_schema().await;
+
+    // A first write past genesis whose announcement failed: no log row. The
+    // first backfill (had it run on this row) called it announced.
+    let lost = a_repo_after_the_first_books(&pool, "lost", R1).await;
+    moved_to(&pool, lost, R2).await;
+
+    // Two writes, both announced through the old path's firehose::record.
+    let fine = a_repo_after_the_first_books(&pool, "fine", R1).await;
+    moved_to(&pool, fine, R3).await;
+    a_commit_row(&pool, "did:web:fine.brolly.test", R2).await;
+    a_commit_row(&pool, "did:web:fine.brolly.test", R3).await;
+
+    // One announced write, then one whose announcement failed.
+    let gap = a_repo_after_the_first_books(&pool, "gap", R1).await;
+    moved_to(&pool, gap, R3).await;
+    a_commit_row(&pool, "did:web:gap.brolly.test", R2).await;
+
+    // Still at genesis.
+    let new = a_repo_after_the_first_books(&pool, "new", R1).await;
+
+    MIGRATOR
+        .run(&pool)
+        .await
+        .expect("the follow-up applies over the first books");
+
+    assert_eq!(books_of(&pool, lost).await, (R2.into(), ZERO.into(), true));
+    assert_eq!(books_of(&pool, fine).await, (R3.into(), R3.into(), false));
+    assert_eq!(books_of(&pool, gap).await, (R3.into(), R2.into(), true));
+    assert_eq!(books_of(&pool, new).await, (R1.into(), R1.into(), false));
+
+    MIGRATOR.run(&pool).await.expect("a re-run is a no-op");
+}
