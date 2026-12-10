@@ -22,7 +22,7 @@
 //! nothing to accept.
 
 use atrium_api::types::string::Nsid;
-use brolly_domain::{canonical, faithful, vocab};
+use brolly_domain::{canonical, faithful};
 use brolly_store::StoreError;
 use brolly_store::resources::{Content, Pod, PodRead, PodWrite};
 use oxigraph::model::{NamedNode, Quad};
@@ -235,32 +235,10 @@ pub fn remove_resource(
 /// and control; anyone may read. Both grants carry `acl:accessTo` and
 /// `acl:default`, so they reach every record. The owner grant must be here:
 /// WAC's closest ACL governs alone (`authz/src/wac.rs`). Absolute IRIs, in
-/// the graph `{container}.acl`.
+/// the graph `{container}.acl`. Built by [`crate::layout::collection_acl`],
+/// the one builder it shares with `/~/at/.acl` (stage 4c).
 pub fn collection_acl(container: &str, webid: &str) -> Vec<Quad> {
-    let acl = format!("{container}.acl");
-    let graph = NamedNode::new_unchecked(acl.as_str());
-    let term = |local: &str| NamedNode::new_unchecked(format!("{}{local}", vocab::ACL));
-    let mut quads = Vec::new();
-    for (name, who, agent, modes) in [
-        ("owner", "agent", webid, &["Read", "Write", "Control"][..]),
-        ("public", "agentClass", vocab::FOAF_AGENT, &["Read"][..]),
-    ] {
-        let auth = NamedNode::new_unchecked(format!("{acl}#{name}"));
-        let mut add = |predicate: NamedNode, object: NamedNode| {
-            quads.push(Quad::new(auth.clone(), predicate, object, graph.clone()));
-        };
-        add(
-            NamedNode::new_unchecked(vocab::RDF_TYPE),
-            term("Authorization"),
-        );
-        add(term(who), NamedNode::new_unchecked(agent));
-        add(term("accessTo"), NamedNode::new_unchecked(container));
-        add(term("default"), NamedNode::new_unchecked(container));
-        for &mode in modes {
-            add(term("mode"), term(mode));
-        }
-    }
-    quads
+    crate::layout::collection_acl(container, webid)
 }
 
 /// Read a record back out of the pod, as the wire format it arrived in.
@@ -271,6 +249,7 @@ pub fn read(store: &impl PodRead, resource: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brolly_domain::vocab;
     use brolly_store::resources::Kind;
     use oxigraph::model::{GraphNameRef, NamedNodeRef, NamedOrBlankNodeRef, TermRef};
     use serde_json::json;

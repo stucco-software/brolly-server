@@ -139,6 +139,12 @@ pub enum LdpError {
     /// names (stage 4c, H0). Carries the resource's IRI; `pod.rs` answers 422
     /// naming its path. After the WAC check, like [`LdpError::Reserved`].
     Malformed(String),
+    /// A POST whose `Slug` names a member that exists, where the name
+    /// disambiguation would pick is no `Open` place in the pod's
+    /// reserved space (stage 4c, H0): `c-1` beside a collection `c` would be
+    /// another collection, not the one asked for. Carries the taken
+    /// member's IRI; `pod.rs` answers 409 naming its path.
+    NameTaken(String),
 }
 
 /// The LDP class a recorded kind is served as, for a refusal's body.
@@ -199,6 +205,10 @@ impl std::fmt::Display for LdpError {
             LdpError::Malformed(resource) => {
                 write!(f, "{resource} is no place in its protocol's reserved space")
             }
+            LdpError::NameTaken(member) => write!(
+                f,
+                "{member} exists, and no other name for it is an ordinary place"
+            ),
         }
     }
 }
@@ -867,8 +877,8 @@ impl Target<'_> {
 ///
 /// `on_new_collection` runs in the same write when the request creates a
 /// `Collection` ([`OnNewCollection`]).
-// One over `clippy.toml`'s threshold. `put` keeps the old eight for every
-// caller that isn't HTTP; folding the request into a struct is 5b's
+// Ten, two over `clippy.toml`'s threshold of eight. `put` keeps eight for
+// every caller that isn't HTTP; folding the request into a struct is 5b's
 // HTTP-surface work.
 #[allow(clippy::too_many_arguments)]
 pub fn put_if(
@@ -897,8 +907,15 @@ pub fn put_if(
     let attempt = || -> Result<Written, LdpError> {
         let body = target.prepare(blobs, rdf_only, AccessMode::Write, body, content_type)?;
         let written = in_write(pod, |w| {
+            let parent_is_new = collection_parent_missing(w, &resource, storage_root)?;
             let written = put_in(w, base, path, subject, &body, storage_root, preconditions)?;
-            finish_a_new_collection(w, &resource, written == Written::Created, on_new_collection)?;
+            finish_a_new_collection(
+                w,
+                &resource,
+                written == Written::Created,
+                parent_is_new,
+                on_new_collection,
+            )?;
             Ok(written)
         });
         release_refused_bytes(pod, &body, &written);
@@ -958,32 +975,74 @@ fn release_refused_bytes<T>(pod: &Pod, body: &Body, written: &Result<T, LdpError
     });
 }
 
+/// A container this write created that the pod's guard calls a
+/// `Collection` (stage 4c, H0), as [`OnNewCollection`] is told of it.
+#[derive(Debug, Clone, Copy)]
+pub struct NewCollection<'a> {
+    /// The new container's IRI.
+    pub container: &'a str,
+    /// Whether this same write also created the container that holds it
+    /// (made on the way, because it was missing), so a caller can tell a
+    /// parent it made from one the member already had, or deleted the
+    /// grants of.
+    pub parent_is_new: bool,
+}
+
 /// What a caller adds, inside the request's own write, when the request
 /// creates a container the pod's guard calls a `Collection` (stage 4c, H0):
-/// the pod route's collection ACL. Called with the write and the new
-/// container's IRI, after `put_in`, `append_in` or `patch_in` and before the
-/// commit, so a refusal rolls the container back with it. `brolly-solid`
+/// the pod route's collection ACL. Called with the write and the
+/// [`NewCollection`], after `put_in`, `append_in` or `patch_in` and before
+/// the commit, so a refusal rolls the container back with it. `brolly-solid`
 /// knows no protocol, so what goes in is the caller's.
-pub type OnNewCollection<'a> = &'a dyn Fn(&mut PodWrite<'_>, &str) -> Result<(), StoreError>;
+///
+/// A collection is only ever the addressed target (or a POST's member): the
+/// guard keeps every non-auxiliary descendant of a `Collection` from being
+/// `Open` or `Collection` (`brolly_store::reserved::ReservedSpace`), so one
+/// is never made on the way to a deeper target; that target is refused
+/// before anything is written, and an auxiliary makes no parents.
+pub type OnNewCollection<'a> =
+    &'a dyn Fn(&mut PodWrite<'_>, &NewCollection<'_>) -> Result<(), StoreError>;
 
 /// No hook: for every caller that isn't the pod route.
-pub fn nothing_more(_: &mut PodWrite<'_>, _: &str) -> Result<(), StoreError> {
+pub fn nothing_more(_: &mut PodWrite<'_>, _: &NewCollection<'_>) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Whether `resource`'s parent is missing, read inside the write before it
+/// lands, and only when the guard calls `resource` a `Collection` (with no
+/// guard nothing is, and nothing is read). [`finish_a_new_collection`]
+/// passes it on as [`NewCollection::parent_is_new`].
+fn collection_parent_missing(
+    w: &PodWrite<'_>,
+    resource: &str,
+    storage_root: &str,
+) -> Result<bool, StoreError> {
+    if w.classify(resource)? != Class::Collection {
+        return Ok(false);
+    }
+    match storage::parent_container(resource, storage_root) {
+        Some(parent) => Ok(w.meta(&parent)?.is_none()),
+        None => Ok(false),
+    }
+}
+
 /// Run `on_new_collection` when this write created `resource` and the guard
-/// calls it a `Collection`. A collection is only ever the addressed target:
-/// one made on the way to a deeper target would contain a record, and that
-/// target is `Reserved`, refused before anything is written; an auxiliary
-/// makes no parents.
+/// calls it a `Collection`.
 fn finish_a_new_collection(
     w: &mut PodWrite<'_>,
     resource: &str,
     created: bool,
+    parent_is_new: bool,
     on_new_collection: OnNewCollection<'_>,
 ) -> Result<(), StoreError> {
     if created && w.classify(resource)? == Class::Collection {
-        on_new_collection(w, resource)?;
+        on_new_collection(
+            w,
+            &NewCollection {
+                container: resource,
+                parent_is_new,
+            },
+        )?;
     }
     Ok(())
 }
@@ -1319,9 +1378,9 @@ pub struct Minted {
 ///
 /// `on_new_collection` runs in the same write when the request creates a
 /// `Collection` ([`OnNewCollection`]).
-// Two over `clippy.toml`'s threshold. `append` keeps the old eight for every
-// caller that isn't HTTP; folding the request into a struct is 5b's
-// HTTP-surface work.
+// Twelve, four over `clippy.toml`'s threshold of eight. `append` keeps ten
+// for every caller that isn't HTTP; folding the request into a struct is
+// 5b's HTTP-surface work.
 #[allow(clippy::too_many_arguments)]
 pub fn append_if(
     pod: &Pod,
@@ -1366,8 +1425,10 @@ pub fn append_if(
                 format: ReadFormat::Turtle,
             }
         };
-        // A POST always creates its member.
+        // A POST always creates its member, and its parent is the container
+        // posted to.
         let written = in_write(pod, |w| {
+            let parent_is_new = w.meta(&format!("{base}{path}"))?.is_none();
             let minted = append_in(
                 w,
                 base,
@@ -1379,7 +1440,7 @@ pub fn append_if(
                 slug,
                 requested,
             )?;
-            finish_a_new_collection(w, &minted.member, true, on_new_collection)?;
+            finish_a_new_collection(w, &minted.member, true, parent_is_new, on_new_collection)?;
             Ok(minted)
         });
         release_refused_bytes(pod, &body, &written);
@@ -1392,6 +1453,7 @@ pub fn append_if(
 }
 
 /// [`append_if`] with no preconditions.
+// Ten, two over `clippy.toml`'s threshold of eight.
 #[allow(clippy::too_many_arguments)]
 pub fn append(
     pod: &Pod,
@@ -1433,7 +1495,7 @@ pub fn append(
 /// written, against this transaction's view of the target, so no other write
 /// can land between the check and this one. Pass `Preconditions::NONE` when not
 /// answering an HTTP request.
-// One over `clippy.toml`'s threshold, like `append_if` above it.
+// Nine, one over `clippy.toml`'s threshold of eight.
 #[allow(clippy::too_many_arguments)]
 pub fn append_in(
     w: &mut PodWrite<'_>,
@@ -1472,7 +1534,7 @@ pub fn append_in(
     // The member's name: the sanitized slug, disambiguated against what
     // already exists (H1), or a UUID when the client asked for none.
     let member = match slug {
-        Some(slug) => disambiguate(&*w, &target, &slug, requested)?,
+        Some(slug) => disambiguate(w, &target, &slug, requested)?,
         None => match requested {
             RequestedKind::Container => format!("{target}{}/", uuid::Uuid::new_v4()),
             RequestedKind::Auto => format!("{target}{}", uuid::Uuid::new_v4()),
@@ -1594,8 +1656,13 @@ fn encode_segment(slug: &str) -> String {
 /// extension (spec 5c, H1), the disambiguation CSS implements and
 /// `solid-client` depends on. A 409 would make the common
 /// create-with-preferred-name flow a retry loop.
+///
+/// Except in a reserved space (stage 4c, H0): a `-N` name is taken only where
+/// the guard calls it `Open`. Anywhere else it would be another place (`c-1`
+/// beside the collection `c` is another collection), so a taken name there
+/// is [`LdpError::NameTaken`].
 fn disambiguate(
-    r: &impl PodRead,
+    w: &PodWrite<'_>,
     container: &str,
     slug: &str,
     requested: RequestedKind,
@@ -1615,7 +1682,22 @@ fn disambiguate(
             RequestedKind::Container => format!("{container}{name}/"),
             RequestedKind::Auto => format!("{container}{name}"),
         };
-        if r.meta(&member)?.is_none() {
+        // Stage 4c, H0: another name is only taken where it is ordinary
+        // storage. In a reserved space it would be another place (`c-1`
+        // beside the collection `c` is another collection), so the taken
+        // name is refused instead.
+        if n > 0 && w.classify(&member)? != Class::Open {
+            let taken = match requested {
+                RequestedKind::Container => format!("{container}{slug}/"),
+                RequestedKind::Auto => format!("{container}{slug}"),
+            };
+            // A stray at a malformed position is no place to begin with.
+            return Err(match w.classify(&taken)? {
+                Class::Malformed => LdpError::Malformed(taken),
+                Class::Open | Class::Collection | Class::Reserved => LdpError::NameTaken(taken),
+            });
+        }
+        if w.meta(&member)?.is_none() {
             return Ok(member);
         }
     }
@@ -1744,10 +1826,17 @@ pub fn patch_if(
     on_new_collection: OnNewCollection<'_>,
 ) -> Result<Written, PatchError> {
     // A PATCH can create a container too (spec 5c, H4).
+    let resource = format!("{base}{path}");
     in_write(pod, |w| {
+        let parent_is_new = collection_parent_missing(w, &resource, storage_root)?;
         let written = patch_in(w, base, path, subject, body, storage_root, preconditions)?;
-        let resource = format!("{base}{path}");
-        finish_a_new_collection(w, &resource, written == Written::Created, on_new_collection)?;
+        finish_a_new_collection(
+            w,
+            &resource,
+            written == Written::Created,
+            parent_is_new,
+            on_new_collection,
+        )?;
         Ok(written)
     })
 }

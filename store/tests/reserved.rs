@@ -1,7 +1,8 @@
 //! The reserved-space guard (stage 4c, H0), with a guard of the store's own
 //! making: `{root}ns/` is the namespace, `ns/c…/` its collections, and
-//! `ns/c…/{name}` their records. Anything else under `ns/` is malformed,
-//! except auxiliaries, which stay the member's.
+//! `ns/c…/{name}` their records. Anything else under `ns/` is malformed. An
+//! auxiliary is judged by the place it governs: of a malformed place it is
+//! malformed too, and of any other it is the member's.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
@@ -25,16 +26,30 @@ impl ReservedSpace for Shaped {
         else {
             return Class::Open;
         };
-        if rest.is_empty() || rest.ends_with(".acl") || rest.ends_with(".meta") {
-            return Class::Open;
+        match rest
+            .strip_suffix(".acl")
+            .or_else(|| rest.strip_suffix(".meta"))
+        {
+            Some(governed) => match place(governed) {
+                Class::Malformed => Class::Malformed,
+                Class::Open | Class::Collection | Class::Reserved => Class::Open,
+            },
+            None => place(rest),
         }
-        match rest.split_once('/') {
-            Some((collection, "")) if collection.starts_with('c') => Class::Collection,
-            Some((collection, name)) if collection.starts_with('c') && !name.contains('/') => {
-                Class::Reserved
-            }
-            _ => Class::Malformed,
+    }
+}
+
+/// A non-auxiliary path under `ns/`, given relative to it.
+fn place(rest: &str) -> Class {
+    if rest.is_empty() {
+        return Class::Open;
+    }
+    match rest.split_once('/') {
+        Some((collection, "")) if collection.starts_with('c') => Class::Collection,
+        Some((collection, name)) if collection.starts_with('c') && !name.contains('/') => {
+            Class::Reserved
         }
+        _ => Class::Malformed,
     }
 }
 
@@ -105,7 +120,7 @@ fn put_and_append_refuse_reserved_and_malformed_positions_and_record_nothing() {
 }
 
 #[test]
-fn the_namespace_its_collections_and_every_auxiliary_stay_open() {
+fn the_namespace_its_collections_and_their_auxiliaries_stay_open() {
     let (_dir, _stores, pod) = pod();
     for (path, class) in [
         ("notes/x", Class::Open),
@@ -289,6 +304,22 @@ fn a_layout_1_pod_upgrades_under_a_guard() {
 /// collection itself is a record, `.acl` and `.meta` included.
 struct Careless;
 
+/// A guard that calls everything under `ns/` a collection, auxiliaries
+/// included.
+struct Collecting;
+
+impl ReservedSpace for Collecting {
+    fn classify(&self, root: &str, resource: &str) -> Class {
+        match resource
+            .strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix("ns/"))
+        {
+            Some(_) => Class::Collection,
+            None => Class::Open,
+        }
+    }
+}
+
 impl ReservedSpace for Careless {
     fn classify(&self, root: &str, resource: &str) -> Class {
         match resource
@@ -302,8 +333,10 @@ impl ReservedSpace for Careless {
     }
 }
 
+/// The store never reads an auxiliary as a record's position: a guard's
+/// `Reserved` for one is `Open`, so the member's grants stay theirs.
 #[test]
-fn auxiliaries_stay_the_members_whatever_the_guard_says() {
+fn a_reserved_answer_for_an_auxiliary_reads_as_open() {
     let dir = tempfile::tempdir().unwrap();
     let stores = StoreManager::open(dir.path(), 4, 60)
         .unwrap()
@@ -321,14 +354,50 @@ fn auxiliaries_stay_the_members_whatever_the_guard_says() {
     assert_eq!(pod.classify(&iri("ns/c1/r")).unwrap(), Class::Reserved);
 }
 
+/// Nor as a collection: an auxiliary is no container.
 #[test]
-fn an_auxiliary_under_a_malformed_position_is_open() {
-    let (_dir, _stores, pod) = pod();
+fn a_collection_answer_for_an_auxiliary_reads_as_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = StoreManager::open(dir.path(), 4, 60)
+        .unwrap()
+        .with_reserved(Arc::new(Collecting));
+    let pod = stores.pod(Uuid::new_v4()).unwrap();
+    pod.write(|w| w.create_root(ROOT)).unwrap();
+    assert_eq!(pod.classify(&iri("ns/c1/")).unwrap(), Class::Collection);
+    for path in ["ns/c1/.acl", "ns/c1/r.meta"] {
+        assert_eq!(pod.classify(&iri(path)).unwrap(), Class::Open, "{path}");
+    }
+}
+
+/// An auxiliary of no place is no place either: `put` and `append` refuse
+/// it, naming it, and one written before the guard can still be removed.
+#[test]
+fn an_auxiliary_of_a_malformed_position_is_malformed_and_still_removable() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = Uuid::new_v4();
     let acl = iri("ns/c1/a/b.acl");
-    assert_eq!(pod.classify(&acl).unwrap(), Class::Open);
-    pod.write(|w| w.put(&acl, Content::Auxiliary(&[])).map(|_| ()))
+    {
+        let bare = StoreManager::open(dir.path(), 4, 60).unwrap();
+        let pod = bare.pod(user).unwrap();
+        pod.write(|w| {
+            w.create_root(ROOT)?;
+            w.put(&acl, Content::Auxiliary(&[]))
+        })
         .unwrap();
-    assert!(exists(&pod, &acl));
+    } // closed: RocksDB admits one open
+    let stores = guarded(dir.path());
+    let pod = stores.pod(user).unwrap();
+    assert_eq!(pod.classify(&acl).unwrap(), Class::Malformed);
+    match pod.write(|w| w.put(&acl, Content::Auxiliary(&[])).map(|_| ())) {
+        Err(StoreError::Malformed(named)) => assert_eq!(named, acl),
+        other => panic!("put: {other:?}"),
+    }
+    match pod.write(|w| w.append(&acl, &[]).map(|_| ())) {
+        Err(StoreError::Malformed(named)) => assert_eq!(named, acl),
+        other => panic!("append: {other:?}"),
+    }
+    assert!(pod.write(|w| w.remove(&acl)).unwrap(), "removable");
+    assert!(!exists(&pod, &acl));
 }
 
 #[test]

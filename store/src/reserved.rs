@@ -32,14 +32,23 @@ pub enum Class {
 
 /// A protocol's reserved space, as the store enforces it.
 ///
-/// Two rules a guard can rely on, and one it must keep:
+/// Two rules a guard can rely on, and two it must keep:
 ///
 /// - the store asks only about resources under the storage root;
-/// - an auxiliary (`.acl`, `.meta`) is always [`Class::Open`], whatever the
-///   guard answers, so a guard needn't special-case them;
+/// - an auxiliary (`.acl`, `.meta`) is never [`Class::Reserved`] or
+///   [`Class::Collection`] to the store: either answer reads as
+///   [`Class::Open`], so no guard can make one a record. A guard may answer
+///   [`Class::Malformed`] for an auxiliary of no place in its space, and the
+///   store then refuses `put` and `append` of it but allows `remove`, as for
+///   any malformed position;
 /// - every ancestor of an `Open` or `Collection` position must itself be
 ///   `Open` or `Collection`: `put` and `append` create missing intermediate
-///   containers without asking the guard about them.
+///   containers without asking the guard about them;
+/// - no descendant of a `Collection` but an auxiliary is `Open` or
+///   `Collection` (its members are records, and anything deeper is
+///   malformed): a caller that finishes a new collection in the same write
+///   relies on a collection being made only as the addressed target, never
+///   on the way to another.
 pub trait ReservedSpace: Send + Sync {
     /// Classify `resource`, an IRI under the storage root `root` (which ends
     /// in `/`).

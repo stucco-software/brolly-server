@@ -330,8 +330,9 @@ impl Pod {
     }
 
     /// What the guard says about `resource` (stage 4c, H0). `Open` with no
-    /// guard, with no storage root, outside the root (the guard is asked only
-    /// about resources under it), and for an auxiliary.
+    /// guard, with no storage root, and outside the root (the guard is asked
+    /// only about resources under it). An auxiliary is `Open` or `Malformed`,
+    /// never `Reserved` or `Collection` (see [`ReservedSpace`]).
     pub fn classify(&self, resource: &str) -> Result<Class, StoreError> {
         classify_in(&self.read_store(), self.reserved.as_deref(), resource)
     }
@@ -1011,9 +1012,10 @@ impl PodWrite<'_> {
 
     /// What the guard says about `resource` (stage 4c, H0), as
     /// [`Pod::classify`] does but against this write's own view: `Open` with
-    /// no guard, with no storage root, outside the root, and for an
-    /// auxiliary. For a caller that adds to a write what the guard's class
-    /// calls for, in the same transaction (the pod route's collection ACL).
+    /// no guard, with no storage root, and outside the root; an auxiliary is
+    /// `Open` or `Malformed`. For a caller that adds to a write what the
+    /// guard's class calls for, in the same transaction (the pod route's
+    /// collection ACL).
     pub fn classify(&self, resource: &str) -> Result<Class, StoreError> {
         classify_in(self, self.reserved, resource)
     }
@@ -1222,8 +1224,9 @@ fn under_root(root: Option<String>, resource: &str) -> Result<String, StoreError
 }
 
 /// What `guard` says about `resource` as `reader` sees the pod (stage 4c,
-/// H0): `Open` with no guard, with no storage root, and outside the root.
-/// [`Pod::classify`] and [`PodWrite::classify`] both answer from here.
+/// H0): `Open` with no guard, with no storage root, and outside the root;
+/// otherwise [`guard_class`]'s answer. [`Pod::classify`] and
+/// [`PodWrite::classify`] both answer from here.
 fn classify_in(
     reader: &impl PodRead,
     guard: Option<&dyn ReservedSpace>,
@@ -1242,13 +1245,18 @@ fn classify_in(
 }
 
 /// What `guard` says about `resource` under `root`, except that an auxiliary
-/// (`.acl`, `.meta`) is always `Open`: it stays the member's whatever the
-/// guard says (stage 4c, H0), so no guard has to remember it.
+/// (`.acl`, `.meta`) is never a record's position or a collection (stage
+/// 4c, H0): the guard's `Malformed` for one (an auxiliary of no place) stands,
+/// and any other answer reads as `Open`, so the member's grants and
+/// descriptions stay theirs and no guard can make one a record.
 fn guard_class(guard: &dyn ReservedSpace, root: &str, resource: &str) -> Class {
-    if is_auxiliary(resource) {
-        Class::Open
-    } else {
-        guard.classify(root, resource)
+    let class = guard.classify(root, resource);
+    if !is_auxiliary(resource) {
+        return class;
+    }
+    match class {
+        Class::Malformed => Class::Malformed,
+        Class::Open | Class::Collection | Class::Reserved => Class::Open,
     }
 }
 
@@ -1329,7 +1337,10 @@ const MODIFIED_FORMAT: Format = time::macros::format_description!(
     "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
 );
 
-fn now_ms() -> i64 {
+/// Milliseconds since the epoch on the clock that stamps `modified`. Public
+/// so whatever compares with a `modified` (the ATProto cutover, stage 4c
+/// H10) reads the same clock.
+pub fn now_ms() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 

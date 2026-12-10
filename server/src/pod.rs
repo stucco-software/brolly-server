@@ -23,7 +23,7 @@ use brolly_solid::patch;
 use brolly_solid::storage;
 use brolly_solid::storage_description;
 use brolly_store::StoreError;
-use brolly_store::resources::{Content, Kind, Pod, PodRead, PodWrite};
+use brolly_store::resources::{Kind, Pod, PodWrite};
 use std::sync::Arc;
 use url::Url;
 
@@ -827,35 +827,39 @@ fn malformed(resource: &str) -> String {
     )
 }
 
+/// Stage 4c, H0's refusal of a POST whose `Slug` names a place in the
+/// namespace that exists, naming its path.
+fn name_taken(member: &str) -> String {
+    let path = Url::parse(member).map_or_else(|_| member.to_string(), |url| url.path().to_string());
+    format!("{path} already exists; a POST here makes the place its Slug names, or nothing")
+}
+
 /// What a collection a Solid client makes under `/~/at/` gets (stage 4c,
 /// H0), as an ATProto write's new collection does: the collection ACL, if
-/// the container has none, and `/~/at/.acl`, if the namespace has none. An
-/// ACL that exists is never rewritten.
+/// the container has none, and `/~/at/.acl` if this same write made `/~/at/`
+/// (spec step 6). An older `/~/at/` with no ACL is the member's choice, and
+/// an ACL that exists is never rewritten (`layout::finish_new_collection`).
 ///
 /// The LDP write's [`ldp::OnNewCollection`] hook, so it lands in the same
 /// write as the container: a failure refuses the request and takes the
 /// container back with it, and no collection is ever left without its ACL.
 /// `brolly-solid` knows no protocol, so the ATProto ACLs come from here.
-/// With no guard installed no container is a `Collection` and this never
-/// runs.
+/// Under `AtLayout` a collection's parent is always `/~/at/`, so
+/// `parent_is_new` says whether the namespace is. With no guard installed no
+/// container is a `Collection` and this never runs.
 fn give_a_new_collection_its_acl(
     w: &mut PodWrite<'_>,
-    container: &str,
+    new: &ldp::NewCollection<'_>,
     storage_root: &str,
     webid: &str,
 ) -> Result<(), StoreError> {
-    let acl = format!("{container}.acl");
-    if w.meta(&acl)?.is_none() {
-        let grants = brolly_atproto::ingest::collection_acl(container, webid);
-        w.put(&acl, Content::Auxiliary(&grants))?;
-    }
-    let at = brolly_atproto::layout::at_container(storage_root);
-    let at_acl = format!("{at}.acl");
-    if w.meta(&at_acl)?.is_none() {
-        let grants = brolly_atproto::layout::at_acl(&at, webid);
-        w.put(&at_acl, Content::Auxiliary(&grants))?;
-    }
-    Ok(())
+    brolly_atproto::layout::finish_new_collection(
+        w,
+        storage_root,
+        new.container,
+        webid,
+        new.parent_is_new,
+    )
 }
 
 /// Turn a refusal from `ldp` into a response.
@@ -960,6 +964,9 @@ pub(crate) fn ldp_error(error: LdpError, authenticated: bool, apex: &str) -> Res
         LdpError::Malformed(resource) => {
             (StatusCode::UNPROCESSABLE_ENTITY, malformed(&resource)).into_response()
         }
+        // A Slug naming a place in the namespace that exists: another name
+        // would be another place, so the 409 names the one that is taken.
+        LdpError::NameTaken(member) => (StatusCode::CONFLICT, name_taken(&member)).into_response(),
         LdpError::Store(e) => {
             tracing::error!(error = %e, "ldp storage failure");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -1658,8 +1665,8 @@ pub async fn put(
     let Some(content_type) = content_type(&headers, &body, true) else {
         return missing_content_type();
     };
-    let finish = |w: &mut PodWrite<'_>, container: &str| {
-        give_a_new_collection_its_acl(w, container, &request.storage_root, &request.webid)
+    let finish = |w: &mut PodWrite<'_>, new: &ldp::NewCollection<'_>| {
+        give_a_new_collection_its_acl(w, new, &request.storage_root, &request.webid)
     };
 
     match ldp::put_if(
@@ -1745,8 +1752,8 @@ pub async fn post(
     } else {
         ldp::RequestedKind::Auto
     };
-    let finish = |w: &mut PodWrite<'_>, container: &str| {
-        give_a_new_collection_its_acl(w, container, &request.storage_root, &request.webid)
+    let finish = |w: &mut PodWrite<'_>, new: &ldp::NewCollection<'_>| {
+        give_a_new_collection_its_acl(w, new, &request.storage_root, &request.webid)
     };
 
     match ldp::append_if(
@@ -1821,8 +1828,8 @@ pub async fn patch(
         Err(response) => return response,
     };
 
-    let finish = |w: &mut PodWrite<'_>, container: &str| {
-        give_a_new_collection_its_acl(w, container, &request.storage_root, &request.webid)
+    let finish = |w: &mut PodWrite<'_>, new: &ldp::NewCollection<'_>| {
+        give_a_new_collection_its_acl(w, new, &request.storage_root, &request.webid)
     };
 
     // WAC, the preconditions, the patch and the write, in one transaction.
@@ -2171,6 +2178,7 @@ pub async fn storage_description(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brolly_store::resources::{Content, PodRead};
 
     /// The `WWW-Authenticate` on the response `refused` produces.
     fn challenge_of(refused: Refused, apex: &str) -> String {
@@ -2244,46 +2252,140 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_new_collections_acls_are_written_once_beside_it() {
+    const ALICE_ROOT: &str = "https://alice.brolly.test/~/";
+    const ALICE: &str = "https://alice.brolly.test/profile#me";
+
+    /// A guarded pod with a storage root.
+    fn guarded_pod() -> (tempfile::TempDir, brolly_store::StoreManager, Arc<Pod>) {
         let dir = tempfile::tempdir().unwrap();
-        let stores = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+        let stores = brolly_store::StoreManager::open(dir.path(), 4, 60)
+            .unwrap()
+            .with_reserved(Arc::new(brolly_atproto::layout::AtLayout));
         let pod = stores.pod(uuid::Uuid::new_v4()).unwrap();
-        let root = "https://alice.brolly.test/~/";
-        let webid = "https://alice.brolly.test/profile#me";
-        let container = format!("{root}at/com.example.thing/");
+        pod.write(|w| w.create_root(ALICE_ROOT)).unwrap();
+        (dir, stores, pod)
+    }
+
+    fn graph_of(pod: &Pod, graph: &str) -> std::collections::BTreeSet<String> {
+        let name = oxigraph::model::NamedNodeRef::new_unchecked(graph);
+        pod.read_store()
+            .quads_for_pattern(
+                None,
+                None,
+                None,
+                Some(oxigraph::model::GraphNameRef::NamedNode(name)),
+            )
+            .map(|q| q.unwrap().to_string())
+            .collect()
+    }
+
+    fn version(pod: &Pod, resource: &str) -> Option<String> {
+        pod.read_store()
+            .meta(resource)
+            .unwrap()
+            .map(|meta| meta.version)
+    }
+
+    /// The pod route's hook, as `put` binds it.
+    fn new_collection(
+        w: &mut PodWrite<'_>,
+        container: &str,
+        parent_is_new: bool,
+    ) -> Result<(), StoreError> {
+        give_a_new_collection_its_acl(
+            w,
+            &ldp::NewCollection {
+                container,
+                parent_is_new,
+            },
+            ALICE_ROOT,
+            ALICE,
+        )
+    }
+
+    #[test]
+    fn a_new_collections_acl_is_the_owners_and_is_written_once() {
+        let (_dir, _stores, pod) = guarded_pod();
+        let container = format!("{ALICE_ROOT}at/com.example.thing/");
+        let acl = format!("{container}.acl");
         pod.write(|w| {
-            w.create_root(root)?;
-            give_a_new_collection_its_acl(w, &container, root, webid)
+            w.put(&container, Content::Container(&[]))?;
+            new_collection(w, &container, true)
         })
         .unwrap();
-        let read = pod.read_store();
-        let first = read
-            .meta(&format!("{container}.acl"))
-            .unwrap()
-            .unwrap()
-            .version;
-        let namespace = read
-            .meta(&format!("{root}at/.acl"))
-            .unwrap()
-            .unwrap()
-            .version;
-        pod.write(|w| give_a_new_collection_its_acl(w, &container, root, webid))
-            .unwrap();
-        let read = pod.read_store();
+        let expected = |quads: Vec<oxigraph::model::Quad>| {
+            quads
+                .iter()
+                .map(ToString::to_string)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
         assert_eq!(
-            read.meta(&format!("{container}.acl"))
-                .unwrap()
-                .unwrap()
-                .version,
-            first
+            graph_of(&pod, &acl),
+            expected(brolly_atproto::layout::collection_acl(&container, ALICE)),
+            "the owner is the pod owner's WebID"
         );
+        let at = format!("{ALICE_ROOT}at/");
         assert_eq!(
-            read.meta(&format!("{root}at/.acl"))
-                .unwrap()
-                .unwrap()
-                .version,
-            namespace
+            graph_of(&pod, &format!("{at}.acl")),
+            expected(brolly_atproto::layout::at_acl(&at, ALICE))
+        );
+        let first = version(&pod, &acl).unwrap();
+        let namespace = version(&pod, &format!("{at}.acl")).unwrap();
+        pod.write(|w| new_collection(w, &container, true)).unwrap();
+        assert_eq!(version(&pod, &acl).unwrap(), first);
+        assert_eq!(version(&pod, &format!("{at}.acl")).unwrap(), namespace);
+    }
+
+    #[test]
+    fn an_acl_the_member_wrote_first_is_kept() {
+        let (_dir, _stores, pod) = guarded_pod();
+        let container = format!("{ALICE_ROOT}at/com.example.thing/");
+        let acl = format!("{container}.acl");
+        let theirs = vec![oxigraph::model::Quad::new(
+            oxigraph::model::NamedNode::new_unchecked(format!("{acl}#mine")),
+            oxigraph::model::NamedNode::new_unchecked(format!("{}agent", vocab::ACL)),
+            oxigraph::model::NamedNode::new_unchecked("https://bob.example/profile#me"),
+            oxigraph::model::NamedNode::new_unchecked(acl.as_str()),
+        )];
+        pod.write(|w| {
+            w.put(&container, Content::Container(&[]))?;
+            w.put(&acl, Content::Auxiliary(&theirs))?;
+            Ok(())
+        })
+        .unwrap();
+        let before = (version(&pod, &acl), graph_of(&pod, &acl));
+        pod.write(|w| new_collection(w, &container, false)).unwrap();
+        assert_eq!((version(&pod, &acl), graph_of(&pod, &acl)), before);
+    }
+
+    #[test]
+    fn the_namespace_acl_is_written_only_with_a_new_namespace() {
+        let (_dir, _stores, pod) = guarded_pod();
+        let at = format!("{ALICE_ROOT}at/");
+        let container = format!("{at}com.example.thing/");
+        // `/~/at/` was the member's before this write, and has no ACL:
+        // their choice, kept.
+        pod.write(|w| {
+            w.put(&container, Content::Container(&[]))?;
+            new_collection(w, &container, false)
+        })
+        .unwrap();
+        assert!(version(&pod, &format!("{container}.acl")).is_some());
+        assert!(version(&pod, &format!("{at}.acl")).is_none());
+    }
+
+    #[test]
+    fn a_taken_name_in_the_namespace_is_a_409_naming_it() {
+        let response = ldp_error(
+            LdpError::NameTaken("https://alice.brolly.test/~/at/com.example.thing/".into()),
+            true,
+            "https://brolly.test",
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_text(response),
+            "/~/at/com.example.thing/ already exists; a POST here makes the place its \
+             Slug names, or nothing"
         );
     }
 

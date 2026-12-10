@@ -221,7 +221,11 @@ pass catches it up (H10). Rollout step 7 waits until none is left.
 answers:
 
 - **`Open`:** ordinary storage. This covers everything outside `/~/at/`,
-  plus `/~/at/` itself and every `.acl`/`.meta` under `/~/at/`.
+  plus `/~/at/` itself and every `.acl`/`.meta` of `/~/at/`, a collection
+  or a record position (an auxiliary of anything else under `/~/at/` is
+  `Malformed`). _Amended 2026-12-10 (plan (a), Task 3.2's review): the
+  store never reads an auxiliary as `Reserved` or `Collection`, and keeps
+  the guard's `Malformed` for one, so `remove` still takes it._
 - **`Collection`:** a collection container, `/~/at/{NSID}/`. Ordinary LDP
   for the container itself, but a POST to it is a record create, and
   creating it writes its ACL (H0). Naming the case here saves the pod

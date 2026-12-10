@@ -7,11 +7,11 @@
 //! orphan.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use brolly_identity::{Scope, Subject, Via};
 use brolly_solid::conditional::Preconditions;
-use brolly_solid::ldp::{self, LdpError, PatchBody, RequestedKind};
+use brolly_solid::ldp::{self, LdpError, NewCollection, PatchBody, RequestedKind};
 use brolly_solid::patch::PatchError;
 use brolly_store::reserved::{Class, ReservedSpace};
 use brolly_store::resources::{Content, Pod, PodRead, PodWrite};
@@ -36,16 +36,31 @@ impl ReservedSpace for Shaped {
         else {
             return Class::Open;
         };
-        if rest.is_empty() || rest.ends_with(".acl") || rest.ends_with(".meta") {
-            return Class::Open;
+        // An auxiliary is judged by the place it governs.
+        match rest
+            .strip_suffix(".acl")
+            .or_else(|| rest.strip_suffix(".meta"))
+        {
+            Some(governed) => match place(governed) {
+                Class::Malformed => Class::Malformed,
+                Class::Open | Class::Collection | Class::Reserved => Class::Open,
+            },
+            None => place(rest),
         }
-        match rest.split_once('/') {
-            Some((collection, "")) if collection.starts_with('c') => Class::Collection,
-            Some((collection, name)) if collection.starts_with('c') && !name.contains('/') => {
-                Class::Reserved
-            }
-            _ => Class::Malformed,
+    }
+}
+
+/// A non-auxiliary path under `ns/`, given relative to it.
+fn place(rest: &str) -> Class {
+    if rest.is_empty() {
+        return Class::Open;
+    }
+    match rest.split_once('/') {
+        Some((collection, "")) if collection.starts_with('c') => Class::Collection,
+        Some((collection, name)) if collection.starts_with('c') && !name.contains('/') => {
+            Class::Reserved
         }
+        _ => Class::Malformed,
     }
 }
 
@@ -66,7 +81,8 @@ struct Fixture {
     _dir: tempfile::TempDir,
 }
 
-/// A guarded pod whose root ACL grants Alice read and write everywhere.
+/// A guarded pod whose root ACL grants Alice read, write and control
+/// everywhere.
 fn fixture_in(dir: tempfile::TempDir, user: Uuid) -> Fixture {
     let stores = StoreManager::open(dir.path(), 4, 60)
         .unwrap()
@@ -84,6 +100,7 @@ fn fixture_in(dir: tempfile::TempDir, user: Uuid) -> Fixture {
                 t(&g, &a, &format!("{ACL}accessTo"), ROOT),
                 t(&g, &a, &format!("{ACL}mode"), &format!("{ACL}Read")),
                 t(&g, &a, &format!("{ACL}mode"), &format!("{ACL}Write")),
+                t(&g, &a, &format!("{ACL}mode"), &format!("{ACL}Control")),
                 t(&g, &a, &format!("{ACL}agent"), WEBID),
             ]),
         )?;
@@ -311,13 +328,13 @@ fn the_guard_refuses_a_binary_before_its_bytes_go_anywhere() {
 }
 
 /// The hook a pod route would pass: an ACL beside the new collection.
-fn an_acl(w: &mut PodWrite<'_>, container: &str) -> Result<(), StoreError> {
-    let acl = format!("{container}.acl");
+fn an_acl(w: &mut PodWrite<'_>, new: &NewCollection<'_>) -> Result<(), StoreError> {
+    let acl = format!("{}.acl", new.container);
     let grant = t(&acl, &format!("{acl}#owner"), &format!("{ACL}agent"), WEBID);
     w.put(&acl, Content::Auxiliary(&[grant])).map(|_| ())
 }
 
-fn refusing(_: &mut PodWrite<'_>, _: &str) -> Result<(), StoreError> {
+fn refusing(_: &mut PodWrite<'_>, _: &NewCollection<'_>) -> Result<(), StoreError> {
     Err(StoreError::Invalid("the hook refused".into()))
 }
 
@@ -452,5 +469,201 @@ fn a_hook_that_fails_takes_the_new_collection_back_with_it() {
     assert!(
         !exists(&f, &format!("{ROOT}ns/")),
         "nor the namespace made on the way"
+    );
+}
+
+const SPARQL_INSERT: &str = "INSERT DATA { <> <https://example.org/p> \"x\" . }";
+
+/// An auxiliary is judged by the place it governs: beside a collection or a
+/// record's position it is the member's; beside no place, it is no place.
+#[test]
+fn an_auxiliary_of_no_place_is_malformed_and_one_of_a_place_is_the_members() {
+    let f = fixture();
+    let put = |path: &str| put(&f, path, &alice(), TURTLE, "text/turtle");
+    match put("/~/ns/x.acl") {
+        Err(LdpError::Malformed(named)) => assert_eq!(named, format!("{ROOT}ns/x.acl")),
+        other => panic!("{other:?}"),
+    }
+    put("/~/ns/c1/").unwrap();
+    for path in ["/~/ns/c1/.acl", "/~/ns/c1/r.meta"] {
+        put(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+}
+
+#[test]
+fn a_patch_to_a_malformed_position_names_it() {
+    let f = fixture();
+    let patched = ldp::patch(
+        &f.pod,
+        BASE,
+        "/~/ns/x",
+        &alice(),
+        PatchBody::SparqlUpdate(SPARQL_INSERT),
+        ROOT,
+    );
+    match patched {
+        Err(PatchError::Ldp(LdpError::Malformed(named))) => {
+            assert_eq!(named, format!("{ROOT}ns/x"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A container POSTed into a collection would sit below a record's
+/// position: no place, named.
+#[test]
+fn a_container_posted_into_a_collection_is_malformed() {
+    let f = fixture();
+    put(&f, "/~/ns/c1/", &alice(), b"", "text/turtle").unwrap();
+    let posted = ldp::append(
+        &f.pod,
+        Some(&f.blobs),
+        BASE,
+        "/~/ns/c1/",
+        &alice(),
+        b"",
+        "text/turtle",
+        ROOT,
+        Some("sub"),
+        RequestedKind::Container,
+    );
+    match posted {
+        Err(LdpError::Malformed(named)) => assert_eq!(named, format!("{ROOT}ns/c1/sub/")),
+        other => panic!("{other:?}"),
+    }
+    assert!(!exists(&f, &format!("{ROOT}ns/c1/sub/")));
+}
+
+/// A Slug that names a taken collection is refused, not renamed: `c2-1` would
+/// be another collection, not the one the client asked for.
+#[test]
+fn a_slug_naming_a_taken_collection_is_refused_not_renamed() {
+    let f = fixture();
+    let post = || {
+        ldp::append(
+            &f.pod,
+            Some(&f.blobs),
+            BASE,
+            "/~/ns/",
+            &alice(),
+            b"",
+            "text/turtle",
+            ROOT,
+            Some("c2"),
+            RequestedKind::Container,
+        )
+    };
+    assert_eq!(post().unwrap().member, format!("{ROOT}ns/c2/"));
+    match post() {
+        Err(LdpError::NameTaken(named)) => assert_eq!(named, format!("{ROOT}ns/c2/")),
+        other => panic!("{other:?}"),
+    }
+    assert!(!exists(&f, &format!("{ROOT}ns/c2-1/")));
+    // Outside the reserved space a taken name is still disambiguated.
+    for expected in ["notes/", "notes-1/"] {
+        let minted = ldp::append(
+            &f.pod,
+            Some(&f.blobs),
+            BASE,
+            "/~/",
+            &alice(),
+            b"",
+            "text/turtle",
+            ROOT,
+            Some("notes"),
+            RequestedKind::Container,
+        )
+        .unwrap();
+        assert_eq!(minted.member, format!("{ROOT}{expected}"));
+    }
+}
+
+/// The hook learns whether the same write made the collection's parent, so
+/// a caller can tell a namespace it made from one the member already had.
+#[test]
+fn the_hook_learns_whether_the_write_made_the_collections_parent() {
+    let f = fixture();
+    let seen: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    let record = |_: &mut PodWrite<'_>, new: &NewCollection<'_>| {
+        seen.lock()
+            .unwrap()
+            .push((new.container.to_string(), new.parent_is_new));
+        Ok(())
+    };
+    let none = Preconditions::NONE;
+    ldp::put_if(
+        &f.pod,
+        None,
+        BASE,
+        "/~/ns/c1/",
+        &alice(),
+        b"",
+        "text/turtle",
+        ROOT,
+        &none,
+        &record,
+    )
+    .unwrap();
+    ldp::put_if(
+        &f.pod,
+        None,
+        BASE,
+        "/~/ns/c2/",
+        &alice(),
+        b"",
+        "text/turtle",
+        ROOT,
+        &none,
+        &record,
+    )
+    .unwrap();
+    ldp::append_if(
+        &f.pod,
+        None,
+        BASE,
+        "/~/ns/",
+        &alice(),
+        b"",
+        "text/turtle",
+        ROOT,
+        &none,
+        Some("c3"),
+        RequestedKind::Container,
+        &record,
+    )
+    .unwrap();
+    ldp::patch_if(
+        &f.pod,
+        BASE,
+        "/~/ns/c4/",
+        &alice(),
+        PatchBody::SparqlUpdate(SPARQL_INSERT),
+        ROOT,
+        &none,
+        &record,
+    )
+    .unwrap();
+    let g = fixture();
+    ldp::patch_if(
+        &g.pod,
+        BASE,
+        "/~/ns/c5/",
+        &alice(),
+        PatchBody::SparqlUpdate(SPARQL_INSERT),
+        ROOT,
+        &none,
+        &record,
+    )
+    .unwrap();
+    let c = |name: &str| format!("{ROOT}ns/{name}/");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (c("c1"), true),
+            (c("c2"), false),
+            (c("c3"), false),
+            (c("c4"), false),
+            (c("c5"), true),
+        ]
     );
 }
