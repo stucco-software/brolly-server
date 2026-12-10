@@ -3994,6 +3994,7 @@ Ends with: records living at `/~/at/{NSID}/{rkey}` behind a store-level guard th
 > 11. **The relocation pass skips a member the dirty phase of the same pass already took**, so a pod that fails is attempted once a tick, not twice, and Chunk 2's `PassReport` assertions keep their meaning.
 > 12. **Not in this chunk:** the Testing line "JSON-LD gets a 415" (it is about Solid writes to records, plan (b)); and the architecture rule added here, `only_the_atproto_adapter_writes_records`, exempts `store/` and `adapters/atproto/` only, so if Chunk 4's `server/src/record_write.rs` calls `put_record` directly rather than through `brolly_atproto::ingest`, Task 4.x must add it to the rule's exemptions.
 > 13. **Relocation and genesis create `/~/at/` and its ACL even for a member with no records**, so `/~/at/` lists publicly for everyone after Rollout 3, as the spec's relocation test expects.
+> 14. **Rollout 3 makes a pre-existing private `/~/at/` list publicly.** A member who made `/~/at/` themselves before Rollout 3 and left it without an ACL (so the root's owner-only ACL governed it) gets `/~/at/.acl` from relocation, which grants the public Read on the namespace: its listing, not its contents, becomes public. The spec allows this (`/~/at/` is the ATProto namespace); an ACL they had put there is never rewritten.
 
 ### Task 3.1: The guard, installed nowhere (H0)
 

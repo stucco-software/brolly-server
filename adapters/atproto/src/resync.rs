@@ -47,12 +47,19 @@ pub struct RepoRecord {
 /// What a resync did: resources written (missing or different), left alone
 /// (already decoding to the record), removed (no record any more), and
 /// `(resource, error)` for each that could not be written or removed.
+///
+/// A relocation (stage 4c, H10) reports here too, and adds what it left
+/// where it was and logged: `kept` resources, `skipped` records, and up to
+/// `relocate::NAMED` of them by name. A resync leaves those empty.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Report {
     pub written: usize,
     pub unchanged: usize,
     pub removed: usize,
     pub failed: Vec<(String, String)>,
+    pub kept: usize,
+    pub skipped: usize,
+    pub named: Vec<String>,
 }
 
 /// Why a member was not resynced: taken down, no repo, or a fault.

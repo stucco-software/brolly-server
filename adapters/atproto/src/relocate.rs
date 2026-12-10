@@ -2,16 +2,19 @@
 //!
 //! A resync plus a move, from the current head's MST:
 //!
-//! 1. **Write** every record to `/~/at/{c}/{r}`, ACLs first, in the same
-//!    write as the first record they cover: `/~/at/.acl` if the namespace
-//!    has none; for a new collection, 4b's `{root}{c}/.acl` carried over
-//!    with every IRI under the old container rebased onto the new one, or
-//!    [`layout::collection_acl`] when there was none
-//!    ([`layout::ensure_collection`]); a record's own `.acl` and `.meta`,
-//!    carried and rebased. An ACL that exists is never rewritten (H0), a
-//!    collection container that exists keeps the ACL it has, or none (4b,
-//!    Decision E), and a collection none of whose records has a place under
-//!    `/~/at/` gets none. A record already there and decoding equal is left.
+//! 1. **Write** every record to `/~/at/{c}/{r}`, in one write with
+//!    everything that must move with it: for a new collection, its ACL (4b's
+//!    `{root}{c}/.acl` carried over with every IRI under the old container
+//!    rebased onto the new one, or [`layout::collection_acl`] when there is
+//!    none); the record's own `.acl` and `.meta`, carried and rebased; and
+//!    the clear of its old copy (step 3). `/~/at/` and its ACL come first,
+//!    if missing. An ACL that exists is never rewritten (H0), a collection
+//!    container that exists keeps the ACL it has, or none (4b, Decision E),
+//!    and a collection none of whose records has a place under `/~/at/`
+//!    gets none. A record already there and decoding equal is left. A
+//!    record with no place (a pre-4b rkey naming an auxiliary), or whose
+//!    place holds something that isn't a record, is skipped: it stays in
+//!    the repo, and its old copy stays in the pod.
 //! 2. **Remove** every record resource under `/~/at/` the MST lacks. A
 //!    resource at a record's position that is not one (no lexicon marker:
 //!    something the member put in a `/~/at/` that predates this part), and
@@ -19,30 +22,37 @@
 //! 3. **Clear the old location:** in each root child named like an NSID,
 //!    each resource carrying that NSID's lexicon marker that decodes equal
 //!    to the MST's record at that key, or was last modified more than
-//!    [`MARGIN_MS`] before the cutover. A marker-carrying resource modified
-//!    since was written by a Solid app into what is by then ordinary
-//!    storage: kept and logged. Other content stays. The container (and its
-//!    `.acl`) goes once nothing is left in it, if it was ours.
+//!    [`MARGIN_MS`] before the cutover. A copy of an MST record goes only
+//!    in the same write that puts or confirms that record under `/~/at/`.
+//!    A marker-carrying resource modified since the cutover was written by
+//!    a Solid app into what is by then ordinary storage: kept and logged.
+//!    Other content stays. The container (and its `.acl`) goes once nothing
+//!    is left in it, if it was ours and its collection landed under
+//!    `/~/at/`.
 //! 4. **Mark:** the pod head, at the head relocated from, and
 //!    `brolly:layout "at"`.
 //!
 //! Steps 1–3 are planned from one snapshot of the pod and written in chunks
 //! of at most [`CHUNK`] resources, one `Pod::write` each, never splitting
-//! what must land together. Every step is idempotent, so a relocation that stops
-//! (any failure stops it, before the mark) starts over on the next run and
+//! what must land together. Solid writes don't take the member lock, so
+//! each write re-reads what it changes: an auxiliary is carried as it is
+//! then, and an old copy (or container) is removed only if it is still as
+//! planned (the same version; still empty, its ACL unchanged), else kept and
+//! logged. Every step is idempotent, so a relocation that stops (any
+//! failure stops it, before the mark) starts over on the next run and
 //! skips what landed.
 //!
-//! The caller holds the member lock throughout (H10, *The lock*);
-//! `brolly-admin` runs with the server stopped instead.
+//! The caller holds the member lock until the relocation has finished (H10,
+//! *The lock*); `brolly-admin` runs with the server stopped instead.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use atrium_api::types::string::Nsid;
 use atrium_repo::Cid;
 use brolly_identity::db::{DbError, User};
 use brolly_identity::{routing, webid};
 use brolly_store::reserved::Class;
-use brolly_store::resources::{Content, Pod, PodRead, PodWrite};
+use brolly_store::resources::{Content, Kind, Pod, PodRead, PodWrite};
 use brolly_store::{StoreError, StoreManager, modified_ms};
 use oxigraph::model::{GraphNameRef, NamedNode, NamedNodeRef, NamedOrBlankNode, Quad, Term};
 use serde_json::Value;
@@ -63,6 +73,16 @@ pub const CHUNK: usize = 500;
 /// The cutover's margin either way, keeping the resource when in doubt.
 pub const MARGIN_MS: i64 = 60_000;
 
+/// How many kept and skipped resources [`Moved::report`] names.
+pub const NAMED: usize = 10;
+
+/// A record's position, relative to the storage root, that any guard
+/// keeping the ATProto layout reserves: relocation asks the pod's guard
+/// about it before anything else, and refuses a pod whose guard doesn't
+/// answer `Reserved` (no guard at all reads every position `Open`, which
+/// would skip every record and still clear and mark).
+const PROBE: &str = "at/app.bsky.feed.post/3kaaaaaaaaaaa";
+
 /// What a relocation did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Moved {
@@ -76,25 +96,46 @@ pub struct Moved {
     pub cleared: usize,
     /// ACLs and `.meta`s carried from the old location.
     pub carried: usize,
-    /// Resources left where they were, and logged: not records, or written
-    /// at the old location after the cutover.
+    /// Resources left where they were, and logged: not records, written at
+    /// the old location after the cutover, changed since the plan, or the
+    /// only copy of a skipped record.
     pub kept: Vec<String>,
-    /// MST records with no position under `/~/at/` (a pre-4b rkey naming an
-    /// auxiliary), left in the repo and logged.
+    /// MST records with no place under `/~/at/` (a pre-4b rkey naming an
+    /// auxiliary, or a place holding something else), left in the repo and
+    /// logged.
     pub skipped: Vec<String>,
     /// `Pod::write`s steps 1–3 took.
     pub chunks: usize,
 }
 
 impl Moved {
-    /// As a resync reports it, for `brolly-admin atproto resync`.
+    /// As a resync reports it, for `brolly-admin atproto resync`, with what
+    /// was kept and skipped counted and up to [`NAMED`] of them named.
     pub fn report(&self) -> Report {
         Report {
             written: self.written,
             unchanged: self.unchanged,
             removed: self.removed + self.cleared,
             failed: Vec::new(),
+            kept: self.kept.len(),
+            skipped: self.skipped.len(),
+            named: self
+                .kept
+                .iter()
+                .chain(&self.skipped)
+                .take(NAMED)
+                .cloned()
+                .collect(),
         }
+    }
+
+    /// Add what one chunk's write did.
+    fn absorb(&mut self, done: Moved) {
+        self.written += done.written;
+        self.removed += done.removed;
+        self.cleared += done.cleared;
+        self.carried += done.carried;
+        self.kept.extend(done.kept);
     }
 }
 
@@ -109,20 +150,26 @@ pub enum Relocated {
 /// Why a relocation stopped. Every one of these leaves no mark.
 #[derive(Debug)]
 pub enum RelocateError {
-    /// An MST record block could not be read: repo corruption.
+    /// An MST record block could not be read, or an MST key is not
+    /// `collection/rkey` (then `resource` is the raw key): repo corruption.
     Unreadable {
         resource: String,
         error: String,
     },
-    /// A record could not be encoded.
-    Encode {
-        resource: String,
-        error: String,
-    },
-    /// Chunk `chunk` (zero-based; the mark's write is the last index) failed.
+    /// Chunk `chunk` (zero-based; the mark's write is the last index) failed
+    /// at `resource` (the pod head's graph for the mark; the chunk's commit
+    /// when no step failed).
     Write {
         chunk: usize,
+        resource: String,
         error: StoreError,
+    },
+    /// The pod head is past the head being relocated to: the records would
+    /// be an older commit's. Nothing is marked (the rule
+    /// [`resync::reconcile_at`] keeps).
+    HeadAhead {
+        pod: String,
+        relocating: String,
     },
     Store(StoreError),
     Repo(RepoError),
@@ -138,8 +185,15 @@ impl std::fmt::Display for RelocateError {
             RelocateError::Unreadable { resource, error } => {
                 write!(f, "the repo's record for {resource} can't be read: {error}")
             }
-            RelocateError::Encode { resource, error } => write!(f, "{resource}: {error}"),
-            RelocateError::Write { chunk, error } => write!(f, "write {chunk}: {error}"),
+            RelocateError::Write {
+                chunk,
+                resource,
+                error,
+            } => write!(f, "write {chunk}, at {resource}: {error}"),
+            RelocateError::HeadAhead { pod, relocating } => write!(
+                f,
+                "the pod head {pod} is past the relocation's {relocating}; nothing was marked"
+            ),
             RelocateError::Store(e) => write!(f, "store: {e}"),
             RelocateError::Repo(e) => write!(f, "repo: {e}"),
             RelocateError::Db(e) => write!(f, "db: {e}"),
@@ -174,46 +228,84 @@ impl From<DbError> for RelocateError {
 enum Step {
     /// `/~/at/` and its ACL, whichever is missing
     /// ([`layout::ensure_namespace`]): `missing` of the two.
-    Namespace {
-        missing: usize,
+    Namespace { at: String, missing: usize },
+    /// A new collection's ACL, `{container}.acl`, unless one is there: 4b's
+    /// `{old}.acl` rebased if it is (still) an auxiliary, else
+    /// [`layout::ensure_collection`]'s.
+    CollectionAcl { container: String, old: String },
+    /// A record's own `.acl` or `.meta`, `from` carried to `to` (rebased from
+    /// `old` onto `new`) as it is at the write, unless `to` is there or
+    /// `from` isn't an auxiliary.
+    Carry {
+        from: String,
+        to: String,
+        old: String,
+        new: String,
     },
-    /// A new collection's default ACL ([`layout::ensure_collection`]), for a
-    /// collection container 4b left without one.
-    CollectionAcl(String),
-    /// An ACL or a `.meta` carried from the old location, unless one is
-    /// already there.
-    Auxiliary {
-        resource: String,
-        quads: Vec<Quad>,
-    },
-    Record {
-        resource: String,
-        quads: Vec<Quad>,
-    },
+    /// `records[index]` at `resource`, encoded at the write.
+    Record { resource: String, index: usize },
     /// A record under `/~/at/` the MST lacks.
     RemoveRecord(String),
-    /// An old-location copy, or an emptied old container (an `Open` path,
-    /// so plain `remove`).
-    Clear(String),
+    /// An old-location record copy, removed only if still at `version`.
+    Clear { resource: String, version: String },
+    /// An emptied old container, removed only if still empty and its ACL
+    /// still at `acl_version`.
+    ClearContainer {
+        container: String,
+        acl_version: Option<String>,
+    },
 }
 
 impl Step {
     /// How many resources the step writes, for [`CHUNK`].
     fn size(&self) -> usize {
         match self {
-            Step::Namespace { missing } => *missing,
-            Step::CollectionAcl(_)
-            | Step::Auxiliary { .. }
+            Step::Namespace { missing, .. } => *missing,
+            Step::CollectionAcl { .. }
+            | Step::Carry { .. }
             | Step::Record { .. }
             | Step::RemoveRecord(_)
-            | Step::Clear(_) => 1,
+            | Step::Clear { .. }
+            | Step::ClearContainer { .. } => 1,
         }
     }
+
+    /// The resource the step writes, to name a failure.
+    fn resource(&self) -> String {
+        match self {
+            Step::Namespace { at, .. } => at.clone(),
+            Step::CollectionAcl { container, .. } => format!("{container}.acl"),
+            Step::Carry { to, .. } => to.clone(),
+            Step::Record { resource, .. }
+            | Step::RemoveRecord(resource)
+            | Step::Clear { resource, .. } => resource.clone(),
+            Step::ClearContainer { container, .. } => container.clone(),
+        }
+    }
+}
+
+/// What every step's write needs besides the step.
+struct Context<'a> {
+    root: &'a str,
+    webid: &'a str,
+    records: &'a [RepoRecord],
+}
+
+/// How the mark's write ended.
+enum Mark {
+    Written,
+    Already,
+    Ahead(String),
 }
 
 /// Relocate `pod` to the head `head`, whose MST holds `records` (H10).
 /// Synchronous: callers on the runtime use [`run`], which runs it in
 /// `spawn_blocking`.
+///
+/// The caller holds the member lock until this returns, so no record write
+/// moves the head while the records are moved. Refuses a pod with no
+/// ATProto guard (`StoreError::NoGuard`) and a pod head past `head`
+/// ([`RelocateError::HeadAhead`]), both before writing anything.
 pub fn relocate(
     pod: &Pod,
     root: &str,
@@ -222,32 +314,73 @@ pub fn relocate(
     head: &Current,
     cutover_ms: i64,
 ) -> Result<Relocated, RelocateError> {
-    if pod.read(|r| head::relocated(r))? {
+    if pod.classify(&format!("{root}{PROBE}"))? != Class::Reserved {
+        return Err(RelocateError::Store(StoreError::NoGuard));
+    }
+    let (marked, pod_head) = pod.read(|r| Ok((head::relocated(r)?, head::read(r)?)))?;
+    if marked {
         return Ok(Relocated::AlreadyMarked);
+    }
+    if let Some(ahead) = pod_head.filter(|p| p.rev.as_str() > head.rev.as_str()) {
+        return Err(RelocateError::HeadAhead {
+            pod: ahead.rev.as_str().to_string(),
+            relocating: head.rev.as_str().to_string(),
+        });
     }
     let (units, mut moved) = pod.read(|read| Ok(plan(pod, read, root, records, cutover_ms)))??;
     let chunks = chunked(units);
     moved.chunks = chunks.len();
+    let context = Context {
+        root,
+        webid,
+        records,
+    };
     for (index, chunk) in chunks.iter().enumerate() {
+        let mut done = Moved::default();
+        let mut failed = None;
         pod.write(|w| {
-            chunk
-                .iter()
-                .try_for_each(|step| apply(w, root, webid, step))
+            for step in chunk {
+                if let Err(error) = apply(w, &context, step, &mut done) {
+                    failed = Some(step.resource());
+                    return Err(error);
+                }
+            }
+            Ok(())
         })
         .map_err(|error| RelocateError::Write {
             chunk: index,
+            resource: failed
+                .take()
+                .unwrap_or_else(|| format!("chunk {index}'s commit")),
             error,
         })?;
+        moved.absorb(done);
     }
-    pod.write(|w| {
-        head::write(w, &head.root, &head.rev)?;
-        head::mark_relocated(w)
-    })
-    .map_err(|error| RelocateError::Write {
-        chunk: chunks.len(),
-        error,
-    })?;
-    Ok(Relocated::Done(moved))
+    let mark = pod
+        .write(|w| {
+            if head::relocated(&*w)? {
+                return Ok(Mark::Already);
+            }
+            if let Some(ahead) = head::read(&*w)?.filter(|p| p.rev.as_str() > head.rev.as_str()) {
+                return Ok(Mark::Ahead(ahead.rev.as_str().to_string()));
+            }
+            head::write(w, &head.root, &head.rev)?;
+            head::mark_relocated(w)?;
+            Ok(Mark::Written)
+        })
+        .map_err(|error| RelocateError::Write {
+            chunk: chunks.len(),
+            resource: head::GRAPH.to_string(),
+            error,
+        })?;
+    match mark {
+        Mark::Written => Ok(Relocated::Done(moved)),
+        Mark::Already => Ok(Relocated::AlreadyMarked),
+        Mark::Ahead(pod) => Err(RelocateError::HeadAhead {
+            pod,
+            relocating: head.rev.as_str().to_string(),
+        }),
+    }
 }
 
 /// Steps 1–3, as units that must each land in one write, from one snapshot
@@ -260,95 +393,138 @@ fn plan(
     cutover_ms: i64,
 ) -> Result<(Vec<Vec<Step>>, Moved), RelocateError> {
     let at = layout::at_container(root);
+    let floor = cutover_ms.saturating_sub(MARGIN_MS);
     let mut moved = Moved::default();
     let mut units: Vec<Vec<Step>> = Vec::new();
 
     // Every record must be readable before anything moves.
-    let mut by_collection: BTreeMap<&str, Vec<(&str, &Value)>> = BTreeMap::new();
-    for record in records {
+    let mut by_collection: BTreeMap<&str, Vec<(usize, &str, &Value)>> = BTreeMap::new();
+    for (index, record) in records.iter().enumerate() {
         match &record.value {
             Ok(value) => by_collection
                 .entry(record.collection.as_str())
                 .or_default()
-                .push((record.rkey.as_str(), value)),
+                .push((index, record.rkey.as_str(), value)),
             Err(error) => {
-                return Err(RelocateError::Unreadable {
-                    resource: format!(
+                let resource = if record.rkey.is_empty() {
+                    // Not collection/rkey: resync::records lists the raw key.
+                    record.collection.clone()
+                } else {
+                    format!(
                         "{}{}",
                         layout::collection_container(root, &record.collection),
                         record.rkey
-                    ),
+                    )
+                };
+                return Err(RelocateError::Unreadable {
+                    resource,
                     error: error.clone(),
                 });
             }
         }
     }
+    // Every MST key, placed or skipped: step 3 never clears their old copies.
+    let in_mst: HashSet<String> = records
+        .iter()
+        .map(|r| format!("{}/{}", r.collection, r.rkey))
+        .collect();
 
     // Step 1: the namespace and its ACL…
     let missing = usize::from(read.meta(&at)?.is_none())
         + usize::from(read.meta(&format!("{at}.acl"))?.is_none());
     if missing > 0 {
-        units.push(vec![Step::Namespace { missing }]);
+        units.push(vec![Step::Namespace {
+            at: at.clone(),
+            missing,
+        }]);
     }
 
-    // …then each collection, its ACL with its first record.
+    // …then each record, with its collection's ACL (the first one) and the
+    // clear of its old copy.
     let mut wanted = HashSet::new();
-    let mut mst: HashMap<String, &Value> = HashMap::new();
+    let mut placed = HashSet::new();
+    let mut clearing = HashSet::new();
     for (collection, members) in &by_collection {
         let old = format!("{root}{collection}/");
         let new = layout::collection_container(root, collection);
-        let new_acl = format!("{new}.acl");
-        // The collection's ACL rides with its first record's unit, and only
-        // there: a collection none of whose records has a place under /~/at/
-        // gets none, since an ACL beside no container governs nothing.
+        // The collection's ACL rides with its first placed record's unit,
+        // and only there: a collection none of whose records has a place
+        // under /~/at/ gets none, since an ACL beside no container governs
+        // nothing.
         let mut first = Vec::new();
-        let mut first_carried = false;
-        if read.meta(&new)?.is_none() && read.meta(&new_acl)?.is_none() {
-            let old_acl = format!("{old}.acl");
-            if read.meta(&old_acl)?.is_some() {
-                first_carried = true;
-                first.push(Step::Auxiliary {
-                    quads: rebased(&content(read, &old_acl)?, &old, &new, &new_acl),
-                    resource: new_acl,
-                });
-            } else {
-                first.push(Step::CollectionAcl(new.clone()));
-            }
+        if read.meta(&new)?.is_none() && read.meta(&format!("{new}.acl"))?.is_none() {
+            first.push(Step::CollectionAcl {
+                container: new.clone(),
+                old: old.clone(),
+            });
         }
-        for (rkey, value) in members {
+        for &(index, rkey, value) in members {
             let resource = format!("{new}{rkey}");
-            if pod.classify(&resource)? != Class::Reserved {
-                tracing::warn!(%resource, "relocation skips a record with no place under /~/at/; it stays in the repo");
+            let old_copy = format!("{old}{rkey}");
+            let has_old_copy = resync::is_record_resource(read, &old_copy, collection)?;
+            let no_place = pod.classify(&resource)? != Class::Reserved;
+            let taken = !no_place
+                && read.meta(&resource)?.is_some()
+                && !resync::is_record_resource(read, &resource, collection)?;
+            if no_place || taken {
+                if taken {
+                    tracing::warn!(%resource, "relocation keeps what holds a record's place under /~/at/, and skips the record");
+                    wanted.insert(resource.clone());
+                    moved.kept.push(resource.clone());
+                } else {
+                    tracing::warn!(%resource, "relocation skips a record with no place under /~/at/; it stays in the repo");
+                }
+                if has_old_copy {
+                    tracing::warn!(resource = %old_copy, "relocation keeps the old copy of a record it skipped");
+                    moved.kept.push(old_copy);
+                }
                 moved.skipped.push(resource);
                 continue;
             }
-            mst.insert(format!("{collection}/{rkey}"), *value);
+            placed.insert(*collection);
             wanted.insert(resource.clone());
             let mut unit = std::mem::take(&mut first);
-            if std::mem::take(&mut first_carried) {
-                moved.carried += 1;
-            }
+
+            let clear = if has_old_copy {
+                let version = read.meta(&old_copy)?.map(|m| m.version);
+                let equal = ingest::read(read, &old_copy).as_ref() == Some(value);
+                match version {
+                    Some(version) if equal || stale(read, &old_copy, floor)? => Some(Step::Clear {
+                        resource: old_copy.clone(),
+                        version,
+                    }),
+                    _ => {
+                        tracing::warn!(resource = %old_copy, "relocation keeps a record copy written at the old location after the cutover");
+                        moved.kept.push(old_copy.clone());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             for suffix in [".acl", ".meta"] {
-                let theirs = format!("{old}{rkey}{suffix}");
-                let ours = format!("{resource}{suffix}");
-                if read.meta(&theirs)?.is_some() && read.meta(&ours)?.is_none() {
-                    moved.carried += 1;
-                    unit.push(Step::Auxiliary {
-                        quads: rebased(&content(read, &theirs)?, &old, &new, &ours),
-                        resource: ours,
+                let from = format!("{old_copy}{suffix}");
+                let to = format!("{resource}{suffix}");
+                // Carried as it is at the write; planned whenever the old
+                // copy goes (which takes its auxiliaries with it) or one is
+                // there now.
+                if read.meta(&to)?.is_none() && (clear.is_some() || read.meta(&from)?.is_some()) {
+                    unit.push(Step::Carry {
+                        from,
+                        to,
+                        old: old.clone(),
+                        new: new.clone(),
                     });
                 }
             }
-            if ingest::read(read, &resource).as_ref() == Some(*value) {
+            if ingest::read(read, &resource).as_ref() == Some(value) {
                 moved.unchanged += 1;
             } else {
-                let quads =
-                    ingest::record_quads(value, &resource).map_err(|e| RelocateError::Encode {
-                        resource: resource.clone(),
-                        error: e.to_string(),
-                    })?;
-                unit.push(Step::Record { resource, quads });
-                moved.written += 1;
+                unit.push(Step::Record { resource, index });
+            }
+            if let Some(clear) = clear {
+                clearing.insert(old_copy);
+                unit.push(clear);
             }
             if !unit.is_empty() {
                 units.push(unit);
@@ -377,7 +553,6 @@ fn plan(
                 && resync::is_record_resource(read, &member, nsid)?
             {
                 units.push(vec![Step::RemoveRecord(member)]);
-                moved.removed += 1;
             } else {
                 tracing::info!(resource = %member, "relocation keeps a resource under /~/at/ that is not this collection's record");
                 moved.kept.push(member);
@@ -385,8 +560,7 @@ fn plan(
         }
     }
 
-    // Step 3: the old location.
-    let floor = cutover_ms.saturating_sub(MARGIN_MS);
+    // Step 3: the old location, past the MST's own records' copies (step 1).
     for container in read.members(root)? {
         let Some(nsid) = container
             .strip_prefix(root)
@@ -398,39 +572,55 @@ fn plan(
             continue;
         }
         let members = read.members(&container)?;
-        let mut gone = 0;
         for member in &members {
-            if !resync::is_record_resource(read, member, nsid)? {
+            let rkey = member.strip_prefix(container.as_str()).unwrap_or(member);
+            if clearing.contains(member)
+                || in_mst.contains(&format!("{nsid}/{rkey}"))
+                || !resync::is_record_resource(read, member, nsid)?
+            {
                 continue;
             }
-            let rkey = member.strip_prefix(container.as_str()).unwrap_or(member);
-            let equal = mst
-                .get(&format!("{nsid}/{rkey}"))
-                .is_some_and(|value| ingest::read(read, member).as_ref() == Some(*value));
-            let stale = read
-                .meta(member)?
-                .and_then(|meta| modified_ms(&meta.modified))
-                .is_some_and(|ms| ms < floor);
-            if equal || stale {
-                units.push(vec![Step::Clear(member.clone())]);
-                moved.cleared += 1;
-                gone += 1;
-            } else {
-                tracing::warn!(resource = %member, "relocation keeps a record copy written at the old location after the cutover");
-                moved.kept.push(member.clone());
+            match read.meta(member)? {
+                Some(meta) if stale(read, member, floor)? => {
+                    units.push(vec![Step::Clear {
+                        resource: member.clone(),
+                        version: meta.version,
+                    }]);
+                    clearing.insert(member.clone());
+                }
+                _ => {
+                    tracing::warn!(resource = %member, "relocation keeps a record copy written at the old location after the cutover");
+                    moved.kept.push(member.clone());
+                }
             }
         }
-        let ours = gone > 0
-            || by_collection.contains_key(nsid)
-            || read
-                .meta(&layout::collection_container(root, nsid))?
-                .is_some();
+        let gone = members.iter().filter(|m| clearing.contains(*m)).count();
+        let ours = if by_collection.contains_key(nsid) {
+            // Its ACL went with a record that landed, or nowhere.
+            placed.contains(nsid)
+        } else {
+            gone > 0
+                || read
+                    .meta(&layout::collection_container(root, nsid))?
+                    .is_some()
+        };
         if ours && gone == members.len() {
-            units.push(vec![Step::Clear(container.clone())]);
-            moved.cleared += 1;
+            units.push(vec![Step::ClearContainer {
+                acl_version: read.meta(&format!("{container}.acl"))?.map(|m| m.version),
+                container,
+            }]);
         }
     }
     Ok((units, moved))
+}
+
+/// Whether `resource` was last modified more than [`MARGIN_MS`] before the
+/// cutover (`floor` is the cutover less the margin).
+fn stale(read: &impl PodRead, resource: &str, floor: i64) -> Result<bool, StoreError> {
+    Ok(read
+        .meta(resource)?
+        .and_then(|meta| modified_ms(&meta.modified))
+        .is_some_and(|ms| ms < floor))
 }
 
 /// Units packed into writes of at most [`CHUNK`] resources, in order; a
@@ -454,28 +644,91 @@ fn chunked(units: Vec<Vec<Step>>) -> Vec<Vec<Step>> {
     chunks
 }
 
-/// One step, inside a chunk's write. Re-checks absence, so a rerun never
-/// rewrites an ACL that landed.
-fn apply(w: &mut PodWrite<'_>, root: &str, webid: &str, step: &Step) -> Result<(), StoreError> {
+/// One step, inside a chunk's write, counted into `done`. Re-reads what it
+/// changes, so a rerun never rewrites an ACL that landed and a Solid write
+/// since the plan is kept rather than removed.
+fn apply(
+    w: &mut PodWrite<'_>,
+    context: &Context<'_>,
+    step: &Step,
+    done: &mut Moved,
+) -> Result<(), StoreError> {
     match step {
-        Step::Namespace { .. } => layout::ensure_namespace(w, root, webid)?,
-        Step::CollectionAcl(container) => layout::ensure_collection(w, root, container, webid)?,
-        Step::Auxiliary { resource, quads } => {
-            if w.meta(resource)?.is_none() {
-                w.put(resource, Content::Auxiliary(quads))?;
+        Step::Namespace { .. } => layout::ensure_namespace(w, context.root, context.webid)?,
+        Step::CollectionAcl { container, old } => {
+            let acl = format!("{container}.acl");
+            let old_acl = format!("{old}.acl");
+            if w.meta(&acl)?.is_none() {
+                if is_auxiliary(&*w, &old_acl)? {
+                    let quads = rebased(&content(&*w, &old_acl)?, old, container, &acl);
+                    w.put(&acl, Content::Auxiliary(&quads))?;
+                    done.carried += 1;
+                } else {
+                    layout::ensure_collection(w, context.root, container, context.webid)?;
+                }
             }
         }
-        Step::Record { resource, quads } => {
-            w.put_record(resource, quads)?;
+        Step::Carry { from, to, old, new } => {
+            if w.meta(to)?.is_none() && is_auxiliary(&*w, from)? {
+                let quads = rebased(&content(&*w, from)?, old, new, to);
+                w.put(to, Content::Auxiliary(&quads))?;
+                done.carried += 1;
+            }
+        }
+        Step::Record { resource, index } => {
+            let value = context
+                .records
+                .get(*index)
+                .and_then(|record| record.value.as_ref().ok())
+                .ok_or_else(|| StoreError::Invalid(format!("no record for {resource}")))?;
+            let quads = ingest::record_quads(value, resource)
+                .map_err(|e| StoreError::Invalid(format!("{resource}: {e}")))?;
+            w.put_record(resource, &quads)?;
+            done.written += 1;
         }
         Step::RemoveRecord(resource) => {
-            w.remove_record(resource)?;
+            if w.remove_record(resource)? {
+                done.removed += 1;
+            }
         }
-        Step::Clear(resource) => {
-            w.remove(resource)?;
+        Step::Clear { resource, version } => match w.meta(resource)? {
+            None => {}
+            Some(meta) if &meta.version == version => {
+                w.remove(resource)?;
+                done.cleared += 1;
+            }
+            Some(_) => {
+                tracing::warn!(%resource, "relocation keeps an old record copy changed since it planned");
+                done.kept.push(resource.clone());
+            }
+        },
+        Step::ClearContainer {
+            container,
+            acl_version,
+        } => {
+            if w.meta(container)?.is_none() {
+                return Ok(());
+            }
+            let acl = format!("{container}.acl");
+            if w.members(container)?.is_empty()
+                && w.meta(&acl)?.map(|meta| meta.version) == *acl_version
+            {
+                w.remove(container)?;
+                done.cleared += 1;
+            } else {
+                tracing::warn!(resource = %container, "relocation keeps an old container changed since it planned");
+                done.kept.push(container.clone());
+            }
         }
     }
     Ok(())
+}
+
+/// Whether `resource` exists and is an auxiliary (an ACL or a `.meta`).
+fn is_auxiliary(read: &impl PodRead, resource: &str) -> Result<bool, StoreError> {
+    Ok(read
+        .meta(resource)?
+        .is_some_and(|meta| meta.kind == Kind::Auxiliary))
 }
 
 /// One graph's quads.
@@ -495,7 +748,7 @@ fn content(read: &impl PodRead, resource: &str) -> Result<Vec<Quad>, StoreError>
 /// `quads` moved into `graph`, with every IRI that starts with `from`
 /// rebased onto `to`, so a grant on the old container or a record in it
 /// names the new one.
-pub fn rebased(quads: &[Quad], from: &str, to: &str, graph: &str) -> Vec<Quad> {
+pub(crate) fn rebased(quads: &[Quad], from: &str, to: &str, graph: &str) -> Vec<Quad> {
     let moved = |node: &NamedNode| match node.as_str().strip_prefix(from) {
         Some(rest) => NamedNode::new_unchecked(format!("{to}{rest}")),
         None => node.clone(),
@@ -521,7 +774,13 @@ pub fn rebased(quads: &[Quad], from: &str, to: &str, graph: &str) -> Vec<Quad> {
 /// MST, [`relocate`] on a blocking thread, then record `relocated_at`. A pod
 /// already marked only records `relocated_at`, which finishes a crash
 /// between the mark and Postgres. No activity check: every pod is
-/// relocated. The caller holds the member lock.
+/// relocated.
+///
+/// The caller holds the member lock until this future **completes**, not
+/// merely while it is awaited: the pod work runs on in `spawn_blocking` if
+/// the future is dropped, so a caller that can drop it (a timeout, a
+/// cancelled pass) must hand the lock to the work itself, as the recovery
+/// pass does with `finish_holding`.
 pub async fn run(
     pool: &PgPool,
     stores: &StoreManager,
