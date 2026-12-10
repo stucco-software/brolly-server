@@ -568,6 +568,70 @@ async fn an_unknown_status_is_refused_at_the_write() {
 }
 
 #[tokio::test]
+async fn a_sync_event_round_trips_the_log() {
+    // Stage 4c, H4: `#sync` is a logged kind. What the books append is what
+    // `since` reads, and its frame decodes as atrium's own type.
+    let (_db, pool) = fresh().await;
+    let rev = Revs::new().next();
+    let commit_cid = a_cid("commit1");
+    let mut tx = pool.begin().await.unwrap();
+    let logged = firehose::record_sync_in(&mut tx, DID, &commit_cid, &rev)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let read = firehose::since(&pool, None, 10).await.unwrap();
+    let event = match read.as_slice() {
+        [firehose::Event::Sync(event)] => event,
+        other => panic!("expected one sync event, got {other:?}"),
+    };
+    assert_eq!(event, &logged);
+    assert_eq!(event.commit_cid, commit_cid);
+    assert_eq!(event.rev, rev.as_str());
+
+    let decoded: subscribe_repos::Sync =
+        decode_as(&firehose::sync_frame(event, b"blocks").unwrap(), "#sync");
+    assert_eq!(decoded.seq, logged.seq);
+    assert_eq!(decoded.did.as_str(), DID);
+    assert_eq!(decoded.rev, rev.as_str());
+}
+
+#[tokio::test]
+async fn events_recorded_in_a_rolled_back_transaction_are_not_logged() {
+    // `record_in` and `record_sync_in` append inside the caller's
+    // transaction, so an announcement that rolls back claims nothing — the
+    // property the books stand on (stage 4c, H4).
+    let (_db, pool) = fresh().await;
+    let rev = Revs::new().next();
+    let mut tx = pool.begin().await.unwrap();
+    firehose::record_in(
+        &mut tx,
+        &NewCommit {
+            did: DID,
+            commit_cid: &a_cid("commit1"),
+            prev_cid: None,
+            rev: &rev,
+            since_rev: None,
+            prev_data: None,
+            ops: vec![an_op(1)],
+        },
+    )
+    .await
+    .unwrap();
+    firehose::record_sync_in(&mut tx, DID, &a_cid("commit1"), &rev)
+        .await
+        .unwrap();
+    drop(tx);
+
+    assert!(firehose::since(&pool, None, 10).await.unwrap().is_empty());
+    let (ops,): (i64,) = sqlx::query_as("SELECT count(*) FROM atproto_firehose_ops")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 0);
+}
+
+#[tokio::test]
 async fn the_log_holds_all_kinds_on_one_sequence() {
     // One table, one cursor: a consumer's position has to cross kinds without
     // a gap or a duplicate, exactly as it crosses repos (1, E).

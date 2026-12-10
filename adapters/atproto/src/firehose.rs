@@ -26,17 +26,18 @@
 //! is captured by the write path while the old MST is open, because chunk 3's
 //! frames emit it and it cannot be reconstructed afterwards (1, D).
 //!
-//! The log holds **three kinds on one sequence** (1, E): `#commit` for repo
-//! writes, `#identity` when a member's identity changes — a PLC operation
-//! landing, which today is the genesis and will be rotations and renames when
-//! those surfaces exist — and `#account` on hosting-status transitions. One
-//! sequence, not one per kind, because a consumer subscribes to the instance,
-//! not to a kind: its cursor has to order a commit against a takedown. `#sync`
-//! is a frame type with no row and no emitter — the Sync spec reserves it for
-//! state resets, which a first-party PDS performing ordinary writes does not
-//! have — and `#info` is advice about one connection's cursor, synthesized per
-//! connection and never logged: logging it would replay advice at whoever
-//! reconnects (1, E).
+//! The log holds **four kinds on one sequence** (1, E; stage 4c, H4):
+//! `#commit` for repo writes, `#identity` when a member's identity changes —
+//! a PLC operation landing, which today is the genesis and will be rotations
+//! and renames when those surfaces exist — `#account` on hosting-status
+//! transitions, and `#sync` when commits landed that no `#commit` announced:
+//! the Sync spec's reset, appended at the current head by the write that
+//! finds the announced history behind its base, or by the recovery pass, so
+//! nothing is skipped silently. One sequence, not one per kind, because a
+//! consumer subscribes to the instance, not to a kind: its cursor has to
+//! order a commit against a takedown. `#info` is advice about one
+//! connection's cursor, synthesized per connection and never logged: logging
+//! it would replay advice at whoever reconnects (1, E).
 //!
 //! **Delivery is one order and two mechanisms** (1, F, 1, G). The log is the
 //! truth; the transactional `pg_notify` that rides every event write is the
@@ -51,7 +52,7 @@ use atrium_api::types::string::{Did, Handle, Tid};
 use brolly_identity::db::DbError;
 use ipld_core::ipld::Ipld;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 
@@ -195,20 +196,22 @@ pub struct AccountEvent {
     pub time: OffsetDateTime,
 }
 
-/// A `#sync` event: a state reset, asserted rather than diffed (1, E).
+/// A `#sync` event: a reset, asserted rather than diffed (1, E; stage 4c, H4).
 ///
-/// A frame type only. Nothing records or emits it — repo transfer is a
-/// non-goal, and the Sync spec reserves `#sync` for resets (a repo whose
-/// history cannot be trusted to apply as a diff); a first-party PDS performing
-/// ordinary writes has none. It exists so the reset path, when it exists,
-/// emits a frame a consumer already decodes rather than a new shape.
+/// Logged when commits landed that no `#commit` announced, at the *current*
+/// head, so it can't rewind a consumer that has seen a later `#commit`
+/// (Decision I). It tells a consumer to re-fetch the repo from that commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncEvent {
     /// The cursor (1, E).
     pub seq: i64,
     pub did: String,
-    /// The revision of the commit the reset lands on. A string on the wire —
-    /// the lexicon types it as one, unlike `#commit`'s TID (1, E).
+    /// The commit the reset lands on. The frame's `blocks` are a CAR holding
+    /// this one block, read from the member's blocks when the frame is built
+    /// (D5).
+    pub commit_cid: String,
+    /// The revision of that commit. A string on the wire — the lexicon types
+    /// `#sync`'s rev as one, unlike `#commit`'s TID (1, E).
     pub rev: String,
     /// When the event was logged — `time` on the wire (1, D).
     pub time: OffsetDateTime,
@@ -216,7 +219,7 @@ pub struct SyncEvent {
 
 /// One logged event, of any kind the stream defines (1, E).
 ///
-/// The log's rows are all three kinds on one sequence, so its reader answers
+/// The log's rows are all four kinds on one sequence, so its reader answers
 /// in the same shape: `since` returns these, mixed, in sequence order — a
 /// consumer's cursor does not care what kind it crossed, and neither does the
 /// table.
@@ -225,6 +228,7 @@ pub enum Event {
     Commit(CommitEvent),
     Identity(IdentityEvent),
     Account(AccountEvent),
+    Sync(SyncEvent),
 }
 
 impl Event {
@@ -235,17 +239,22 @@ impl Event {
             Event::Commit(event) => event.seq,
             Event::Identity(event) => event.seq,
             Event::Account(event) => event.seq,
+            Event::Sync(event) => event.seq,
         }
     }
 }
 
-/// Record a commit and return the event, cursor included.
+/// Record a commit inside the caller's transaction and return the event,
+/// cursor included (stage 4c, H4).
 ///
-/// The event row and its op rows land in one transaction: a commit whose ops
-/// were half-logged is not a commit a consumer can invert (1, B).
-pub async fn record(pool: &PgPool, commit: &NewCommit<'_>) -> Result<CommitEvent, DbError> {
-    let mut tx = pool.begin().await?;
-
+/// The event row, its op rows and the notify all ride `tx`: a commit whose
+/// ops were half-logged is not a commit a consumer can invert (1, B), and the
+/// books append the event and move `announced_rev` in one commit, so an
+/// announcement that rolled back claims nothing.
+pub async fn record_in(
+    tx: &mut Transaction<'_, Postgres>,
+    commit: &NewCommit<'_>,
+) -> Result<CommitEvent, DbError> {
     let (seq, time): (i64, OffsetDateTime) = sqlx::query_as(
         "INSERT INTO atproto_firehose
            (kind, did, commit_cid, prev_cid, rev, since_rev, prev_data)
@@ -257,7 +266,7 @@ pub async fn record(pool: &PgPool, commit: &NewCommit<'_>) -> Result<CommitEvent
     .bind(commit.rev.as_str())
     .bind(commit.since_rev.map(|rev| rev.as_str()))
     .bind(commit.prev_data)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
 
     for (position, op) in commit.ops.iter().enumerate() {
@@ -272,7 +281,7 @@ pub async fn record(pool: &PgPool, commit: &NewCommit<'_>) -> Result<CommitEvent
         .bind(&op.path)
         .bind(&op.record_cid)
         .bind(&op.prev_cid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
 
@@ -281,10 +290,8 @@ pub async fn record(pool: &PgPool, commit: &NewCommit<'_>) -> Result<CommitEvent
     sqlx::query("SELECT pg_notify($1, $2)")
         .bind(NOTIFY_CHANNEL)
         .bind(seq.to_string())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-
-    tx.commit().await?;
 
     Ok(CommitEvent {
         seq,
@@ -308,6 +315,49 @@ pub async fn record(pool: &PgPool, commit: &NewCommit<'_>) -> Result<CommitEvent
     })
 }
 
+/// Record a commit in a transaction of its own — [`record_in`] for callers
+/// that keep no books.
+pub async fn record(pool: &PgPool, commit: &NewCommit<'_>) -> Result<CommitEvent, DbError> {
+    let mut tx = pool.begin().await?;
+    let event = record_in(&mut tx, commit).await?;
+    tx.commit().await?;
+    Ok(event)
+}
+
+/// Record a `#sync` at `commit_cid`/`rev` inside the caller's transaction
+/// (stage 4c, H4): the books append it and move `announced_rev` in one
+/// commit, and the notify rides the same transaction (1, G).
+pub async fn record_sync_in(
+    tx: &mut Transaction<'_, Postgres>,
+    did: &str,
+    commit_cid: &str,
+    rev: &Tid,
+) -> Result<SyncEvent, DbError> {
+    let (seq, time): (i64, OffsetDateTime) = sqlx::query_as(
+        "INSERT INTO atproto_firehose (kind, did, commit_cid, rev)
+         VALUES ('sync', $1, $2, $3) RETURNING seq, created_at",
+    )
+    .bind(did)
+    .bind(commit_cid)
+    .bind(rev.as_str())
+    .fetch_one(&mut **tx)
+    .await?;
+
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(NOTIFY_CHANNEL)
+        .bind(seq.to_string())
+        .execute(&mut **tx)
+        .await?;
+
+    Ok(SyncEvent {
+        seq,
+        did: did.to_string(),
+        commit_cid: commit_cid.to_string(),
+        rev: rev.as_str().to_string(),
+        time,
+    })
+}
+
 /// A row of the event log, as it comes off the query — any kind (1, E).
 ///
 /// Named fields rather than the tuple the ops reader uses: at twelve columns
@@ -315,7 +365,7 @@ pub async fn record(pool: &PgPool, commit: &NewCommit<'_>) -> Result<CommitEvent
 #[derive(Debug, sqlx::FromRow)]
 struct EventRow {
     seq: i64,
-    /// `commit`, `identity` or `account` — what the rest of the row means.
+    /// `commit`, `identity`, `account` or `sync` — what the rest of the row means.
     kind: String,
     did: String,
     commit_cid: Option<String>,
@@ -391,6 +441,17 @@ pub async fn since(pool: &PgPool, cursor: Option<i64>, limit: i64) -> Result<Vec
                     .active
                     .ok_or_else(|| decode_fault("an account row with no active flag"))?,
                 status: row.status,
+                time: row.created_at,
+            }),
+            "sync" => Event::Sync(SyncEvent {
+                seq: row.seq,
+                did: row.did,
+                commit_cid: row
+                    .commit_cid
+                    .ok_or_else(|| decode_fault("a sync row with no commit CID"))?,
+                rev: row
+                    .rev
+                    .ok_or_else(|| decode_fault("a sync row with no rev"))?,
                 time: row.created_at,
             }),
             // The kind column's own CHECK holds the values; a row outside
@@ -831,13 +892,13 @@ pub fn account_frame(event: &AccountEvent) -> Result<Vec<u8>, String> {
     frame_bytes(header, body)
 }
 
-/// A `#sync` message, in the shape `subscribeRepos` defines (1, E).
+/// A `#sync` message, in the shape `subscribeRepos` defines (1, E; stage 4c,
+/// H4).
 ///
-/// Buildable and decodable, and emitted by nothing: the Sync spec reserves it
-/// for state resets, and a first-party PDS performing ordinary writes has
-/// none. The `blocks` carry only the commit object the reset lands on — the
-/// contents are not the event's to carry; a consumer re-synchronizes by
-/// fetching the full CAR.
+/// The `blocks` carry only the commit object the reset lands on (built by
+/// [`crate::repo::commit_car`] when the frame is built) — the contents are
+/// not the event's to carry; a consumer re-synchronizes by fetching the full
+/// CAR.
 pub fn sync_frame(event: &SyncEvent, blocks: &[u8]) -> Result<Vec<u8>, String> {
     let mut header = BTreeMap::new();
     header.insert("op".to_string(), Ipld::Integer(1));
@@ -1097,11 +1158,11 @@ mod tests {
 
     #[test]
     fn a_sync_frame_decodes_as_atriums_own_sync_type() {
-        // Typed and decodable, and emitted by nothing — the reset path emits
-        // a frame a consumer already understands, when it exists (1, E).
+        // The reset a write or the recovery pass logs (stage 4c, H4).
         let event = SyncEvent {
             seq: 45,
             did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            commit_cid: a_cid("commit"),
             rev: "3kaaaaaaaaaaa".into(),
             time: OffsetDateTime::parse(
                 "2026-10-08T12:00:00Z",

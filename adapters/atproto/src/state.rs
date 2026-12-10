@@ -74,7 +74,9 @@ fn parse_rev(text: String) -> Result<Tid, DbError> {
     })
 }
 
-/// Record a newly created repo, at its genesis commit's own rev (1, A).
+/// Record a newly created repo, at its genesis commit's own rev (1, A), with
+/// `announced_rev` at the same rev: no event announces genesis, and a new
+/// repo's first `#commit` names it as `since` (stage 4c, H1).
 ///
 /// Fails if one already exists, rather than overwriting — a second genesis
 /// commit would orphan every existing block.
@@ -84,12 +86,14 @@ pub async fn create(
     root_cid: &str,
     rev: &Tid,
 ) -> Result<(), DbError> {
-    sqlx::query("INSERT INTO atproto_repos (user_id, root_cid, rev) VALUES ($1, $2, $3)")
-        .bind(user_id)
-        .bind(root_cid)
-        .bind(rev.as_str())
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "INSERT INTO atproto_repos (user_id, root_cid, rev, announced_rev) VALUES ($1, $2, $3, $3)",
+    )
+    .bind(user_id)
+    .bind(root_cid)
+    .bind(rev.as_str())
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

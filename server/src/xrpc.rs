@@ -3045,11 +3045,70 @@ async fn frame_commit(state: &AppState, event: &CommitEvent) -> Option<Vec<u8>> 
     }
 }
 
+/// A `#sync` event as a wire frame (stage 4c, H4): its `blocks` are a CAR
+/// holding the one commit block the reset lands on, read from the member's
+/// blocks when the frame is built — the log holds the pointer, never the
+/// block (D5). `None` is a skip for the same reasons as [`frame_commit`]'s:
+/// a member who can't be resolved, or whose commit block can't be read, has
+/// no frame a consumer could act on.
+async fn frame_sync(state: &AppState, event: &firehose::SyncEvent) -> Option<Vec<u8>> {
+    let Some(user) = resolve_repo(state, &event.did).await else {
+        tracing::error!(
+            did = %event.did,
+            seq = event.seq,
+            "the member behind a logged sync cannot be resolved; skipping its event"
+        );
+        return None;
+    };
+    let Ok(blobs) = state.stores.repo_blocks(user.id) else {
+        tracing::error!(
+            did = %event.did,
+            seq = event.seq,
+            "the member's repo blocks cannot be opened; skipping its event"
+        );
+        return None;
+    };
+    let Ok(commit) = event.commit_cid.parse::<atrium_repo::Cid>() else {
+        tracing::error!(
+            did = %event.did,
+            seq = event.seq,
+            commit = %event.commit_cid,
+            "a logged sync's commit CID does not parse; skipping its event"
+        );
+        return None;
+    };
+    let mut blocks = PodBlocks::new(blobs);
+    let car = match repo::commit_car(&mut blocks, commit).await {
+        Ok(car) => car,
+        Err(e) => {
+            tracing::error!(
+                did = %event.did,
+                seq = event.seq,
+                error = %e,
+                "the commit block of a logged sync cannot be read; skipping its event"
+            );
+            return None;
+        }
+    };
+    match firehose::sync_frame(event, &car) {
+        Ok(frame) => Some(frame),
+        Err(e) => {
+            tracing::error!(
+                did = %event.did,
+                seq = event.seq,
+                error = %e,
+                "framing a logged sync failed; skipping its event"
+            );
+            None
+        }
+    }
+}
+
 /// One logged event as a wire frame, dispatched on its kind (1, E).
 ///
-/// `#commit` is the only kind that needs the member — its blocks are built at
-/// emission time from the member's storage (D5) — so it has its own path with
-/// its own failure handling. `#identity` and `#account` are self-contained:
+/// `#commit` and `#sync` are the kinds that need the member — their blocks
+/// are read at emission time from the member's storage (D5) — so each has
+/// its own path with its own failure handling. `#identity` and `#account` are self-contained:
 /// the DID is the subject, and they must *not* resolve the member, because an
 /// `#account` event's whole job is to be emittable about a member who is
 /// already gone.
@@ -3080,6 +3139,7 @@ async fn frame_event(state: &AppState, event: &firehose::Event) -> Option<Vec<u8
                 None
             }
         },
+        firehose::Event::Sync(sync) => frame_sync(state, sync).await,
     }
 }
 

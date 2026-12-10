@@ -3414,6 +3414,65 @@ async fn a_relay_receives_backfill_from_its_cursor() {
 }
 
 #[tokio::test]
+async fn a_logged_sync_is_framed_with_its_commit_block() {
+    // Stage 4c, H4: a `#sync` frame's blocks are a CAR holding the one
+    // commit block it lands on, read from the member's blocks when the frame
+    // is built — the log holds the pointer, never the block (D5).
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, POST, &tid(1), post("before the reset")).await;
+
+    let mirror = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let did = format!("did:web:alice.{BASE}");
+    let mut tx = h.db.pool.begin().await.unwrap();
+    let logged =
+        brolly_atproto::firehose::record_sync_in(&mut tx, &did, &mirror.root_cid, &mirror.rev)
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+
+    let addr = serve(h.router.clone()).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/xrpc/com.atproto.sync.subscribeRepos?cursor=0"
+    ))
+    .await
+    .unwrap();
+
+    // The write's own #commit, then the #sync, in log order.
+    assert!(matches!(
+        the_next_frame(&mut socket).await,
+        AFrame::Commit(_)
+    ));
+    let AFrame::Sync(sync) = the_next_frame(&mut socket).await else {
+        panic!("expected the #sync frame");
+    };
+    assert_eq!(sync.seq, logged.seq);
+    assert_eq!(sync.did.as_str(), did);
+    assert_eq!(sync.rev, mirror.rev.as_str());
+    let (blocks, header) = rs_car_sync::car_read_all(&mut std::io::Cursor::new(&sync.blocks), true)
+        .expect("an independent reader accepts the sync's CAR");
+    assert_eq!(
+        header
+            .roots
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![mirror.root_cid.clone()]
+    );
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|(cid, _)| cid.to_string())
+            .collect::<Vec<_>>(),
+        vec![mirror.root_cid.clone()],
+        "the commit block, and nothing else"
+    );
+}
+
+#[tokio::test]
 async fn the_firehose_is_apex_only() {
     // Over a real socket, so the upgrade succeeds and the host check is what
     // answers. Through `oneshot` this is untestable — the upgrade extractor
@@ -3505,6 +3564,7 @@ enum AFrame {
     Commit(Box<atrium_api::com::atproto::sync::subscribe_repos::Commit>),
     Identity(atrium_api::com::atproto::sync::subscribe_repos::Identity),
     Account(atrium_api::com::atproto::sync::subscribe_repos::Account),
+    Sync(atrium_api::com::atproto::sync::subscribe_repos::Sync),
     Info(atrium_api::com::atproto::sync::subscribe_repos::Info),
     Error(atrium_api::com::atproto::sync::subscribe_repos::Error),
 }
@@ -3527,6 +3587,7 @@ async fn the_next_frame(
         (1, Some("#commit")) => AFrame::Commit(Box::new(decode(&mut reader))),
         (1, Some("#identity")) => AFrame::Identity(decode(&mut reader)),
         (1, Some("#account")) => AFrame::Account(decode(&mut reader)),
+        (1, Some("#sync")) => AFrame::Sync(decode(&mut reader)),
         (1, Some("#info")) => AFrame::Info(decode(&mut reader)),
         (-1, None) => AFrame::Error(decode(&mut reader)),
         other => panic!("a frame shape the relay does not know: {other:?}"),

@@ -979,6 +979,27 @@ pub async fn blocks_car(
     Ok(buffer.take())
 }
 
+/// A CARv1 holding the signed commit block alone, rooted at it: a `#sync`
+/// frame's `blocks` (stage 4c, H4). The reset names a commit, and the
+/// consumer fetches the rest. Unlike [`blocks_car`], a missing block is an
+/// error: a reset to a commit nobody can read is no reset.
+pub async fn commit_car(blocks: &mut PodBlocks, commit: Cid) -> Result<Vec<u8>, RepoError> {
+    use atrium_repo::blockstore::CarStore;
+
+    let bytes = blocks.read_block(commit).await?;
+    let buffer = SharedBuffer::default();
+    let mut car = CarStore::create_with_roots(buffer.clone(), [commit])
+        .await
+        .map_err(|e| RepoError::Repo(e.to_string()))?;
+    car.write_block(
+        atrium_repo::blockstore::DAG_CBOR,
+        atrium_repo::blockstore::SHA2_256,
+        &bytes,
+    )
+    .await?;
+    Ok(buffer.take())
+}
+
 /// The blocks that prove a record's existence or absence, as a CARv1 rooted
 /// at the commit: `com.atproto.sync.getRecord`.
 ///
@@ -1362,6 +1383,47 @@ mod tests {
         assert!(
             root.to_string().starts_with("bafy"),
             "expected a CIDv1, got {root}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_commit_car_holds_the_commit_block_alone() {
+        // Stage 4c, H4: a `#sync` frame's blocks. An independent reader finds
+        // one root and one block, both the commit.
+        use sha2::Digest as _;
+        let (_dir, manager, user) = fixture();
+        let key = SigningKey::generate();
+        let (root, _rev) = create(blocks(&manager, user), DID, &key).await.unwrap();
+
+        let car = commit_car(&mut blocks(&manager, user), root).await.unwrap();
+        let (found, header) = rs_car_sync::car_read_all(&mut std::io::Cursor::new(&car), true)
+            .expect("an independent reader accepts it");
+        assert_eq!(
+            header
+                .roots
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec![root.to_string()]
+        );
+        assert_eq!(
+            found
+                .iter()
+                .map(|(cid, _)| cid.to_string())
+                .collect::<Vec<_>>(),
+            vec![root.to_string()]
+        );
+
+        let digest = sha2::Sha256::digest(b"a commit nobody wrote");
+        let missing = Cid::new_v1(
+            atrium_repo::blockstore::DAG_CBOR,
+            atrium_repo::Multihash::wrap(atrium_repo::blockstore::SHA2_256, &digest).unwrap(),
+        );
+        assert!(
+            commit_car(&mut blocks(&manager, user), missing)
+                .await
+                .is_err(),
+            "a reset to a commit nobody can read is no reset"
         );
     }
 
