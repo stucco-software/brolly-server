@@ -35,6 +35,7 @@ use brolly_domain::syntax::{self, ReadFormat, SyntaxError};
 use brolly_domain::vocab;
 use brolly_identity::Subject;
 use brolly_identity::routing::USER_STORAGE_ROOT;
+use brolly_store::reserved::Class;
 use brolly_store::resources::{
     self, BlobMeta, Content, Kind, Pod, PodRead, PodWrite, ResourceMeta, ResourceRead,
 };
@@ -802,6 +803,10 @@ impl Target<'_> {
     ///   so a caller who may not write leaves nothing in the blob store and
     ///   gets `Denied` whatever the body's type. `put_in`/`append_in` check
     ///   again inside the transaction.
+    /// - Then the pod's reserved-space guard (stage 4c, H0), still before the
+    ///   bytes: a binary refused at a record's position, or at a malformed
+    ///   one, never reaches the blob store. An RDF body reaches the store's
+    ///   own refusal, after `put_in`'s WAC check.
     fn prepare(
         &self,
         blobs: Option<&BlobStore>,
@@ -819,18 +824,36 @@ impl Target<'_> {
         if !rdf && rdf_only {
             return Err(LdpError::NotRdf);
         }
-        if !rdf
-            && !check(
+        if !rdf {
+            if !check(
                 &self.pod.read_store(),
                 self.base,
                 self.path,
                 self.subject,
                 mode,
-            )?
-        {
-            return Err(LdpError::Denied);
+            )? {
+                return Err(LdpError::Denied);
+            }
+            if let Some(refused) = self.reserved(mode)? {
+                return Err(refused);
+            }
         }
         prepare(blobs, body, content_type)
+    }
+
+    /// The guard's refusal of this target, if any (stage 4c, H0): a PUT to a
+    /// `Reserved` or `Malformed` position, or a POST (`Append`) into a
+    /// `Collection`, whose member would be a record. A POST into anything
+    /// else is judged by its member's name, in the store.
+    fn reserved(&self, mode: AccessMode) -> Result<Option<LdpError>, LdpError> {
+        let resource = format!("{}{}", self.base, self.path);
+        let posting = matches!(mode, AccessMode::Append);
+        Ok(match self.pod.classify(&resource)? {
+            Class::Reserved => Some(LdpError::Reserved),
+            Class::Collection if posting => Some(LdpError::Reserved),
+            Class::Malformed => Some(LdpError::Malformed(resource)),
+            Class::Open | Class::Collection => None,
+        })
     }
 }
 
@@ -841,6 +864,9 @@ impl Target<'_> {
 ///
 /// `preconditions` is evaluated in [`put_in`], after the WAC check and before
 /// anything is written.
+///
+/// `on_new_collection` runs in the same write when the request creates a
+/// `Collection` ([`OnNewCollection`]).
 // One over `clippy.toml`'s threshold. `put` keeps the old eight for every
 // caller that isn't HTTP; folding the request into a struct is 5b's
 // HTTP-surface work.
@@ -855,6 +881,7 @@ pub fn put_if(
     content_type: &str,
     storage_root: &str,
     preconditions: &Preconditions,
+    on_new_collection: OnNewCollection<'_>,
 ) -> Result<Written, LdpError> {
     let resource = format!("{base}{path}");
     // H4 (spec 5d): an auxiliary — an `.acl` or a `.meta` — joins containers
@@ -870,7 +897,9 @@ pub fn put_if(
     let attempt = || -> Result<Written, LdpError> {
         let body = target.prepare(blobs, rdf_only, AccessMode::Write, body, content_type)?;
         let written = in_write(pod, |w| {
-            put_in(w, base, path, subject, &body, storage_root, preconditions)
+            let written = put_in(w, base, path, subject, &body, storage_root, preconditions)?;
+            finish_a_new_collection(w, &resource, written == Written::Created, on_new_collection)?;
+            Ok(written)
         });
         release_refused_bytes(pod, &body, &written);
         written
@@ -904,6 +933,7 @@ pub fn put(
         content_type,
         storage_root,
         &Preconditions::NONE,
+        &nothing_more,
     )
 }
 
@@ -926,6 +956,36 @@ fn release_refused_bytes<T>(pod: &Pod, body: &Body, written: &Result<T, LdpError
         w.release_blob(&blob.digest);
         Ok(())
     });
+}
+
+/// What a caller adds, inside the request's own write, when the request
+/// creates a container the pod's guard calls a `Collection` (stage 4c, H0):
+/// the pod route's collection ACL. Called with the write and the new
+/// container's IRI, after `put_in`, `append_in` or `patch_in` and before the
+/// commit, so a refusal rolls the container back with it. `brolly-solid`
+/// knows no protocol, so what goes in is the caller's.
+pub type OnNewCollection<'a> = &'a dyn Fn(&mut PodWrite<'_>, &str) -> Result<(), StoreError>;
+
+/// No hook: for every caller that isn't the pod route.
+pub fn nothing_more(_: &mut PodWrite<'_>, _: &str) -> Result<(), StoreError> {
+    Ok(())
+}
+
+/// Run `on_new_collection` when this write created `resource` and the guard
+/// calls it a `Collection`. A collection is only ever the addressed target:
+/// one made on the way to a deeper target would contain a record, and that
+/// target is `Reserved`, refused before anything is written; an auxiliary
+/// makes no parents.
+fn finish_a_new_collection(
+    w: &mut PodWrite<'_>,
+    resource: &str,
+    created: bool,
+    on_new_collection: OnNewCollection<'_>,
+) -> Result<(), StoreError> {
+    if created && w.classify(resource)? == Class::Collection {
+        on_new_collection(w, resource)?;
+    }
+    Ok(())
 }
 
 /// [`put`] inside the caller's write. Checks WAC against the transaction's
@@ -1256,6 +1316,9 @@ pub struct Minted {
 /// `preconditions` is evaluated in [`append_in`], after the WAC check and
 /// before anything is written. It is about the container posted to, not the
 /// member a POST mints.
+///
+/// `on_new_collection` runs in the same write when the request creates a
+/// `Collection` ([`OnNewCollection`]).
 // Two over `clippy.toml`'s threshold. `append` keeps the old eight for every
 // caller that isn't HTTP; folding the request into a struct is 5b's
 // HTTP-surface work.
@@ -1272,6 +1335,7 @@ pub fn append_if(
     preconditions: &Preconditions,
     slug: Option<&str>,
     requested: RequestedKind,
+    on_new_collection: OnNewCollection<'_>,
 ) -> Result<Minted, LdpError> {
     let target = Target {
         pod,
@@ -1302,8 +1366,9 @@ pub fn append_if(
                 format: ReadFormat::Turtle,
             }
         };
+        // A POST always creates its member.
         let written = in_write(pod, |w| {
-            append_in(
+            let minted = append_in(
                 w,
                 base,
                 path,
@@ -1313,7 +1378,9 @@ pub fn append_if(
                 preconditions,
                 slug,
                 requested,
-            )
+            )?;
+            finish_a_new_collection(w, &minted.member, true, on_new_collection)?;
+            Ok(minted)
         });
         release_refused_bytes(pod, &body, &written);
         written
@@ -1350,6 +1417,7 @@ pub fn append(
         &Preconditions::NONE,
         slug,
         requested,
+        &nothing_more,
     )
 }
 
@@ -1662,6 +1730,9 @@ pub enum PatchBody<'a> {
 /// `PATCH`: WAC, the preconditions, the patch, and the write, in one
 /// transaction. Answers [`Written`] so a patch that creates (spec 5c, H4) can
 /// answer 201 where one that modifies stays 204.
+///
+/// `on_new_collection` runs in the same write when the request creates a
+/// `Collection` ([`OnNewCollection`]).
 pub fn patch_if(
     pod: &Pod,
     base: &str,
@@ -1670,9 +1741,14 @@ pub fn patch_if(
     body: PatchBody<'_>,
     storage_root: &str,
     preconditions: &Preconditions,
+    on_new_collection: OnNewCollection<'_>,
 ) -> Result<Written, PatchError> {
+    // A PATCH can create a container too (spec 5c, H4).
     in_write(pod, |w| {
-        patch_in(w, base, path, subject, body, storage_root, preconditions)
+        let written = patch_in(w, base, path, subject, body, storage_root, preconditions)?;
+        let resource = format!("{base}{path}");
+        finish_a_new_collection(w, &resource, written == Written::Created, on_new_collection)?;
+        Ok(written)
     })
 }
 
@@ -1693,6 +1769,7 @@ pub fn patch(
         body,
         storage_root,
         &Preconditions::NONE,
+        &nothing_more,
     )
 }
 

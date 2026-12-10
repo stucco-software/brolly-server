@@ -22,7 +22,8 @@ use brolly_solid::oidc::{keys, store, tokens};
 use brolly_solid::patch;
 use brolly_solid::storage;
 use brolly_solid::storage_description;
-use brolly_store::resources::{Kind, Pod};
+use brolly_store::StoreError;
+use brolly_store::resources::{Content, Kind, Pod, PodRead, PodWrite};
 use std::sync::Arc;
 use url::Url;
 
@@ -826,6 +827,37 @@ fn malformed(resource: &str) -> String {
     )
 }
 
+/// What a collection a Solid client makes under `/~/at/` gets (stage 4c,
+/// H0), as an ATProto write's new collection does: the collection ACL, if
+/// the container has none, and `/~/at/.acl`, if the namespace has none. An
+/// ACL that exists is never rewritten.
+///
+/// The LDP write's [`ldp::OnNewCollection`] hook, so it lands in the same
+/// write as the container: a failure refuses the request and takes the
+/// container back with it, and no collection is ever left without its ACL.
+/// `brolly-solid` knows no protocol, so the ATProto ACLs come from here.
+/// With no guard installed no container is a `Collection` and this never
+/// runs.
+fn give_a_new_collection_its_acl(
+    w: &mut PodWrite<'_>,
+    container: &str,
+    storage_root: &str,
+    webid: &str,
+) -> Result<(), StoreError> {
+    let acl = format!("{container}.acl");
+    if w.meta(&acl)?.is_none() {
+        let grants = brolly_atproto::ingest::collection_acl(container, webid);
+        w.put(&acl, Content::Auxiliary(&grants))?;
+    }
+    let at = brolly_atproto::layout::at_container(storage_root);
+    let at_acl = format!("{at}.acl");
+    if w.meta(&at_acl)?.is_none() {
+        let grants = brolly_atproto::layout::at_acl(&at, webid);
+        w.put(&at_acl, Content::Auxiliary(&grants))?;
+    }
+    Ok(())
+}
+
 /// Turn a refusal from `ldp` into a response.
 ///
 /// `authenticated` and `apex` are what this layer knows and `ldp` doesn't:
@@ -1626,6 +1658,9 @@ pub async fn put(
     let Some(content_type) = content_type(&headers, &body, true) else {
         return missing_content_type();
     };
+    let finish = |w: &mut PodWrite<'_>, container: &str| {
+        give_a_new_collection_its_acl(w, container, &request.storage_root, &request.webid)
+    };
 
     match ldp::put_if(
         &request.pod,
@@ -1637,6 +1672,7 @@ pub async fn put(
         content_type,
         &request.storage_root,
         &preconditions(&headers),
+        &finish,
     ) {
         // LDP's rule, and what every Solid client branches on. The `Link` set
         // is H6's, from the same helper a GET uses, so a client that creates a
@@ -1709,6 +1745,9 @@ pub async fn post(
     } else {
         ldp::RequestedKind::Auto
     };
+    let finish = |w: &mut PodWrite<'_>, container: &str| {
+        give_a_new_collection_its_acl(w, container, &request.storage_root, &request.webid)
+    };
 
     match ldp::append_if(
         &request.pod,
@@ -1722,6 +1761,7 @@ pub async fn post(
         &preconditions(&headers),
         slug,
         requested,
+        &finish,
     ) {
         Ok(ldp::Minted { member, kind }) => {
             let mut response =
@@ -1781,6 +1821,10 @@ pub async fn patch(
         Err(response) => return response,
     };
 
+    let finish = |w: &mut PodWrite<'_>, container: &str| {
+        give_a_new_collection_its_acl(w, container, &request.storage_root, &request.webid)
+    };
+
     // WAC, the preconditions, the patch and the write, in one transaction.
     // The two content-type refusals above come first: RFC 9110 §13.2.1
     // evaluates a precondition only when the request would otherwise succeed.
@@ -1792,6 +1836,7 @@ pub async fn patch(
         patch_body,
         &request.storage_root,
         &preconditions(&headers),
+        &finish,
     ) {
         // H4: creation and modification are not indistinguishable on the
         // wire. The `Link` set is the same one a creating `PUT` sends, so a
@@ -2196,6 +2241,49 @@ mod tests {
             body_text(malformed),
             "/~/at/readme is not a place in the ATProto namespace: /~/at/ holds \
              collections named by NSIDs, and records named by record keys"
+        );
+    }
+
+    #[test]
+    fn a_new_collections_acls_are_written_once_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+        let pod = stores.pod(uuid::Uuid::new_v4()).unwrap();
+        let root = "https://alice.brolly.test/~/";
+        let webid = "https://alice.brolly.test/profile#me";
+        let container = format!("{root}at/com.example.thing/");
+        pod.write(|w| {
+            w.create_root(root)?;
+            give_a_new_collection_its_acl(w, &container, root, webid)
+        })
+        .unwrap();
+        let read = pod.read_store();
+        let first = read
+            .meta(&format!("{container}.acl"))
+            .unwrap()
+            .unwrap()
+            .version;
+        let namespace = read
+            .meta(&format!("{root}at/.acl"))
+            .unwrap()
+            .unwrap()
+            .version;
+        pod.write(|w| give_a_new_collection_its_acl(w, &container, root, webid))
+            .unwrap();
+        let read = pod.read_store();
+        assert_eq!(
+            read.meta(&format!("{container}.acl"))
+                .unwrap()
+                .unwrap()
+                .version,
+            first
+        );
+        assert_eq!(
+            read.meta(&format!("{root}at/.acl"))
+                .unwrap()
+                .unwrap()
+                .version,
+            namespace
         );
     }
 

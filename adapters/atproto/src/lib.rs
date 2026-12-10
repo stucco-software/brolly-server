@@ -16,6 +16,7 @@ pub mod head;
 pub mod identity;
 pub mod ingest;
 pub mod keys;
+pub mod layout;
 pub mod legacy;
 pub mod lexicon;
 pub mod oauth;
