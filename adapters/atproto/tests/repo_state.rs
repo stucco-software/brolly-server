@@ -42,6 +42,10 @@ async fn a_repo_records_where_it_points() {
         loaded.rev, rev,
         "the stored rev is the genesis commit's own"
     );
+    assert_eq!(
+        loaded.announced_rev, rev,
+        "no event announces genesis; a new repo's first #commit names it as since (stage 4c, H1)"
+    );
 }
 
 #[tokio::test]

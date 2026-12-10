@@ -219,6 +219,8 @@ mod tests {
         RepoState {
             root_cid: root.to_string(),
             rev: tid(rev),
+            // The books play no part in the current-head rule.
+            announced_rev: tid(rev),
         }
     }
 

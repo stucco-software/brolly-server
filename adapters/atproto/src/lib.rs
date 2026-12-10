@@ -7,6 +7,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod blocks;
+pub mod books;
 pub mod client_assertion;
 pub mod client_metadata;
 pub mod data_model;

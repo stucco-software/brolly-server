@@ -20,11 +20,16 @@ use brolly_identity::db::DbError;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// A repo's current position.
+/// A repo's current position, as the mirror holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoState {
     pub root_cid: String,
     pub rev: Tid,
+    /// The rev of the last `#commit` or `#sync` the firehose holds for this
+    /// repo (stage 4c, H4), moved only by the transaction that appended it
+    /// (`books`). Genesis sets it to the genesis rev, which no event
+    /// announces.
+    pub announced_rev: Tid,
 }
 
 /// Why an advance failed.
@@ -98,16 +103,17 @@ pub async fn create(
 }
 
 pub async fn load(pool: &PgPool, user_id: Uuid) -> Result<Option<RepoState>, DbError> {
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT root_cid, rev FROM atproto_repos WHERE user_id = $1")
+    let row: Option<(String, String, String)> =
+        sqlx::query_as("SELECT root_cid, rev, announced_rev FROM atproto_repos WHERE user_id = $1")
             .bind(user_id)
             .fetch_optional(pool)
             .await?;
 
-    row.map(|(root_cid, rev)| {
+    row.map(|(root_cid, rev, announced_rev)| {
         Ok(RepoState {
             root_cid,
             rev: parse_rev(rev)?,
+            announced_rev: parse_rev(announced_rev)?,
         })
     })
     .transpose()
