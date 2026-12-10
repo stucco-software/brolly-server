@@ -46,9 +46,9 @@ impl MemberLocks {
 /// member's next write.
 ///
 /// Detached, not immortal: a runtime shutting down cancels the task
-/// silently, wherever it is. A write committed and not yet copied is then
-/// missing from the pod until `brolly-admin atproto resync` repairs it;
-/// its firehose event, if not yet recorded, is not repaired.
+/// silently, wherever it is. The member's dirty row (stage 4c, H4) outlives
+/// it: the recovery pass announces a commit whose event was not recorded and
+/// catches up a pod copy that did not land.
 pub fn finish_holding<T: Send + 'static>(
     serial: OwnedMutexGuard<()>,
     work: impl Future<Output = T> + Send + 'static,

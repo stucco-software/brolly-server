@@ -1709,7 +1709,8 @@ pub(crate) struct CopyOutcome {
 /// An absent or older head means the pod is already behind: the records
 /// still land, the head stays, and catch-up brings it up (H10). Best effort
 /// until the one write path: the repo is what the network syncs, so a
-/// failure is logged and leaves the pod behind, which resync repairs.
+/// failure is logged and leaves the pod behind, which the recovery pass
+/// repairs (stage 4c, H4).
 async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> CopyOutcome {
     let lost = CopyOutcome {
         records: false,
@@ -1870,8 +1871,8 @@ async fn commit_write(
 /// A task that failed — it panicked — after the head moved still answers
 /// the commit that landed, because a 500 there would invite the client to
 /// retry a write that is already in the repo: the announcement or the pod
-/// copy may be missing, which is logged, and `brolly-admin atproto resync`
-/// repairs the pod (not the firehose). A task that failed before anything
+/// copy may be missing, which is logged, and the recovery pass repairs
+/// both (stage 4c, H4). A task that failed before anything
 /// is known to have landed answers 500, saying the write may have landed and
 /// to check with getRecord before retrying.
 // The same `Result<_, Response>` `commit_write` and `perform_write` return;
@@ -1888,7 +1889,7 @@ fn settle<T>(
     if let Ok(landed) = committed.try_recv() {
         tracing::error!(
             error = %failure,
-            "a committed write's follow-through did not finish: its announcement or pod copy may be missing; resync repairs the pod"
+            "a committed write's follow-through did not finish: its announcement or pod copy may be missing; the recovery pass repairs them"
         );
         return Ok(landed);
     }

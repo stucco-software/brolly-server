@@ -14,6 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use brolly_domain::syntax::{self, ReadFormat};
 use brolly_identity::db;
+use brolly_server::recovery::{self, PassReport};
 use brolly_server::{AppState, app};
 use brolly_store::resources::PodRead;
 use brolly_test_support::atproto::{CREATED_AT, post, tid};
@@ -41,6 +42,9 @@ struct Harness {
     /// The instance's nonce secret, kept so tests can mint the nonces a real
     /// client would carry in its proofs' `nonce` claim (stage 2, C).
     nonce_secret: [u8; 64],
+    /// The state the router was built from, so a test can run the recovery
+    /// pass against the same pool, stores, locks and channel (stage 4c, H4).
+    state: AppState,
 }
 
 async fn harness() -> Harness {
@@ -68,82 +72,73 @@ async fn harness_with(appview: Option<std::sync::Arc<brolly_server::appview::App
     let nonce_secret = brolly_identity::dpop::load_or_create_nonce_secret(&db.pool)
         .await
         .expect("nonce secret");
-    let router = app(
-        AppState {
-            pool: db.pool.clone(),
-            base_domain: BASE.into(),
-            instance_name: BASE.to_string(),
-            instance_description: "A private community server.".to_string(),
-            source_url: brolly_server::SOURCE_URL_DEFAULT.to_string(),
-            terms_url: None,
-            privacy_url: None,
-            theme_css: false,
-            public_registration: false,
-            front_end: brolly_server::FrontEnd::default(),
-            limiter: std::sync::Arc::new(brolly_server::ratelimit::Limiter::new()),
-            www_redirect: None,
-            max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
-            pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
-            member_locks: Default::default(),
-            stores: std::sync::Arc::clone(&stores),
-            provider_key: std::sync::Arc::new(
-                brolly_solid::oidc::store::load_or_create_key(&db.pool)
-                    .await
-                    .expect("provider key"),
-            ),
-            instance_actor: std::sync::Arc::new(
-                brolly_identity::instance::load_or_create(
-                    &db.pool,
-                    brolly_activitypub::keys::generate,
-                )
+    let state = AppState {
+        pool: db.pool.clone(),
+        base_domain: BASE.into(),
+        instance_name: BASE.to_string(),
+        instance_description: "A private community server.".to_string(),
+        source_url: brolly_server::SOURCE_URL_DEFAULT.to_string(),
+        terms_url: None,
+        privacy_url: None,
+        theme_css: false,
+        public_registration: false,
+        front_end: brolly_server::FrontEnd::default(),
+        limiter: std::sync::Arc::new(brolly_server::ratelimit::Limiter::new()),
+        www_redirect: None,
+        max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
+        pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
+        member_locks: Default::default(),
+        stores: std::sync::Arc::clone(&stores),
+        provider_key: std::sync::Arc::new(
+            brolly_solid::oidc::store::load_or_create_key(&db.pool)
+                .await
+                .expect("provider key"),
+        ),
+        instance_actor: std::sync::Arc::new(
+            brolly_identity::instance::load_or_create(&db.pool, brolly_activitypub::keys::generate)
                 .await
                 .expect("instance actor"),
-            ),
-            dpop_nonce_secret: nonce_secret,
-            plc_client: None,
-            appview,
-            commits: commits.clone(),
-            // an_xrpc_write_proof_is_good_for_one_request pushes a PAR as this
-            // client, so it's registered exactly as production would accept it.
-            clients: std::sync::Arc::new(
-                brolly_server::client_metadata::StaticClients::default()
-                    .with(
-                        OAUTH_CLIENT,
-                        &serde_json::json!({
-                            "client_id": OAUTH_CLIENT,
-                            "redirect_uris": [OAUTH_REDIRECT],
-                            "scope": OAUTH_SCOPE,
-                            "grant_types": ["authorization_code", "refresh_token"],
-                            "response_types": ["code"],
-                            "token_endpoint_auth_method": "none",
-                            "application_type": "web",
-                            "dpop_bound_access_tokens": true,
-                        })
-                        .to_string(),
-                    )
-                    .expect("the XRPC test client's metadata validates"),
-            ),
-            client_jwks: std::sync::Arc::new(
-                brolly_server::client_metadata::StaticDocuments::default(),
-            ),
-            solid_clients: std::sync::Arc::new(
-                brolly_server::client_metadata::StaticClientDocuments::default(),
-            ),
-            // The remote path's lookups (spec 6, H5): empty here, as a fetch
-            // that finds nothing would be — these tests never leave the
-            // instance.
-            issuer_discovery: std::sync::Arc::new(
-                brolly_server::client_metadata::StaticDocuments::default(),
-            ),
-            issuer_jwks: std::sync::Arc::new(
-                brolly_server::client_metadata::StaticDocuments::default(),
-            ),
-            webid_documents: std::sync::Arc::new(
-                brolly_server::client_metadata::StaticDocuments::default(),
-            ),
-        },
-        "server/static",
-    );
+        ),
+        dpop_nonce_secret: nonce_secret,
+        plc_client: None,
+        appview,
+        commits: commits.clone(),
+        // an_xrpc_write_proof_is_good_for_one_request pushes a PAR as this
+        // client, so it's registered exactly as production would accept it.
+        clients: std::sync::Arc::new(
+            brolly_server::client_metadata::StaticClients::default()
+                .with(
+                    OAUTH_CLIENT,
+                    &serde_json::json!({
+                        "client_id": OAUTH_CLIENT,
+                        "redirect_uris": [OAUTH_REDIRECT],
+                        "scope": OAUTH_SCOPE,
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "response_types": ["code"],
+                        "token_endpoint_auth_method": "none",
+                        "application_type": "web",
+                        "dpop_bound_access_tokens": true,
+                    })
+                    .to_string(),
+                )
+                .expect("the XRPC test client's metadata validates"),
+        ),
+        client_jwks: std::sync::Arc::new(brolly_server::client_metadata::StaticDocuments::default()),
+        solid_clients: std::sync::Arc::new(
+            brolly_server::client_metadata::StaticClientDocuments::default(),
+        ),
+        // The remote path's lookups (spec 6, H5): empty here, as a fetch
+        // that finds nothing would be — these tests never leave the
+        // instance.
+        issuer_discovery: std::sync::Arc::new(
+            brolly_server::client_metadata::StaticDocuments::default(),
+        ),
+        issuer_jwks: std::sync::Arc::new(brolly_server::client_metadata::StaticDocuments::default()),
+        webid_documents: std::sync::Arc::new(
+            brolly_server::client_metadata::StaticDocuments::default(),
+        ),
+    };
+    let router = app(state.clone(), "server/static");
     Harness {
         db,
         _dir: dir,
@@ -151,6 +146,7 @@ async fn harness_with(appview: Option<std::sync::Arc<brolly_server::appview::App
         stores,
         commits,
         nonce_secret,
+        state,
     }
 }
 
@@ -3581,6 +3577,487 @@ async fn a_write_whose_base_rev_is_not_its_commits_since_is_left_for_the_pass() 
         is_dirty(&h, user_id).await,
         "a refused announcement keeps the row"
     );
+}
+
+#[tokio::test]
+async fn the_pass_repairs_a_lost_announcement_with_one_sync() {
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    refuse_inserts_into(&h, "atproto_firehose").await;
+    create(&h, &cookie, POST, &tid(1), post("unannounced")).await;
+    allow_inserts_into(&h, "atproto_firehose").await;
+    let mut witness = h.commits.subscribe();
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            synced: 1,
+            cleared: 1,
+            ..PassReport::default()
+        }
+    );
+
+    let mirror = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mirror.announced_rev, mirror.rev);
+    assert!(!is_dirty(&h, user_id).await);
+    match all_events(&h).await.as_slice() {
+        [brolly_atproto::firehose::Event::Sync(sync)] => {
+            assert_eq!(sync.rev, mirror.rev.as_str());
+            assert_eq!(sync.commit_cid, mirror.root_cid);
+        }
+        other => panic!("expected one #sync, got {other:?}"),
+    }
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(5), witness.recv())
+        .await
+        .expect("the pass broadcasts what it logged")
+        .unwrap();
+    assert!(matches!(sent, brolly_atproto::firehose::Event::Sync(_)));
+
+    // Nothing is announced twice.
+    assert_eq!(recovery::pass(&h.state).await, PassReport::default());
+    assert_eq!(all_events(&h).await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_pass_catches_up_a_pod_behind_its_mirror() {
+    // An old-path pod copy lost: the record and the head missing from the
+    // pod. Catch-up rebuilds the records from the mirror's MST and writes
+    // the pod head (H10, before Rollout 3: the old location).
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, POST, &tid(1), post("lost from the pod")).await;
+    let pod = h.stores.pod(user_id).unwrap();
+    let root = brolly_identity::routing::storage_root("alice", BASE);
+    brolly_atproto::ingest::in_one_write(&pod, |w| {
+        brolly_atproto::ingest::remove_resource(w, &root, &resource(POST, &tid(1)))
+    })
+    .unwrap();
+    lose_the_pod_head(&h, user_id);
+    brolly_atproto::books::mark_dirty(&h.db.pool, user_id)
+        .await
+        .unwrap();
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            caught_up: 1,
+            cleared: 1,
+            ..PassReport::default()
+        }
+    );
+
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(1))).unwrap()["text"],
+        "lost from the pod"
+    );
+    let head = brolly_atproto::head::read(&pod.read_store())
+        .unwrap()
+        .expect("the pod head, written by the catch-up");
+    let mirror = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((head.root, head.rev), (mirror.root_cid, mirror.rev));
+    assert!(!is_dirty(&h, user_id).await);
+    assert_eq!(
+        all_events(&h).await.len(),
+        1,
+        "nothing was unannounced: no #sync"
+    );
+}
+
+#[tokio::test]
+async fn the_pass_catches_up_an_inactive_member_too() {
+    // Their repo state is still true; the pass has no activity check.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, POST, &tid(1), post("before")).await;
+    lose_the_pod_head(&h, user_id);
+    brolly_atproto::books::mark_dirty(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(user_id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(report.caught_up, 1, "{report:?}");
+    let pod = h.stores.pod(user_id).unwrap();
+    assert!(
+        brolly_atproto::head::read(&pod.read_store())
+            .unwrap()
+            .is_some()
+    );
+    assert!(!is_dirty(&h, user_id).await);
+}
+
+#[tokio::test]
+async fn the_pass_deletes_a_row_with_nothing_to_repair() {
+    // W0 lost its announcement and W1 announced the #sync: everything is
+    // announced and the pod is level, so the row just goes.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    refuse_inserts_into(&h, "atproto_firehose").await;
+    create(&h, &cookie, POST, &tid(1), post("W0")).await;
+    allow_inserts_into(&h, "atproto_firehose").await;
+    create(&h, &cookie, POST, &tid(2), post("W1")).await;
+    assert!(is_dirty(&h, user_id).await);
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            cleared: 1,
+            ..PassReport::default()
+        }
+    );
+    assert!(!is_dirty(&h, user_id).await);
+    assert_eq!(all_events(&h).await.len(), 1, "only W1's #sync");
+}
+
+#[tokio::test]
+async fn the_pass_leaves_a_member_whose_pod_cannot_be_opened() {
+    let h = harness().await;
+    let user = db::create_user(&h.db.pool, "bob", None, "correct-horse-battery", "member")
+        .await
+        .unwrap();
+    let genesis = brolly_atproto::tid::Tid::new(tid(1)).unwrap();
+    brolly_atproto::state::create(&h.db.pool, user.id, "bafyreinotread", &genesis)
+        .await
+        .unwrap();
+    // A file where the pod's directory would be: the store can't open it.
+    std::fs::write(
+        h._dir.path().join("users").join(user.id.to_string()),
+        b"not a pod",
+    )
+    .unwrap();
+    brolly_atproto::books::mark_dirty(&h.db.pool, user.id)
+        .await
+        .unwrap();
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            failed: 1,
+            ..PassReport::default()
+        }
+    );
+    assert!(is_dirty(&h, user.id).await, "left for the next pass");
+}
+
+#[tokio::test]
+async fn the_spawned_pass_runs_at_once() {
+    // The startup run (H4): the first tick is immediate, not a minute away.
+    let h = harness().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    brolly_atproto::books::mark_dirty(&h.db.pool, user_id)
+        .await
+        .unwrap();
+
+    recovery::spawn(h.state.clone());
+    for _ in 0..100 {
+        if !is_dirty(&h, user_id).await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the spawned pass did not run within five seconds");
+}
+
+/// Take the pod's storage root away: its `pim:Storage` type, in whatever
+/// graph holds it, through the test-only raw store (so the metadata graph is
+/// never named here). Every resource write is then refused with `NoRoot` — a
+/// real store failure for the old path's pod copy — while the head graph
+/// still reads. Returns what it took, for [`restore_the_storage_root`].
+fn take_the_storage_root(h: &Harness, user: uuid::Uuid) -> Vec<oxigraph::model::Quad> {
+    let pod = h.stores.pod(user).unwrap();
+    let raw = pod.raw_store();
+    let storage: Vec<oxigraph::model::Quad> = raw
+        .quads_for_pattern(
+            None,
+            Some(NamedNodeRef::new_unchecked(brolly_domain::vocab::RDF_TYPE)),
+            Some(NamedNodeRef::new_unchecked(brolly_domain::vocab::PIM_STORAGE).into()),
+            None,
+        )
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!storage.is_empty(), "the pod has a storage root to take");
+    for quad in &storage {
+        raw.remove(quad).unwrap();
+    }
+    storage
+}
+
+fn restore_the_storage_root(h: &Harness, user: uuid::Uuid, storage: &[oxigraph::model::Quad]) {
+    let pod = h.stores.pod(user).unwrap();
+    for quad in storage {
+        pod.raw_store().insert(quad).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_pass_catches_up_after_a_pod_copy_the_store_refused() {
+    // A real old-path pod-copy failure: the commit and its announcement land,
+    // the store refuses the copy, so neither the record nor the head moves
+    // and the row stays. Once the store takes writes again, the pass
+    // rebuilds the pod from the mirror (H4, H10).
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let genesis = pod_head(&h, user_id).expect("genesis wrote the pod head");
+    let storage = take_the_storage_root(&h, user_id);
+
+    create(
+        &h,
+        &cookie,
+        POST,
+        &tid(1),
+        post("the store refused the copy"),
+    )
+    .await;
+    let pod = h.stores.pod(user_id).unwrap();
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(1))),
+        None,
+        "the copy did not land"
+    );
+    assert_eq!(
+        pod_head(&h, user_id),
+        Some(genesis),
+        "nor did the head move"
+    );
+    assert!(is_dirty(&h, user_id).await);
+    let (rev, announced) = mirror_books(&h, user_id).await;
+    assert_eq!(announced, rev, "the announcement itself was in order");
+
+    restore_the_storage_root(&h, user_id, &storage);
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            caught_up: 1,
+            cleared: 1,
+            ..PassReport::default()
+        }
+    );
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(1))).unwrap()["text"],
+        "the store refused the copy"
+    );
+    assert_pod_head_at_the_mirror(&h, user_id, "the pass").await;
+    assert!(!is_dirty(&h, user_id).await);
+}
+
+#[tokio::test]
+async fn the_pass_repairs_a_pod_whose_refused_write_kept_the_row() {
+    // A write refused while the pod is behind leaves the row it found: only
+    // a write that landed everything in order may clear it (H3 step 7, H4).
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    lose_the_pod_head(&h, user_id);
+    create(&h, &cookie, POST, &tid(1), post("copied, headless")).await;
+    assert!(is_dirty(&h, user_id).await);
+
+    let refused = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": POST, "rkey": tid(1), "record": post("occupied")}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused.text()
+    );
+    assert_eq!(refused.json()["error"], "InvalidSwap");
+    assert!(is_dirty(&h, user_id).await, "the refusal kept the row");
+    assert_eq!(pod_head(&h, user_id), None, "and the pod is still behind");
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            caught_up: 1,
+            cleared: 1,
+            ..PassReport::default()
+        }
+    );
+    assert_pod_head_at_the_mirror(&h, user_id, "the pass").await;
+}
+
+#[tokio::test]
+async fn the_pass_announces_a_gap_from_before_the_migration() {
+    // The migration backfills announced_rev from the log and marks dirty
+    // every repo whose last announcement is behind its head (H1): the pass
+    // then announces that gap with exactly one #sync at the head.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let genesis_rev = mirror(&h, user_id).await.rev;
+    create(
+        &h,
+        &cookie,
+        POST,
+        &tid(1),
+        post("announced, then forgotten"),
+    )
+    .await;
+    // What the backfill leaves for a repo whose last #commit is missing.
+    sqlx::query("UPDATE atproto_repos SET announced_rev = $1 WHERE user_id = $2")
+        .bind(genesis_rev.as_str())
+        .bind(user_id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    brolly_atproto::books::mark_dirty(&h.db.pool, user_id)
+        .await
+        .unwrap();
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            synced: 1,
+            cleared: 1,
+            ..PassReport::default()
+        }
+    );
+    let head = mirror(&h, user_id).await;
+    let syncs: Vec<_> = all_events(&h)
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            brolly_atproto::firehose::Event::Sync(sync) => Some(sync),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(syncs.len(), 1, "exactly one #sync");
+    assert_eq!(
+        (syncs[0].commit_cid.as_str(), syncs[0].rev.as_str()),
+        (head.root_cid.as_str(), head.rev.as_str())
+    );
+    assert_eq!(head.announced_rev, head.rev);
+    assert!(!is_dirty(&h, user_id).await);
+}
+
+/// Wait until some statement in the test database is waiting on a lock: the
+/// pass has reached the row a test transaction holds.
+async fn until_a_lock_is_awaited(h: &Harness) {
+    for _ in 0..200 {
+        let (waiting,): (i64,) = sqlx::query_as("SELECT count(*) FROM pg_locks WHERE NOT granted")
+            .fetch_one(&h.db.pool)
+            .await
+            .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("nothing came to wait on the held row within five seconds");
+}
+
+#[tokio::test]
+async fn a_sync_another_actor_already_announced_is_cleared_not_retried() {
+    // Plan note 10: the books refuse a #sync that is no longer past what was
+    // announced (Stale). For the pass that means someone else announced
+    // first; nothing is left to repair, so the row goes, and it is not a
+    // failure to retry on every pass. Here a transaction holding the repo
+    // row announces "first", while the pass waits on that row.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    refuse_inserts_into(&h, "atproto_firehose").await;
+    create(&h, &cookie, POST, &tid(1), post("unannounced")).await;
+    allow_inserts_into(&h, "atproto_firehose").await;
+    assert!(is_dirty(&h, user_id).await);
+
+    let mut other = h.db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM atproto_repos WHERE user_id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let state = h.state.clone();
+    let running = tokio::spawn(async move { recovery::pass(&state).await });
+    until_a_lock_is_awaited(&h).await;
+    sqlx::query("UPDATE atproto_repos SET announced_rev = rev WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    other.commit().await.unwrap();
+
+    let report = running.await.unwrap();
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            cleared: 1,
+            ..PassReport::default()
+        }
+    );
+    assert!(!is_dirty(&h, user_id).await, "the row went");
+    assert!(all_events(&h).await.is_empty(), "the pass appended nothing");
+    assert_eq!(recovery::pass(&h.state).await, PassReport::default());
+}
+
+#[tokio::test]
+async fn an_aborted_pass_holds_the_member_lock_until_its_repair_ends() {
+    // The repair runs in its own task holding the member's lock, so a pass
+    // dropped mid-repair can't release the lock while the repair (and its
+    // pod work) runs on: a write would otherwise race it.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    refuse_inserts_into(&h, "atproto_firehose").await;
+    create(&h, &cookie, POST, &tid(1), post("unannounced")).await;
+    allow_inserts_into(&h, "atproto_firehose").await;
+
+    let mut other = h.db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM atproto_repos WHERE user_id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let state = h.state.clone();
+    let running = tokio::spawn(async move { recovery::pass(&state).await });
+    until_a_lock_is_awaited(&h).await;
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+
+    let briefly = std::time::Duration::from_millis(200);
+    assert!(
+        tokio::time::timeout(briefly, h.state.member_locks.lock(user_id))
+            .await
+            .is_err(),
+        "the repair still holds the member's lock"
+    );
+    other.commit().await.unwrap();
+    let held = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        h.state.member_locks.lock(user_id),
+    )
+    .await
+    .expect("the repair ends and lets the lock go");
+    drop(held);
+    assert!(!is_dirty(&h, user_id).await, "and it finished its repair");
+    assert!(matches!(
+        all_events(&h).await.as_slice(),
+        [brolly_atproto::firehose::Event::Sync(_)]
+    ));
 }
 
 #[tokio::test]
@@ -8056,19 +8533,19 @@ async fn a_pod_head_ahead_of_the_mirror_refuses_old_path_writes_until_the_mirror
         Some(ahead.clone())
     );
 
-    // The pass's repair, by hand (stage 4c, H4): one #sync at the pod head,
-    // which moves the mirror and what was announced forward together.
-    let mut tx = h.db.pool.begin().await.unwrap();
-    brolly_atproto::books::sync_in(
-        &mut tx,
-        user_id,
-        &format!("did:web:alice.{BASE}"),
-        &ahead,
-        &ahead_rev,
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
+    // The pass's repair (stage 4c, H4): the refused write left its row, and
+    // the pod head is past what was announced, so one #sync at the pod head
+    // moves the mirror and what was announced forward together.
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            synced: 1,
+            cleared: 1,
+            ..PassReport::default()
+        }
+    );
     write_post(&h, &cookie, POST, FIVE[2], "lands").await;
     let events = commits(&h.db.pool).await;
     let last = events.last().unwrap();

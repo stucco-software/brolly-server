@@ -231,6 +231,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.commits.clone(),
     ));
 
+    // The recovery pass (stage 4c, H4): once now, then every minute. After
+    // the bind, so a slow first pass can't fail a healthcheck; it repairs
+    // lost announcements with one #sync and catches up pods left behind
+    // their mirror.
+    brolly_server::recovery::spawn(state.clone());
+
     // `requestCrawl` (stage 3, E): off unless `BROLLY_RELAY_URL` is set.
     // After the bind, so a relay that crawls straight back finds the port
     // listening; in its own task, so a relay that is down never delays the

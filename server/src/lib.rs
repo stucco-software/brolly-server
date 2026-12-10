@@ -35,6 +35,7 @@ pub mod pod;
 pub mod profile;
 pub mod provision;
 pub mod ratelimit;
+pub mod recovery;
 pub mod relay;
 pub mod solid_oidc;
 pub mod tls;
