@@ -207,14 +207,353 @@ async fn the_mirror_moves_forward_only() {
     );
 
     // The guard, not a path anything takes (every caller syncs at the
-    // current head): an older head never moves the mirror or what was
-    // announced backwards.
-    sync(&pool, user, &c1.cid, &c1.rev).await;
+    // current head): an older head, or the same one again, is refused. It
+    // would rewind a consumer (Decision I), so nothing is appended and
+    // nothing moves.
+    let before = log_len(&pool).await;
+    for (root, rev) in [(&c1.cid, &c1.rev), (&c2.cid, &c2.rev)] {
+        let mut tx = pool.begin().await.unwrap();
+        let refused = books::sync_in(&mut tx, user, DID, root, rev).await;
+        assert!(
+            matches!(refused, Err(books::Error::Stale { .. })),
+            "{refused:?}"
+        );
+        tx.commit().await.unwrap();
+    }
+    // Nor is a #commit replayed past what was announced.
+    let mut tx = pool.begin().await.unwrap();
+    let refused = books::announce_in(&mut tx, user, &c1.rev, &c2.new_commit()).await;
+    assert!(
+        matches!(refused, Err(books::Error::Stale { .. })),
+        "{refused:?}"
+    );
+    tx.commit().await.unwrap();
+
+    assert_eq!(log_len(&pool).await, before, "the log did not grow");
     let mirror = state::load(&pool, user).await.unwrap().unwrap();
     assert_eq!(
         (mirror.root_cid, mirror.rev, mirror.announced_rev),
         (c2.cid.clone(), c2.rev.clone(), c2.rev.clone())
     );
+}
+
+/// Every row of the log, of any kind, and every op row.
+async fn log_len(pool: &PgPool) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM atproto_firehose),
+                (SELECT count(*) FROM atproto_firehose_ops)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_fork_at_the_mirrors_rev_is_refused() {
+    // The old path moved the mirror to c1 and has not announced it yet. A
+    // different commit at the same rev is a fork, not that commit: neither
+    // a #commit nor a #sync may name it.
+    let (_db, pool) = fresh().await;
+    let (user, genesis) = a_repo(&pool).await;
+    let c1 = Commit::after(1, &genesis);
+    advance(&pool, user, &a_cid("commit0"), &c1).await;
+    let fork = Commit {
+        cid: a_cid("fork1"),
+        rev: c1.rev.clone(),
+        ..Commit::after(1, &genesis)
+    };
+
+    let mut tx = pool.begin().await.unwrap();
+    let refused = books::announce_in(&mut tx, user, &genesis, &fork.new_commit()).await;
+    assert!(
+        matches!(refused, Err(books::Error::Stale { .. })),
+        "{refused:?}"
+    );
+    let refused = books::sync_in(&mut tx, user, DID, &fork.cid, &fork.rev).await;
+    assert!(
+        matches!(refused, Err(books::Error::Stale { .. })),
+        "{refused:?}"
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(log_len(&pool).await, (0, 0));
+    let mirror = state::load(&pool, user).await.unwrap().unwrap();
+    assert_eq!(
+        (mirror.root_cid, mirror.rev, mirror.announced_rev),
+        (c1.cid.clone(), c1.rev.clone(), genesis.clone())
+    );
+
+    // The commit the mirror does hold is announced: the old path's case.
+    assert!(matches!(
+        announce(&pool, user, &genesis, &c1).await,
+        Announced::Commit(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_commit_whose_since_is_not_its_base_is_refused() {
+    let (_db, pool) = fresh().await;
+    let (user, genesis) = a_repo(&pool).await;
+    let c1 = Commit::after(1, &genesis);
+    let elsewhere = brolly_atproto::tid::mint_after(&c1.rev);
+
+    let mut tx = pool.begin().await.unwrap();
+    let refused = books::announce_in(&mut tx, user, &elsewhere, &c1.new_commit()).await;
+    assert!(
+        matches!(refused, Err(books::Error::BaseMismatch { .. })),
+        "{refused:?}"
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(log_len(&pool).await, (0, 0));
+    assert_eq!(
+        state::load(&pool, user).await.unwrap().unwrap().rev,
+        genesis
+    );
+}
+
+#[tokio::test]
+async fn a_sync_is_one_row_at_its_head() {
+    let (_db, pool) = fresh().await;
+    let (user, genesis) = a_repo(&pool).await;
+    let c1 = Commit::after(1, &genesis);
+
+    let event = sync(&pool, user, &c1.cid, &c1.rev).await;
+    assert_eq!(
+        (
+            event.did.as_str(),
+            event.commit_cid.as_str(),
+            event.rev.as_str()
+        ),
+        (DID, c1.cid.as_str(), c1.rev.as_str())
+    );
+    let (kind, seq): (String, i64) = sqlx::query_as("SELECT kind, seq FROM atproto_firehose")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((kind.as_str(), seq), ("sync", event.seq));
+    assert_eq!(log_len(&pool).await, (1, 0), "one row, no ops");
+    assert!(matches!(
+        firehose::since(&pool, None, 10).await.unwrap().as_slice(),
+        [firehose::Event::Sync(logged)] if *logged == event
+    ));
+}
+
+#[tokio::test]
+async fn a_sync_that_rolls_back_claims_nothing() {
+    let (_db, pool) = fresh().await;
+    let (user, genesis) = a_repo(&pool).await;
+    let c1 = Commit::after(1, &genesis);
+
+    let mut tx = pool.begin().await.unwrap();
+    books::sync_in(&mut tx, user, DID, &c1.cid, &c1.rev)
+        .await
+        .unwrap();
+    drop(tx);
+
+    let mirror = state::load(&pool, user).await.unwrap().unwrap();
+    assert_eq!(
+        (mirror.root_cid, mirror.rev, mirror.announced_rev),
+        (a_cid("commit0"), genesis.clone(), genesis)
+    );
+    assert_eq!(log_len(&pool).await, (0, 0));
+}
+
+/// Wait until some other session on this database is blocked on a lock:
+/// the spawned transaction under test has reached the row it waits for.
+async fn until_a_session_waits_on_a_lock(pool: &PgPool) {
+    for _ in 0..200 {
+        let (waiting,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("no session ever waited on a lock");
+}
+
+/// Tx1 announces c1 and holds; tx2 announces c2 on c1 and waits on the
+/// mirror row; tx1 commits or rolls back; then tx2 finishes.
+async fn two_writers(
+    commit_first: bool,
+) -> (brolly_test_support::TestDb, PgPool, Uuid, Commit, Announced) {
+    let (db, pool) = fresh().await;
+    let (user, genesis) = a_repo(&pool).await;
+    let c1 = Commit::after(1, &genesis);
+    let c2 = Commit::after(2, &c1.rev);
+    let c2_rev = c2.rev.clone();
+
+    let mut tx1 = pool.begin().await.unwrap();
+    assert!(matches!(
+        books::announce_in(&mut tx1, user, &genesis, &c1.new_commit())
+            .await
+            .unwrap(),
+        Announced::Commit(_)
+    ));
+
+    let second = tokio::spawn({
+        let pool = pool.clone();
+        let base = c1.rev.clone();
+        async move {
+            let mut tx2 = pool.begin().await.unwrap();
+            let announced = books::announce_in(&mut tx2, user, &base, &c2.new_commit())
+                .await
+                .unwrap();
+            tx2.commit().await.unwrap();
+            (announced, c2)
+        }
+    });
+    until_a_session_waits_on_a_lock(&pool).await;
+    assert!(!second.is_finished(), "tx2 waits on tx1's mirror row");
+
+    if commit_first {
+        tx1.commit().await.unwrap();
+    } else {
+        tx1.rollback().await.unwrap();
+    }
+    let (announced, c2) = second.await.unwrap();
+    assert_eq!(c2.rev, c2_rev);
+    (db, pool, user, c2, announced)
+}
+
+#[tokio::test]
+async fn a_second_writer_waits_and_follows_the_first() {
+    let (_db, pool, user, c2, announced) = two_writers(true).await;
+    let Announced::Commit(event) = announced else {
+        panic!("tx1's #commit landed: c2 follows the announced history");
+    };
+    assert_eq!(event.rev, c2.rev);
+    let mirror = state::load(&pool, user).await.unwrap().unwrap();
+    assert_eq!(
+        (mirror.root_cid, mirror.rev, mirror.announced_rev),
+        (c2.cid.clone(), c2.rev.clone(), c2.rev.clone())
+    );
+    assert_eq!(log_len(&pool).await, (2, 2));
+}
+
+#[tokio::test]
+async fn a_second_writer_after_a_rolled_back_first_is_a_sync() {
+    // tx1's #commit rolled back, so nothing announced c1, and c2 (whose
+    // since is c1) can't be a #commit a consumer could follow. c2's rev is
+    // past the mirror and past what was announced, so it isn't stale: one
+    // #sync at c2.
+    let (_db, pool, user, c2, announced) = two_writers(false).await;
+    let Announced::Sync(event) = announced else {
+        panic!("tx1 rolled back: c2 is past a lost announcement");
+    };
+    assert_eq!(
+        (event.commit_cid.as_str(), event.rev.as_str()),
+        (c2.cid.as_str(), c2.rev.as_str())
+    );
+    let mirror = state::load(&pool, user).await.unwrap().unwrap();
+    assert_eq!(
+        (mirror.root_cid, mirror.rev, mirror.announced_rev),
+        (c2.cid.clone(), c2.rev.clone(), c2.rev.clone())
+    );
+    assert_eq!(log_len(&pool).await, (1, 0));
+}
+
+/// A member's deletion racing the books: tx A holds the member (clearing
+/// their mark, and announcing in `announce_first` order or the other) while
+/// `DELETE FROM users` waits; the delete then completes once A commits.
+/// Before the books took the member's rows in the deletion's order, A's
+/// second statement waited on the delete while the delete waited on A:
+/// "deadlock detected".
+///
+/// With `dirty_cascades_first`, the deletion's cascade reaches
+/// `atproto_dirty_repos` before `atproto_repos`. Postgres fires a delete's
+/// cascades in trigger-name order, and the names carry OIDs, so the order
+/// on a long-lived cluster is not the migrations' order.
+async fn a_deletion_during_the_books(announce_first: bool, dirty_cascades_first: bool) {
+    let (_db, pool) = fresh().await;
+    if dirty_cascades_first {
+        // Re-create the repo's foreign key: its trigger takes a newer OID
+        // than the dirty table's, and sorts after it.
+        sqlx::raw_sql(
+            "ALTER TABLE atproto_repos DROP CONSTRAINT atproto_repos_user_id_fkey;
+             ALTER TABLE atproto_repos ADD CONSTRAINT atproto_repos_user_id_fkey
+               FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let cascades: Vec<(String,)> = sqlx::query_as(
+        "SELECT c.conrelid::regclass::text
+           FROM pg_trigger t JOIN pg_constraint c ON c.oid = t.tgconstraint
+          WHERE t.tgrelid = 'users'::regclass
+            AND c.conrelid IN ('atproto_repos'::regclass, 'atproto_dirty_repos'::regclass)
+            AND t.tgfoid = 'pg_catalog.\"RI_FKey_cascade_del\"'::regproc
+          ORDER BY t.tgname",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let first = if dirty_cascades_first {
+        "atproto_dirty_repos"
+    } else {
+        "atproto_repos"
+    };
+    assert_eq!(
+        cascades.first().map(|(table,)| table.as_str()),
+        Some(first),
+        "the cascade order this case is about: {cascades:?}"
+    );
+    let (user, genesis) = a_repo(&pool).await;
+    books::mark_dirty(&pool, user).await.unwrap();
+    let c1 = Commit::after(1, &genesis);
+
+    let mut tx = pool.begin().await.unwrap();
+    if announce_first {
+        books::sync_in(&mut tx, user, DID, &c1.cid, &c1.rev)
+            .await
+            .unwrap();
+    } else {
+        books::clear_dirty_in(&mut tx, user).await.unwrap();
+    }
+
+    let deletion = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(user)
+                .execute(&pool)
+                .await
+        }
+    });
+    until_a_session_waits_on_a_lock(&pool).await;
+    assert!(!deletion.is_finished(), "the deletion waits on tx A");
+
+    if announce_first {
+        books::clear_dirty_in(&mut tx, user).await.unwrap();
+    } else {
+        books::sync_in(&mut tx, user, DID, &c1.cid, &c1.rev)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let deleted = deletion.await.unwrap().expect("the deletion completes");
+    assert_eq!(deleted.rows_affected(), 1);
+    assert!(state::load(&pool, user).await.unwrap().is_none());
+    assert!(books::dirty(&pool, 10).await.unwrap().is_empty());
+    assert_eq!(log_len(&pool).await, (1, 0), "A's #sync landed");
+}
+
+#[tokio::test]
+async fn clearing_then_syncing_does_not_deadlock_a_deletion() {
+    a_deletion_during_the_books(false, false).await;
+    a_deletion_during_the_books(false, true).await;
+}
+
+#[tokio::test]
+async fn syncing_then_clearing_does_not_deadlock_a_deletion() {
+    a_deletion_during_the_books(true, false).await;
+    a_deletion_during_the_books(true, true).await;
 }
 
 #[tokio::test]
@@ -248,11 +587,10 @@ async fn announcing_for_a_member_with_no_repo_is_an_error() {
     let genesis = Tid::new("3kaaaaaaaaaaa".into()).unwrap();
     let c1 = Commit::after(1, &genesis);
     let mut tx = pool.begin().await.unwrap();
-    assert!(
-        books::announce_in(&mut tx, user, &genesis, &c1.new_commit())
-            .await
-            .is_err()
-    );
+    let refused = books::announce_in(&mut tx, user, &genesis, &c1.new_commit()).await;
+    assert!(matches!(refused, Err(books::Error::NoRepo)), "{refused:?}");
+    let refused = books::sync_in(&mut tx, user, DID, &c1.cid, &c1.rev).await;
+    assert!(matches!(refused, Err(books::Error::NoRepo)), "{refused:?}");
 }
 
 #[tokio::test]
