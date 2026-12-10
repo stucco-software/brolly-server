@@ -8,6 +8,10 @@
 //! **stopped** server — the store refuses a second process — and never
 //! touches anything a record write did not make (Decision I).
 //!
+//! It also moves the pod head (stage 4c, H10): to the head it rebuilt
+//! from, and only when every record landed. It never writes the layout
+//! mark, and never moves a pod head backwards.
+//!
 //! Idempotent: a second run writes nothing.
 
 use std::collections::HashSet;
@@ -24,6 +28,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 
 use crate::blocks::PodBlocks;
+use crate::head::{self, Current};
 use crate::ingest;
 use crate::repo::{self, RepoError};
 use crate::state;
@@ -194,6 +199,39 @@ pub fn reconcile(pod: &Pod, root: &str, webid: &str, records: &[RepoRecord]) -> 
     report
 }
 
+/// [`reconcile`], then move the pod head to `at`, but only when nothing
+/// failed (stage 4c, H10). `reconcile` carries on past a failed write, so a
+/// head written regardless could claim records that never landed.
+///
+/// Never the layout mark: [`head::write`] keeps one it finds and adds none.
+/// Never backwards: a pod head already past `at` stays (callers pass the
+/// current head, so this is a guard, not a path). A head that can't be
+/// written is one more entry in [`Report::failed`], named by [`head::GRAPH`].
+pub fn reconcile_at(
+    pod: &Pod,
+    root: &str,
+    webid: &str,
+    records: &[RepoRecord],
+    at: &Current,
+) -> Report {
+    let mut report = reconcile(pod, root, webid, records);
+    if !report.failed.is_empty() {
+        return report;
+    }
+    let moved = pod.write(|w| {
+        let ahead =
+            head::read(&*w)?.is_some_and(|pod_head| pod_head.rev.as_str() > at.rev.as_str());
+        if !ahead {
+            head::write(w, &at.root, &at.rev)?;
+        }
+        Ok(())
+    });
+    if let Err(e) = moved {
+        report.failed.push((head::GRAPH.to_string(), e.to_string()));
+    }
+    report
+}
+
 /// Is `resource` an RDF document carrying the faithful marker for `nsid`?
 fn is_record_resource(read: &impl PodRead, resource: &str, nsid: &str) -> Result<bool, StoreError> {
     if read
@@ -216,8 +254,41 @@ fn is_record_resource(read: &impl PodRead, resource: &str, nsid: &str) -> Result
         .is_some())
 }
 
-/// Resync one member: their repo's records into their pod. Refuses a member
-/// who is not active, whose pod already answers 404 (`server/src/pod.rs`).
+/// Rebuild one member's record resources from their repo at `head`, then
+/// write the pod head ([`reconcile_at`]). No activity check: the recovery
+/// pass, catch-up and relocation rebuild every pod, active or not (stage
+/// 4c, H4, H10). The pod work runs on a blocking thread, so a large pod
+/// doesn't hold a runtime worker.
+pub async fn rebuild(
+    _pool: &PgPool,
+    stores: &StoreManager,
+    user: &User,
+    base_domain: &str,
+    head: &Current,
+) -> Result<Report, ResyncError> {
+    let root: Cid = head
+        .root
+        .parse()
+        .map_err(|e| RepoError::Repo(format!("the head's root is not a CID: {e}")))?;
+    let mut blocks = PodBlocks::new(stores.repo_blocks(user.id)?);
+    let records = records(&mut blocks, root).await?;
+    let pod = stores.pod(user.id)?;
+    let storage = routing::storage_root(&user.username, base_domain);
+    let webid = webid::webid(&user.username, base_domain);
+    let at = head.clone();
+    tokio::task::spawn_blocking(move || reconcile_at(&pod, &storage, &webid, &records, &at))
+        .await
+        .map_err(|e| {
+            ResyncError::Store(StoreError::Backend(format!(
+                "the resync's pod work did not finish: {e}"
+            )))
+        })
+}
+
+/// Resync one member: their repo's records into their pod, at the current
+/// head (stage 4c, H10), never the mirror alone, so it can't move a pod
+/// head backwards. Refuses a member who is not active, whose pod already
+/// answers 404 (`server/src/pod.rs`).
 pub async fn resync(
     pool: &PgPool,
     stores: &StoreManager,
@@ -227,40 +298,49 @@ pub async fn resync(
     if !user.is_active() {
         return Err(ResyncError::Inactive(user.username.clone()));
     }
-    let head = state::load(pool, user.id)
+    let mirror = state::load(pool, user.id)
         .await
         .map_err(ResyncError::Db)?
         .ok_or_else(|| ResyncError::NoRepo(user.username.clone()))?;
-    let root: Cid = head
-        .root_cid
-        .parse()
-        .map_err(|e| RepoError::Repo(format!("the stored repo root is not a CID: {e}")))?;
-    let mut blocks = PodBlocks::new(stores.repo_blocks(user.id)?);
-    let records = records(&mut blocks, root).await?;
-    let pod = stores.pod(user.id)?;
-    Ok(reconcile(
-        &pod,
-        &routing::storage_root(&user.username, base_domain),
-        &webid::webid(&user.username, base_domain),
-        &records,
-    ))
+    // One snapshot, so the root and the rev are one commit's (plan note 9).
+    let pod_head = stores.pod(user.id)?.read(|r| head::read(r))?;
+    let current = head::current(pod_head.as_ref(), &mirror);
+    rebuild(pool, stores, user, base_domain, &current).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atrium_api::types::string::Tid;
     use serde_json::json;
 
     const ROOT: &str = "https://alice.brolly.test/~/";
     const WEBID: &str = "https://alice.brolly.test/profile#me";
 
-    #[test]
-    fn a_record_that_cannot_be_read_is_reported_kept_and_the_rest_resynced() {
+    fn pod() -> (tempfile::TempDir, std::sync::Arc<Pod>) {
         let dir = tempfile::tempdir().unwrap();
         let manager = StoreManager::open(dir.path(), 4, 60).unwrap();
         let pod = manager.pod(uuid::Uuid::new_v4()).unwrap();
         pod.write(|w| w.create_root(ROOT)).unwrap();
-        let post = |text: &str| json!({"$type": "app.bsky.feed.post", "text": text});
+        (dir, pod)
+    }
+
+    fn post(text: &str) -> Value {
+        json!({"$type": "app.bsky.feed.post", "text": text})
+    }
+
+    /// A head to resync to, at `rev`.
+    fn at(rev: &str) -> Current {
+        Current {
+            root: format!("bafyroot{rev}"),
+            rev: Tid::new(rev.to_string()).unwrap(),
+            pod_behind: true,
+        }
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_reported_kept_the_rest_resynced_and_no_head_written() {
+        let (_dir, pod) = pod();
         let unreadable = ingest::resource_iri(ROOT, "app.bsky.feed.post", "3kaaa");
         ingest::in_one_write(&pod, |w| {
             ingest::write_resource(w, &post("there"), &unreadable, WEBID)
@@ -279,7 +359,7 @@ mod tests {
                 value: Ok(post("written")),
             },
         ];
-        let report = reconcile(&pod, ROOT, WEBID, &records);
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
         assert_eq!((report.written, report.removed), (1, 0), "{report:?}");
         assert_eq!(
             report.failed,
@@ -290,5 +370,47 @@ mod tests {
             Some(post("there")),
             "a record the repo holds but could not be read is never removed"
         );
+        assert_eq!(
+            head::read(&pod.read_store()).unwrap(),
+            None,
+            "a head written after a failure would claim a record that never landed (H10)"
+        );
+    }
+
+    #[test]
+    fn a_clean_resync_writes_the_head_never_moves_one_back_and_adds_no_mark() {
+        let (_dir, pod) = pod();
+        let records = [RepoRecord {
+            collection: "app.bsky.feed.post".into(),
+            rkey: "3kbbb".into(),
+            value: Ok(post("written")),
+        }];
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        assert!(report.failed.is_empty(), "{report:?}");
+        let written = head::read(&pod.read_store()).unwrap().unwrap();
+        assert_eq!(
+            (
+                written.root.as_str(),
+                written.rev.as_str(),
+                written.relocated
+            ),
+            ("bafyroot3kbbbbbbbbbbb", "3kbbbbbbbbbbb", false),
+            "the head, and never the layout mark (H10)"
+        );
+
+        // A head already past the one handed in stays.
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kaaaaaaaaaaa"));
+        assert_eq!(report.unchanged, 1, "{report:?}");
+        assert_eq!(
+            head::read(&pod.read_store()).unwrap().unwrap().rev.as_str(),
+            "3kbbbbbbbbbbb"
+        );
+
+        // A mark already there is kept.
+        pod.write(head::mark_relocated).unwrap();
+        reconcile_at(&pod, ROOT, WEBID, &records, &at("3kccccccccccc"));
+        let marked = head::read(&pod.read_store()).unwrap().unwrap();
+        assert_eq!(marked.rev.as_str(), "3kccccccccccc");
+        assert!(marked.relocated);
     }
 }

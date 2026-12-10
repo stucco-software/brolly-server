@@ -1411,12 +1411,15 @@ enum HeadSwap {
 }
 
 /// A write as it landed: the applied batch and the head it replaced, which
-/// is everything the announcement and the response need.
+/// is everything the announcement, the pod copy and the response need.
 #[derive(Clone)]
 struct Landed {
     applied: brolly_atproto::repo::Applied,
     /// The commit CID the head held before this write moved it.
     prev_cid: String,
+    /// That head's rev. With `prev_cid`, the commit's base: the pod copy
+    /// moves the pod head only from exactly this base (stage 4c, H4).
+    prev_rev: Tid,
 }
 
 /// Perform a write against the head: open, apply, compare-and-set — and for
@@ -1487,6 +1490,7 @@ async fn perform_write(
                 return Ok(Landed {
                     applied,
                     prev_cid: handle.root.to_string(),
+                    prev_rev: handle.rev.clone(),
                 });
             }
             Err(state::AdvanceError::Conflict) => {
@@ -1588,51 +1592,90 @@ async fn announce(state: &AppState, did: &str, landed: &Landed) {
     }
 }
 
+/// What the old path's pod copy did (stage 4c, H4): whether the commit's
+/// records landed, and whether the pod head moved with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CopyOutcome {
+    pub records: bool,
+    pub head: bool,
+}
+
 /// And into the pod: each op is its resource, `/~/{collection}/{rkey}`
-/// (stage 4b, H1–H3).
+/// (stage 4b, H1–H3), all of them in **one** `Pod::write` (stage 4c,
+/// Rollout 1), so the pod head can never claim ops that didn't land.
 ///
 /// A create or update puts the committed record (stage 4a, H1) as the
-/// resource — with the collection's ACL if its container is new, and the
-/// canonical triples in the profile document; a delete removes the resource,
-/// its own `.acl`/`.meta` and its containment, and a resource the member
-/// already deleted over Solid is no error. One `pod.write` per op. Best
-/// effort until part c: the repo is what the network syncs, so a failure is
-/// logged, and `brolly-admin atproto resync` repairs it (H7).
-async fn ingest_written(state: &AppState, user: &User, ops: &[brolly_atproto::repo::AppliedOp]) {
+/// resource, with the collection's ACL if its container is new, and the
+/// canonical triples in the profile document. A delete removes the
+/// resource, its own `.acl`/`.meta` and its containment. A resource the
+/// member already deleted over Solid is no error.
+///
+/// The pod head moves to the commit only when it is at the commit's base
+/// (`landed.prev_cid`, `landed.prev_rev`) (H4), read inside the same write.
+/// An absent or older head means the pod is already behind: the records
+/// still land, the head stays, and catch-up brings it up (H10). Best effort
+/// until the one write path: the repo is what the network syncs, so a
+/// failure is logged and leaves the pod behind, which resync repairs.
+async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> CopyOutcome {
+    let lost = CopyOutcome {
+        records: false,
+        head: false,
+    };
     let Ok(pod) = state.stores.pod(user.id) else {
         tracing::error!(user = %user.id, "the pod is unavailable after a repo write");
-        return;
+        return lost;
     };
     let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
     let webid = webid::webid(&user.username, &state.base_domain);
     let document = webid::profile_document(&user.username, &state.base_domain);
-    for op in ops {
-        let Some((collection, rkey)) = op.path.split_once('/') else {
-            tracing::error!(path = %op.path, "a committed op's path is not collection/rkey");
-            continue;
-        };
-        let resource = ingest::resource_iri(&root, collection, rkey);
-        let written = match (op.action, op.record.as_ref()) {
-            (brolly_atproto::firehose::Action::Delete, _) => {
-                ingest::in_one_write(&pod, |w| ingest::remove_resource(w, &root, &resource))
-                    .map(|_| ())
+    let applied = &landed.applied;
+    let commit = applied.commit.to_string();
+    let copied = ingest::in_one_write(&pod, |w| {
+        for op in &applied.ops {
+            let Some((collection, rkey)) = op.path.split_once('/') else {
+                return Err(ingest::IngestError::NotARecordResource(op.path.clone()));
+            };
+            let resource = ingest::resource_iri(&root, collection, rkey);
+            match (op.action, op.record.as_ref()) {
+                (brolly_atproto::firehose::Action::Delete, _) => {
+                    ingest::remove_resource(w, &root, &resource)?;
+                }
+                (_, Some(committed)) => {
+                    let record = brolly_atproto::data_model::to_json(committed);
+                    ingest::ingest(w, &record, &resource, &webid, &document)?;
+                }
+                // Unreachable through the `PlannedWrite` constructors; refused
+                // rather than skipped, so the head never claims it.
+                (_, None) => {
+                    return Err(ingest::IngestError::Store(
+                        brolly_store::StoreError::Invalid(format!(
+                            "{resource}: a create or update landed without its record"
+                        )),
+                    ));
+                }
             }
-            (_, Some(committed)) => {
-                let record = brolly_atproto::data_model::to_json(committed);
-                // One transaction that commits only whole: the record and, for a
-                // new collection, its ACL — or neither.
-                ingest::in_one_write(&pod, |w| {
-                    ingest::ingest(w, &record, &resource, &webid, &document)
-                })
-                .map(|_| ())
-            }
-            (_, None) => {
-                tracing::error!(%resource, "a create or update landed without its record");
-                continue;
-            }
-        };
-        if let Err(e) = written {
-            tracing::error!(error = %e, %resource, "the pod copy did not follow a repo write");
+        }
+        let at_base = head::read(&*w)?.is_some_and(|pod_head| {
+            pod_head.root == landed.prev_cid && pod_head.rev == landed.prev_rev
+        });
+        if at_base {
+            head::write(w, &commit, &applied.rev)?;
+        }
+        Ok(at_base)
+    });
+    match copied {
+        Ok(head) => CopyOutcome {
+            records: true,
+            head,
+        },
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                user = %user.id,
+                rev = applied.rev.as_str(),
+                "the pod copy did not follow a repo write: its records and head are behind the repo"
+            );
+            lost
         }
     }
 }
@@ -1680,7 +1723,13 @@ async fn commit_write(
         let landed = perform_write(&state, &user, writes, head).await?;
         let _ = tell.send(landed.clone());
         announce(&state, &did_of(&user, &state), &landed).await;
-        ingest_written(&state, &user, &landed.applied.ops).await;
+        let copied = ingest_written(&state, &user, &landed).await;
+        if copied.records && !copied.head {
+            tracing::debug!(
+                user = %user.id,
+                "the pod head was not at this commit's base; it stays behind its mirror until catch-up"
+            );
+        }
         Ok(landed)
     })
     .await;

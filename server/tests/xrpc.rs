@@ -278,6 +278,10 @@ async fn a_member(h: &Harness, username: &str) -> (uuid::Uuid, String) {
     brolly_atproto::state::create(&h.db.pool, user.id, &root.to_string(), &genesis_rev)
         .await
         .unwrap();
+    // And the pod head at genesis, as `provision::atproto_identity` writes it
+    // (stage 4c, H1).
+    pod.write(|w| brolly_atproto::head::write(w, &root.to_string(), &genesis_rev))
+        .unwrap();
 
     let session = db::create_session(&h.db.pool, user.id, time::Duration::hours(1), None)
         .await
@@ -7206,6 +7210,10 @@ async fn a_resync_removes_a_record_resource_the_repo_no_longer_holds() {
     )
     .await;
     assert_eq!(kept.status, StatusCode::OK);
+
+    // Stage 4c, H10: a resync that reported no failure moves the pod head to
+    // the current head (here the mirror, which the repo-only delete moved).
+    assert_pod_head_at_the_mirror(&h, user_id, "resync").await;
 }
 
 #[tokio::test]
@@ -7820,4 +7828,127 @@ async fn an_unreadable_pod_head_falls_back_to_the_mirror_for_readers_and_refuses
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["cid"], behind.root_cid.as_str());
     assert_eq!(r.json()["rev"], behind.rev.as_str());
+}
+
+/// The pod head names exactly the mirror's commit, and carries no layout
+/// mark (stage 4c, Rollout 1: none is written before Rollout 3).
+async fn assert_pod_head_at_the_mirror(h: &Harness, user_id: uuid::Uuid, after: &str) {
+    let mirror = mirror(h, user_id).await;
+    let head = pod_head(h, user_id).unwrap_or_else(|| panic!("{after}: no pod head"));
+    assert_eq!(
+        (head.root.as_str(), head.rev.as_str()),
+        (mirror.root_cid.as_str(), mirror.rev.as_str()),
+        "{after}"
+    );
+    assert!(!head.relocated, "{after}: no layout mark before Rollout 3");
+}
+
+#[tokio::test]
+async fn every_xrpc_write_moves_the_pod_head_with_the_mirror() {
+    // Stage 4c, Rollout 1: the old path's pod copy is one write, holding the
+    // ops' records and the head together, from the commit's base.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    assert_pod_head_at_the_mirror(&h, user_id, "genesis").await;
+
+    create(&h, &cookie, POST, FIVE[0], post("one")).await;
+    assert_pod_head_at_the_mirror(&h, user_id, "createRecord").await;
+
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.putRecord",
+        json!({"collection": POST, "rkey": FIVE[0], "record": post("two")}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_pod_head_at_the_mirror(&h, user_id, "putRecord").await;
+
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.applyWrites",
+        json!({"writes": [
+            {"$type": "com.atproto.repo.applyWrites#create",
+             "collection": POST, "rkey": FIVE[1], "value": post("three")},
+            {"$type": "com.atproto.repo.applyWrites#delete",
+             "collection": POST, "rkey": FIVE[0]},
+        ]}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_pod_head_at_the_mirror(&h, user_id, "applyWrites").await;
+    let pod = h.stores.pod(user_id).unwrap();
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, FIVE[0])),
+        None
+    );
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, FIVE[1])).unwrap()["text"],
+        "three"
+    );
+
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"collection": POST, "rkey": FIVE[1]}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_pod_head_at_the_mirror(&h, user_id, "deleteRecord").await;
+}
+
+#[tokio::test]
+async fn a_pod_head_not_at_the_commits_base_stays_put_and_the_records_still_land() {
+    // Stage 4c, H4's old path: the head moves only from the commit's base.
+    // A pod head that is absent (a pod from before this part) or behind (an
+    // earlier pod copy failed) is left for catch-up, and the records land
+    // anyway.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let pod = h.stores.pod(user_id).unwrap();
+
+    // Absent.
+    pod.write(|w| w.clear_graph(brolly_atproto::head::GRAPH))
+        .unwrap();
+    create(&h, &cookie, POST, FIVE[0], post("no head")).await;
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, FIVE[0])).unwrap()["text"],
+        "no head"
+    );
+    assert_eq!(
+        pod_head(&h, user_id),
+        None,
+        "a write never invents a head it has no base for"
+    );
+
+    // Behind: the head at one commit, the mirror moved past it.
+    let at = mirror(&h, user_id).await;
+    pod.write(|w| brolly_atproto::head::write(w, &at.root_cid, &at.rev))
+        .unwrap();
+    delete_from_the_repo_only(&h, user_id, POST, FIVE[0]).await;
+    create(&h, &cookie, POST, FIVE[1], post("behind")).await;
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, FIVE[1])).unwrap()["text"],
+        "behind"
+    );
+    let head = pod_head(&h, user_id).unwrap();
+    assert_eq!(
+        (head.root, head.rev),
+        (at.root_cid, at.rev),
+        "a head behind the write's base stays where it was"
+    );
+}
+
+#[tokio::test]
+async fn a_new_member_starts_with_a_pod_head_at_genesis() {
+    // Stage 4c: genesis writes the pod head beside the mirror row.
+    let h = harness().await;
+    a_registered_member(&h, "alice").await;
+    let user = db::find_by_username(&h.db.pool, "alice")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_pod_head_at_the_mirror(&h, user.id, "registration").await;
 }

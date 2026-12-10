@@ -258,7 +258,7 @@ pub async fn atproto_identity(
     base_domain: &str,
     plc_client: Option<&reqwest::Client>,
 ) -> Result<AtprotoIdentity, DbError> {
-    use brolly_atproto::{blocks::PodBlocks, identity, keys, plc, repo, state};
+    use brolly_atproto::{blocks::PodBlocks, head, identity, keys, plc, repo, state};
 
     // Two keys, two purposes, and they must differ — see `keys::ATPROTO_ROTATION`.
     let (signing_bytes, signing_public) = keys::generate_pair()?;
@@ -314,6 +314,20 @@ pub async fn atproto_identity(
         .await
         .map_err(|e| DbError::Hash(format!("genesis commit: {e}")))?;
     state::create(pool, user_id, &root.to_string(), &genesis_rev).await?;
+
+    // The pod head at genesis (stage 4c, H1). Never fatal: an absent pod
+    // head counts as behind its mirror, so every reader and writer uses the
+    // mirror until catch-up writes it. No layout mark before Rollout 3 (H10).
+    let pod_head = stores
+        .pod(user_id)
+        .and_then(|pod| pod.write(|w| head::write(w, &root.to_string(), &genesis_rev)));
+    if let Err(e) = pod_head {
+        tracing::error!(
+            error = %e,
+            user = %user_id,
+            "the genesis pod head was not written; it stays behind its mirror until caught up"
+        );
+    }
 
     // Best effort, and explicitly so.
     let plc_registered = match plc_client {
