@@ -1063,3 +1063,209 @@ fn an_old_container_that_gains_a_member_after_the_plan_is_kept() {
     assert!(moved.kept.contains(&format!("{ROOT}{POST}/")), "{moved:?}");
     assert!(marked(&pod));
 }
+
+#[test]
+fn an_old_container_with_a_meta_of_its_own_is_kept() {
+    // Removing a container takes its .meta with it, and nothing carries a
+    // container's description: the member's .meta keeps the container.
+    let (_dir, _stores, pod) = a_pod();
+    let old_container = format!("{ROOT}{POST}/");
+    let described = format!("{old_container}.meta");
+    let n = |s: &str| NamedNode::new_unchecked(s);
+    let note = vec![Quad::new(
+        n(&old_container),
+        n("https://example.org/note"),
+        n("https://example.org/x"),
+        n(&described),
+    )];
+    pod.write(|w| w.put(&described, Content::Auxiliary(&note)).map(|_| ()))
+        .unwrap();
+    old_copy(&pod, &old("3kaaa"), &post("one"));
+    let moved = done(relocate::relocate(
+        &pod,
+        ROOT,
+        WEBID,
+        &[record("3kaaa", post("one"))],
+        &head(),
+        later(),
+    ));
+    assert!(!exists(&pod, &old("3kaaa")), "the copy goes");
+    assert!(exists(&pod, &old_container) && exists(&pod, &described));
+    assert_eq!(graph(&pod, &described).len(), 1);
+    assert!(moved.kept.contains(&old_container), "{moved:?}");
+}
+
+/// What a run that stopped after carrying `from` (rebased from the old
+/// collection onto the new) would have left at `to`.
+fn carried_before(pod: &Pod, from: &str, to: &str) {
+    let quads: Vec<Quad> = graph(pod, from)
+        .into_iter()
+        .map(|q| {
+            let rebase = |s: String| s.replace(&format!("{ROOT}{POST}/"), &format!("{AT}{POST}/"));
+            let node =
+                |t: &str| NamedNode::new_unchecked(rebase(t.trim_matches(['<', '>']).to_string()));
+            Quad::new(
+                node(&q.subject.to_string()),
+                q.predicate.clone(),
+                node(&q.object.to_string()),
+                NamedNode::new_unchecked(to),
+            )
+        })
+        .collect();
+    pod.write(|w| w.put(to, Content::Auxiliary(&quads)).map(|_| ()))
+        .unwrap();
+}
+
+/// Replace the ACL at `acl` with one grant to `agent` on `target`.
+fn regrant(pod: &Pod, acl: &str, target: &str, agent: &str) {
+    let n = |s: &str| NamedNode::new_unchecked(s);
+    let grant = vec![
+        Quad::new(
+            n(&format!("{acl}#edited")),
+            n(&format!("{}accessTo", vocab::ACL)),
+            n(target),
+            n(acl),
+        ),
+        Quad::new(
+            n(&format!("{acl}#edited")),
+            n(&format!("{}agent", vocab::ACL)),
+            n(agent),
+            n(acl),
+        ),
+    ];
+    pod.write(|w| w.put(acl, Content::Auxiliary(&grant)).map(|_| ()))
+        .unwrap();
+}
+
+#[test]
+fn an_old_records_auxiliary_edited_after_it_was_carried_keeps_the_old_copy() {
+    // A run carried the record's .acl and stopped; the member then edited
+    // the old one. Clearing the old copy would take the edit with it, and
+    // the carried one is never rewritten: both stay.
+    let (_dir, _stores, pod) = a_pod();
+    old_copy(&pod, &old("3kaaa"), &post("one"));
+    let (old_acl, _) = auxiliaries_of(&pod, &old("3kaaa"));
+    let new_acl = format!("{}.acl", new("3kaaa"));
+    carried_before(&pod, &old_acl, &new_acl);
+    let before = pod.read_store().meta(&new_acl).unwrap().unwrap().version;
+    regrant(
+        &pod,
+        &old_acl,
+        &old("3kaaa"),
+        "https://bob.example/profile#me",
+    );
+
+    let moved = done(relocate::relocate(
+        &pod,
+        ROOT,
+        WEBID,
+        &[record("3kaaa", post("one"))],
+        &head(),
+        later(),
+    ));
+    assert!(exists(&pod, &old("3kaaa")) && exists(&pod, &old_acl));
+    assert!(
+        graph(&pod, &old_acl)
+            .iter()
+            .any(|q| q.to_string().contains("bob.example"))
+    );
+    assert!(moved.kept.contains(&old("3kaaa")), "{moved:?}");
+    assert_eq!(
+        pod.read_store().meta(&new_acl).unwrap().unwrap().version,
+        before
+    );
+    assert!(exists(&pod, &new("3kaaa")), "the record itself still moved");
+}
+
+#[test]
+fn an_old_collection_acl_edited_after_it_was_carried_keeps_the_old_container() {
+    let (_dir, _stores, pod) = a_pod();
+    let old_container = format!("{ROOT}{POST}/");
+    let old_acl = format!("{old_container}.acl");
+    let new_acl = format!("{AT}{POST}/.acl");
+    let grants = an_app_grant(&old_container);
+    pod.write(|w| w.put(&old_acl, Content::Auxiliary(&grants)).map(|_| ()))
+        .unwrap();
+    old_copy(&pod, &old("3kaaa"), &post("one"));
+    carried_before(&pod, &old_acl, &new_acl);
+    let before = pod.read_store().meta(&new_acl).unwrap().unwrap().version;
+    regrant(
+        &pod,
+        &old_acl,
+        &old_container,
+        "https://bob.example/profile#me",
+    );
+
+    let moved = done(relocate::relocate(
+        &pod,
+        ROOT,
+        WEBID,
+        &[record("3kaaa", post("one"))],
+        &head(),
+        later(),
+    ));
+    assert!(!exists(&pod, &old("3kaaa")), "the copy goes");
+    assert!(exists(&pod, &old_container) && exists(&pod, &old_acl));
+    assert!(
+        graph(&pod, &old_acl)
+            .iter()
+            .any(|q| q.to_string().contains("bob.example"))
+    );
+    assert!(moved.kept.contains(&old_container), "{moved:?}");
+    assert_eq!(
+        pod.read_store().meta(&new_acl).unwrap().unwrap().version,
+        before
+    );
+}
+
+#[test]
+fn a_pod_head_that_moves_past_the_relocation_while_it_runs_is_refused_at_the_mark() {
+    let later_rev = Tid::new("3kddddddddddd".into()).unwrap();
+    let ahead = later_rev.clone();
+    let (_dir, _stores, pod) = a_pod_edited_while_planning("3kaaa", move |pod| {
+        pod.write(|w| head::write(w, "bafyreiahead", &ahead))
+            .unwrap();
+    });
+    match relocate::relocate(
+        &pod,
+        ROOT,
+        WEBID,
+        &[record("3kaaa", post("one"))],
+        &head(),
+        later(),
+    ) {
+        Err(RelocateError::HeadAhead {
+            pod: at,
+            relocating,
+        }) => {
+            assert_eq!(
+                (at.as_str(), relocating.as_str()),
+                ("3kddddddddddd", "3kccccccccccc")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!marked(&pod));
+    let left = head::read(&pod.read_store()).unwrap().unwrap();
+    assert_eq!((left.root.as_str(), left.rev), ("bafyreiahead", later_rev));
+}
+
+#[test]
+fn a_root_that_is_not_the_pods_is_refused_before_the_guard_is_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = guarded(dir.path());
+    let rootless = stores.pod(Uuid::new_v4()).unwrap();
+    assert!(matches!(
+        relocate::relocate(&rootless, ROOT, WEBID, &[], &head(), later()),
+        Err(RelocateError::Store(StoreError::NoRoot))
+    ));
+    let (_dir, _stores, pod) = a_pod();
+    let bob = "https://bob.brolly.test/~/";
+    match relocate::relocate(&pod, bob, WEBID, &[], &head(), later()) {
+        Err(RelocateError::NotThePodsRoot { pod: theirs, given }) => {
+            assert_eq!((theirs.as_str(), given.as_str()), (ROOT, bob));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!marked(&pod) && !exists(&pod, AT));
+}

@@ -28,7 +28,13 @@
 //!    a Solid app into what is by then ordinary storage: kept and logged.
 //!    Other content stays. The container (and its `.acl`) goes once nothing
 //!    is left in it, if it was ours and its collection landed under
-//!    `/~/at/`.
+//!    `/~/at/`, and if it has no `.meta`.
+//!
+//!    Nothing is removed that would take an auxiliary with it which exists
+//!    nowhere else: an old copy or container whose `.acl` or `.meta`
+//!    differs from the one already at its new place (a run that stopped
+//!    after carrying it, then an edit) is kept and logged, and the one at
+//!    the new place is never rewritten.
 //! 4. **Mark:** the pod head, at the head relocated from, and
 //!    `brolly:layout "at"`.
 //!
@@ -171,6 +177,11 @@ pub enum RelocateError {
         pod: String,
         relocating: String,
     },
+    /// The storage root given is not the pod's.
+    NotThePodsRoot {
+        pod: String,
+        given: String,
+    },
     Store(StoreError),
     Repo(RepoError),
     Db(DbError),
@@ -194,6 +205,9 @@ impl std::fmt::Display for RelocateError {
                 f,
                 "the pod head {pod} is past the relocation's {relocating}; nothing was marked"
             ),
+            RelocateError::NotThePodsRoot { pod, given } => {
+                write!(f, "{given} is not the pod's storage root, {pod}")
+            }
             RelocateError::Store(e) => write!(f, "store: {e}"),
             RelocateError::Repo(e) => write!(f, "repo: {e}"),
             RelocateError::Db(e) => write!(f, "db: {e}"),
@@ -246,12 +260,20 @@ enum Step {
     Record { resource: String, index: usize },
     /// A record under `/~/at/` the MST lacks.
     RemoveRecord(String),
-    /// An old-location record copy, removed only if still at `version`.
-    Clear { resource: String, version: String },
-    /// An emptied old container, removed only if still empty and its ACL
-    /// still at `acl_version`.
+    /// An old-location record copy in the old collection container `old`,
+    /// removed only if still at `version` and no auxiliary it would take
+    /// with it differs from the one already at its place under `new`.
+    Clear {
+        resource: String,
+        version: String,
+        old: String,
+        new: String,
+    },
+    /// An emptied old container, removed only if still empty, its ACL still
+    /// at `acl_version` and no different from `new`'s, and with no `.meta`.
     ClearContainer {
         container: String,
+        new: String,
         acl_version: Option<String>,
     },
 }
@@ -303,9 +325,12 @@ enum Mark {
 /// `spawn_blocking`.
 ///
 /// The caller holds the member lock until this returns, so no record write
-/// moves the head while the records are moved. Refuses a pod with no
-/// ATProto guard (`StoreError::NoGuard`) and a pod head past `head`
-/// ([`RelocateError::HeadAhead`]), both before writing anything.
+/// moves the head while the records are moved. Refuses, before writing
+/// anything, a `root` that isn't the pod's storage root (`StoreError::NoRoot`
+/// or [`RelocateError::NotThePodsRoot`]), a pod with no ATProto guard
+/// (`StoreError::NoGuard`) and a pod head past `head`
+/// ([`RelocateError::HeadAhead`]); the mark's own write refuses the last
+/// again.
 pub fn relocate(
     pod: &Pod,
     root: &str,
@@ -314,6 +339,16 @@ pub fn relocate(
     head: &Current,
     cutover_ms: i64,
 ) -> Result<Relocated, RelocateError> {
+    match pod.read(|r| r.storage_root())? {
+        None => return Err(RelocateError::Store(StoreError::NoRoot)),
+        Some(theirs) if theirs != root => {
+            return Err(RelocateError::NotThePodsRoot {
+                pod: theirs,
+                given: root.to_string(),
+            });
+        }
+        Some(_) => {}
+    }
     if pod.classify(&format!("{root}{PROBE}"))? != Class::Reserved {
         return Err(RelocateError::Store(StoreError::NoGuard));
     }
@@ -492,6 +527,8 @@ fn plan(
                     Some(version) if equal || stale(read, &old_copy, floor)? => Some(Step::Clear {
                         resource: old_copy.clone(),
                         version,
+                        old: old.clone(),
+                        new: new.clone(),
                     }),
                     _ => {
                         tracing::warn!(resource = %old_copy, "relocation keeps a record copy written at the old location after the cutover");
@@ -585,6 +622,8 @@ fn plan(
                     units.push(vec![Step::Clear {
                         resource: member.clone(),
                         version: meta.version,
+                        old: container.clone(),
+                        new: layout::collection_container(root, nsid),
                     }]);
                     clearing.insert(member.clone());
                 }
@@ -607,6 +646,7 @@ fn plan(
         if ours && gone == members.len() {
             units.push(vec![Step::ClearContainer {
                 acl_version: read.meta(&format!("{container}.acl"))?.map(|m| m.version),
+                new: layout::collection_container(root, nsid),
                 container,
             }]);
         }
@@ -691,37 +731,100 @@ fn apply(
                 done.removed += 1;
             }
         }
-        Step::Clear { resource, version } => match w.meta(resource)? {
+        Step::Clear {
+            resource,
+            version,
+            old,
+            new,
+        } => match w.meta(resource)? {
             None => {}
-            Some(meta) if &meta.version == version => {
-                w.remove(resource)?;
-                done.cleared += 1;
-            }
-            Some(_) => {
+            Some(meta) if &meta.version != version => {
                 tracing::warn!(%resource, "relocation keeps an old record copy changed since it planned");
                 done.kept.push(resource.clone());
+            }
+            Some(_) => {
+                let place = format!(
+                    "{new}{}",
+                    resource.strip_prefix(old.as_str()).unwrap_or(resource)
+                );
+                if auxiliary_differs(w, resource, &place, old, new)? {
+                    tracing::warn!(%resource, "relocation keeps an old record copy whose .acl or .meta differs from the one at its new place");
+                    done.kept.push(resource.clone());
+                } else {
+                    w.remove(resource)?;
+                    done.cleared += 1;
+                }
             }
         },
         Step::ClearContainer {
             container,
+            new,
             acl_version,
         } => {
             if w.meta(container)?.is_none() {
                 return Ok(());
             }
             let acl = format!("{container}.acl");
-            if w.members(container)?.is_empty()
-                && w.meta(&acl)?.map(|meta| meta.version) == *acl_version
+            if !w.members(container)?.is_empty()
+                || w.meta(&acl)?.map(|meta| meta.version) != *acl_version
             {
-                w.remove(container)?;
-                done.cleared += 1;
-            } else {
                 tracing::warn!(resource = %container, "relocation keeps an old container changed since it planned");
                 done.kept.push(container.clone());
+            } else if w.meta(&format!("{container}.meta"))?.is_some() {
+                // Removing the container would take its description, which
+                // nothing carries.
+                tracing::warn!(resource = %container, "relocation keeps an old container with a .meta of its own");
+                done.kept.push(container.clone());
+            } else if differs(w, &acl, &format!("{new}.acl"), container, new)? {
+                tracing::warn!(resource = %container, "relocation keeps an old container whose .acl differs from the new collection's");
+                done.kept.push(container.clone());
+            } else {
+                w.remove(container)?;
+                done.cleared += 1;
             }
         }
     }
     Ok(())
+}
+
+/// Whether removing `resource` would lose an auxiliary of its: an `.acl` or
+/// `.meta` beside it that differs, rebased from `old` onto `new`, from the
+/// one already beside `place`, which is never rewritten. (One carried in
+/// this same write is equal.)
+fn auxiliary_differs(
+    w: &PodWrite<'_>,
+    resource: &str,
+    place: &str,
+    old: &str,
+    new: &str,
+) -> Result<bool, StoreError> {
+    for suffix in [".acl", ".meta"] {
+        let from = format!("{resource}{suffix}");
+        let to = format!("{place}{suffix}");
+        if differs(w, &from, &to, old, new)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the auxiliaries `from` and `to` both exist and `from`, rebased
+/// from `old` onto `new`, holds other statements than `to`.
+fn differs(
+    read: &impl PodRead,
+    from: &str,
+    to: &str,
+    old: &str,
+    new: &str,
+) -> Result<bool, StoreError> {
+    if !is_auxiliary(read, from)? || read.meta(to)?.is_none() {
+        return Ok(false);
+    }
+    let carried: HashSet<Quad> = rebased(&content(read, from)?, old, new, to)
+        .into_iter()
+        .collect();
+    let there: HashSet<Quad> = content(read, to)?.into_iter().collect();
+    Ok(carried != there)
 }
 
 /// Whether `resource` exists and is an auxiliary (an ACL or a `.meta`).
