@@ -21,7 +21,7 @@ use brolly_atproto::blocks::PodBlocks;
 use brolly_atproto::firehose::{self, CommitEvent};
 use brolly_atproto::keys::SigningKey;
 use brolly_atproto::tid::Tid;
-use brolly_atproto::{ingest, legacy, repo, service_auth, state};
+use brolly_atproto::{head, ingest, legacy, repo, service_auth, state};
 use brolly_identity::db::{self, DbError, User};
 use brolly_identity::dpop;
 use brolly_identity::{extract, webid};
@@ -571,10 +571,16 @@ async fn resolve_user(state: &AppState, repo: &str, active_only: bool) -> Option
 struct RepoHandle {
     user: User,
     blocks_for: std::sync::Arc<brolly_store::StoreManager>,
+    /// The head this handle was opened at: the current head or the mirror,
+    /// as the caller asked (stage 4c, H9).
     root: atrium_repo::Cid,
-    /// The head's current rev — the floor the new commit's rev must clear,
-    /// and half of what the compare-and-set checks (1, C).
+    /// That head's rev: the floor the new commit's rev must clear, and half
+    /// of what the compare-and-set checks (1, C).
     rev: Tid,
+    /// The pod head is absent or older than the mirror (stage 4c, H1). Only
+    /// a handle opened at [`HeadSource::Current`] reads the pod, so a mirror
+    /// handle always says `false`.
+    pod_behind: bool,
 }
 
 impl RepoHandle {
@@ -604,11 +610,55 @@ fn storage_unavailable() -> Response {
     )
 }
 
-async fn open_repo(state: &AppState, user: User) -> Result<RepoHandle, Response> {
-    let Ok(Some(current)) = state::load(&state.pool, user.id).await else {
+/// Which head a reader or a writer opens the repo at (stage 4c, H9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadSource {
+    /// The current head: whichever of the pod head and the mirror has the
+    /// higher rev (H1). Used by the `repo.*` readers, so a client reads back
+    /// its own write, and by every write's base, so no write can fork the
+    /// repo from a pod head that is ahead (Rollout 1).
+    Current,
+    /// The mirror alone, `atproto_repos`. Used by the `sync.*` readers that
+    /// relays and AppViews hit, which then never open the member's pod. It
+    /// lags the pod only inside H4's window, and what it names is a valid
+    /// signed commit whose blocks exist, so a lagging answer is old, never
+    /// wrong.
+    Mirror,
+}
+
+/// Open a member's repo at the head `source` names. No repo is a 404. A pod
+/// that can't be opened, or a pod head that doesn't parse, is a 500 rather
+/// than a fallback to the mirror: a write must never base itself on a head
+/// it couldn't read.
+async fn open_repo(
+    state: &AppState,
+    user: User,
+    source: HeadSource,
+) -> Result<RepoHandle, Response> {
+    let Ok(Some(mirror)) = state::load(&state.pool, user.id).await else {
         return Err(not_found("this repository does not exist"));
     };
-    let Ok(root) = current.root_cid.parse() else {
+    let at = match source {
+        HeadSource::Mirror => head::Current {
+            root: mirror.root_cid,
+            rev: mirror.rev,
+            pod_behind: false,
+        },
+        HeadSource::Current => {
+            let pod_head = state
+                .stores
+                .pod(user.id)
+                .and_then(|pod| head::read(&pod.read_store()));
+            match pod_head {
+                Ok(pod_head) => head::current(pod_head.as_ref(), &mirror),
+                Err(e) => {
+                    tracing::error!(error = %e, user = %user.id, "the pod head could not be read");
+                    return Err(storage_unavailable());
+                }
+            }
+        }
+    };
+    let Ok(root) = at.root.parse() else {
         return Err(xrpc_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalServerError",
@@ -619,7 +669,8 @@ async fn open_repo(state: &AppState, user: User) -> Result<RepoHandle, Response>
         user,
         blocks_for: std::sync::Arc::clone(&state.stores),
         root,
-        rev: current.rev,
+        rev: at.rev,
+        pod_behind: at.pod_behind,
     })
 }
 
@@ -665,7 +716,7 @@ pub async fn get_record(
     let Some(user) = resolve_repo(&state, &query.repo).await else {
         return not_found("could not resolve that repository");
     };
-    let handle = match open_repo(&state, user).await {
+    let handle = match open_repo(&state, user, HeadSource::Current).await {
         Ok(handle) => handle,
         Err(response) => return response,
     };
@@ -866,7 +917,7 @@ pub async fn get_repo(
     let Some(user) = resolve_repo(&state, &query.did).await else {
         return not_found("could not resolve that repository");
     };
-    let handle = match open_repo(&state, user).await {
+    let handle = match open_repo(&state, user, HeadSource::Mirror).await {
         Ok(handle) => handle,
         Err(response) => return response,
     };
@@ -926,7 +977,7 @@ pub async fn list_records(
     let Some(user) = resolve_repo(&state, &query.repo).await else {
         return not_found("could not resolve that repository");
     };
-    let handle = match open_repo(&state, user).await {
+    let handle = match open_repo(&state, user, HeadSource::Current).await {
         Ok(handle) => handle,
         Err(response) => return response,
     };
@@ -998,7 +1049,7 @@ pub async fn describe_repo(
     let did = did_of(&user, &state);
     let handle_name = format!("{}.{}", user.username, state.base_domain);
 
-    let collections = match open_repo(&state, user).await {
+    let collections = match open_repo(&state, user, HeadSource::Current).await {
         Ok(handle) => match handle.blocks() {
             // A walk that fails is a fault to surface, not an empty repo to
             // describe: an empty `collections` is a claim about the data.
@@ -1017,7 +1068,10 @@ pub async fn describe_repo(
         },
         // A member with no repo yet: the honest description is the empty one,
         // not a 404 — the member resolves, and their repo simply holds nothing.
-        Err(_) => Vec::new(),
+        Err(response) if response.status() == StatusCode::NOT_FOUND => Vec::new(),
+        // The pod head could not be read (stage 4c, H9): a fault to surface,
+        // not an empty repo to describe.
+        Err(response) => return response,
     };
 
     Json(json!({
@@ -1057,7 +1111,7 @@ pub async fn get_blocks(
     let Some(user) = resolve_repo(&state, &query.did).await else {
         return not_found("could not resolve that repository");
     };
-    let handle = match open_repo(&state, user).await {
+    let handle = match open_repo(&state, user, HeadSource::Mirror).await {
         Ok(handle) => handle,
         Err(response) => return response,
     };
@@ -1110,7 +1164,7 @@ pub async fn sync_get_record(
     let Some(user) = resolve_repo(&state, &query.did).await else {
         return not_found("could not resolve that repository");
     };
-    let handle = match open_repo(&state, user).await {
+    let handle = match open_repo(&state, user, HeadSource::Mirror).await {
         Ok(handle) => handle,
         Err(response) => return response,
     };
@@ -1142,7 +1196,8 @@ pub async fn health() -> Response {
 }
 
 /// `com.atproto.sync.getLatestCommit` (stage 3, A): the repo's current root
-/// and rev, straight off the state row — the table's whole job.
+/// and rev, off the mirror (stage 4c, H9): relays poll it, and it never
+/// opens the pod.
 pub async fn get_latest_commit(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1154,7 +1209,7 @@ pub async fn get_latest_commit(
     let Some(user) = resolve_repo(&state, &query.did).await else {
         return not_found("could not resolve that repository");
     };
-    let handle = match open_repo(&state, user).await {
+    let handle = match open_repo(&state, user, HeadSource::Mirror).await {
         Ok(handle) => handle,
         Err(response) => return response,
     };
@@ -1338,10 +1393,16 @@ async fn perform_write(
     head: HeadSwap,
 ) -> Result<Landed, Response> {
     for attempt in 0..WRITE_ATTEMPTS {
-        let handle = match open_repo(state, user.clone()).await {
+        let handle = match open_repo(state, user.clone(), HeadSource::Current).await {
             Ok(handle) => handle,
             Err(response) => return Err(response),
         };
+        if handle.pod_behind {
+            tracing::debug!(
+                user = %user.id,
+                "the pod head is behind its mirror (or absent); catch-up brings it up"
+            );
+        }
         if let HeadSwap::AtCommit(expected) = &head
             && handle.root.to_string() != *expected
         {

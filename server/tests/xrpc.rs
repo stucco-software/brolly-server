@@ -7556,3 +7556,189 @@ async fn json_on_what_has_no_json_form_answers_as_before() {
         assert_eq!(r.content_type.as_deref(), Some("text/turtle"), "{path}");
     }
 }
+
+// --- stage 4c, H1 and H9: the head in the pod ---------------------------------
+
+/// A member's pod head, read as the readers read it.
+fn pod_head(h: &Harness, user_id: uuid::Uuid) -> Option<brolly_atproto::head::PodHead> {
+    let pod = h.stores.pod(user_id).unwrap();
+    brolly_atproto::head::read(&pod.read_store()).unwrap()
+}
+
+/// A member's mirror row.
+async fn mirror(h: &Harness, user_id: uuid::Uuid) -> brolly_atproto::state::RepoState {
+    brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Commit `writes` on the current head and move **only the pod head** to
+/// the commit: no mirror, no firehose, no record resources. That's what a
+/// write leaves when its pod write committed and its announcement (which
+/// upserts the mirror) didn't (stage 4c, H4), the state a revert of the
+/// switch can meet (Rollout 1). Returns the commit's CID and rev.
+async fn a_commit_in_the_pod_only(
+    h: &Harness,
+    user_id: uuid::Uuid,
+    writes: Vec<brolly_atproto::repo::PlannedWrite>,
+) -> (String, brolly_atproto::tid::Tid) {
+    let base =
+        brolly_atproto::head::current(pod_head(h, user_id).as_ref(), &mirror(h, user_id).await);
+    let (private, _) = db::load_key(&h.db.pool, user_id, brolly_atproto::keys::ATPROTO_SIGNING)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = brolly_atproto::keys::SigningKey::from_bytes(&private).unwrap();
+    let blocks = brolly_atproto::blocks::PodBlocks::new(h.stores.repo_blocks(user_id).unwrap());
+    let applied =
+        brolly_atproto::repo::apply(blocks, base.root.parse().unwrap(), &key, writes, &base.rev)
+            .await
+            .unwrap();
+    let commit = applied.commit.to_string();
+    h.stores
+        .pod(user_id)
+        .unwrap()
+        .write(|w| brolly_atproto::head::write(w, &commit, &applied.rev))
+        .unwrap();
+    (commit, applied.rev)
+}
+
+/// A create of a `com.example.thing` record at `rkey`.
+fn a_thing(rkey: &str) -> brolly_atproto::repo::PlannedWrite {
+    brolly_atproto::repo::PlannedWrite::create(
+        "com.example.thing",
+        Some(rkey),
+        &json!({"$type": "com.example.thing", "x": 1}),
+        brolly_atproto::record::Validate::Optimistic,
+    )
+    .unwrap()
+}
+
+/// The roots a CAR's header names, after an independent reader accepts it.
+fn car_roots(r: &Reply) -> Vec<String> {
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let (_, header) = rs_car_sync::car_read_all(&mut std::io::Cursor::new(&r.body), true)
+        .expect("an independent reader must accept the CAR");
+    header.roots.iter().map(ToString::to_string).collect()
+}
+
+#[tokio::test]
+async fn repo_readers_follow_a_pod_head_ahead_of_the_mirror_and_sync_readers_do_not() {
+    // Stage 4c, H9. A client reading back its own write must not see the
+    // mirror's lag. Relays and AppViews read the mirror, which names a valid
+    // signed commit, just an older one, and never open the pod.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    write_post(&h, &cookie, POST, FIVE[0], "in the mirror").await;
+    let behind = mirror(&h, user_id).await;
+    let (ahead, _) = a_commit_in_the_pod_only(&h, user_id, vec![a_thing(FIVE[1])]).await;
+    assert_ne!(ahead, behind.root_cid);
+
+    // repo.*: the current head, which is the pod's.
+    let r = get(
+        &h,
+        &format!(
+            "/xrpc/com.atproto.repo.getRecord?repo=alice.{BASE}&collection=com.example.thing&rkey={}",
+            FIVE[1]
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "getRecord: {}", r.text());
+    assert_eq!(r.json()["value"]["x"], 1);
+    let r = get(
+        &h,
+        &format!(
+            "/xrpc/com.atproto.repo.listRecords?repo=alice.{BASE}&collection=com.example.thing"
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "listRecords: {}", r.text());
+    assert_eq!(rkeys_of(&r.json()), vec![FIVE[1].to_string()]);
+    let r = get(
+        &h,
+        &format!("/xrpc/com.atproto.repo.describeRepo?repo=alice.{BASE}"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "describeRepo: {}", r.text());
+    assert_eq!(r.json()["collections"], json!([POST, "com.example.thing"]));
+
+    // sync.* and the head readers: the mirror.
+    let r = get(
+        &h,
+        &format!("/xrpc/com.atproto.sync.getLatestCommit?did=alice.{BASE}"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["cid"], behind.root_cid.as_str());
+    assert_eq!(r.json()["rev"], behind.rev.as_str());
+    let r = get(
+        &h,
+        &format!("/xrpc/com.atproto.sync.getRepoStatus?did=alice.{BASE}"),
+    )
+    .await;
+    assert_eq!(r.json()["rev"], behind.rev.as_str(), "{}", r.text());
+    for uri in [
+        format!("/xrpc/com.atproto.sync.getRepo?did=alice.{BASE}"),
+        format!(
+            "/xrpc/com.atproto.sync.getRecord?did=alice.{BASE}&collection=com.example.thing&rkey={}",
+            FIVE[1]
+        ),
+        format!(
+            "/xrpc/com.atproto.sync.getBlocks?did=alice.{BASE}&cids={}",
+            behind.root_cid
+        ),
+    ] {
+        let r = get(&h, &uri).await;
+        assert_eq!(car_roots(&r), vec![behind.root_cid.clone()], "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn a_pod_head_ahead_of_the_mirror_refuses_old_path_writes_until_the_mirror_catches_up() {
+    // Stage 4c, Rollout 1 (SPEC CONFLICT 3). The old path bases its write on
+    // the current head, so it can never fork the repo from a pod head that
+    // is ahead. Its compare-and-set against the lagging mirror answers 409
+    // until the mirror is repaired.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    write_post(&h, &cookie, POST, FIVE[0], "first").await;
+    let behind = mirror(&h, user_id).await;
+    let (ahead, ahead_rev) = a_commit_in_the_pod_only(&h, user_id, vec![a_thing(FIVE[1])]).await;
+    let announced = commits(&h.db.pool).await.len();
+
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": POST, "rkey": FIVE[2], "record": post("refused")}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert_eq!(r.json()["error"], "ConcurrentWrite");
+    assert_eq!(mirror(&h, user_id).await, behind, "the mirror did not move");
+    assert_eq!(
+        commits(&h.db.pool).await.len(),
+        announced,
+        "nothing announced"
+    );
+    assert_eq!(
+        pod_head(&h, user_id).map(|head| head.root),
+        Some(ahead.clone())
+    );
+
+    // The pass's repair, by hand: the mirror moves forward to the pod head.
+    brolly_atproto::state::advance(&h.db.pool, user_id, &behind.root_cid, &ahead, &ahead_rev)
+        .await
+        .unwrap();
+    write_post(&h, &cookie, POST, FIVE[2], "lands").await;
+    let events = commits(&h.db.pool).await;
+    let last = events.last().unwrap();
+    assert_eq!(
+        last.prev_cid.as_deref(),
+        Some(ahead.as_str()),
+        "built on the pod head, not a fork from the mirror"
+    );
+    assert_eq!(last.since_rev.as_ref(), Some(&ahead_rev));
+    assert_eq!(record_value(&h, "com.example.thing", FIVE[1]).await["x"], 1);
+}
