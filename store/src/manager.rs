@@ -18,6 +18,7 @@ use moka::sync::Cache;
 use uuid::Uuid;
 
 use crate::index::InstanceStore;
+use crate::reserved::ReservedSpace;
 use crate::resources::{Pod, UpgradeOutcome};
 
 #[derive(Debug, Clone)]
@@ -40,6 +41,15 @@ pub enum StoreError {
     /// A write the store refuses as malformed: content that doesn't fit its
     /// IRI, a quad outside the resource's graph, removing the storage root.
     Invalid(String),
+    /// A Solid-style write to a position the installed guard reserves for its
+    /// protocol's records (stage 4c, H0).
+    Reserved,
+    /// A write inside a reserved space at no place its protocol names. Carries
+    /// the resource's IRI.
+    Malformed(String),
+    /// `put_record` or `remove_record` on a pod with no guard installed: no
+    /// position is reserved, so there are no records to write.
+    NoGuard,
 }
 
 impl std::fmt::Display for StoreError {
@@ -54,6 +64,11 @@ impl std::fmt::Display for StoreError {
             StoreError::ContainerNotEmpty => write!(f, "container is not empty"),
             StoreError::BlobMissing => write!(f, "blob bytes are missing"),
             StoreError::Invalid(e) => write!(f, "invalid write: {e}"),
+            StoreError::Reserved => {
+                write!(f, "this position is reserved for its protocol's records")
+            }
+            StoreError::Malformed(r) => write!(f, "{r} is no place in its reserved space"),
+            StoreError::NoGuard => write!(f, "no reserved-space guard is installed"),
         }
     }
 }
@@ -95,6 +110,9 @@ pub struct StoreManager {
     /// not each other's.
     live: Mutex<HashMap<Uuid, Weak<Pod>>>,
     instance: InstanceStore,
+    /// The guard every pod this manager opens enforces (stage 4c, H0), if
+    /// one is installed.
+    reserved: Option<Arc<dyn ReservedSpace>>,
 }
 
 impl StoreManager {
@@ -119,8 +137,17 @@ impl StoreManager {
                 .time_to_idle(std::time::Duration::from_secs(idle_secs))
                 .build(),
             live: Mutex::new(HashMap::new()),
+            reserved: None,
             base,
         })
+    }
+
+    /// Install the guard every pod this manager opens enforces (stage 4c,
+    /// H0). Call it on a fresh manager, before the first [`pod`](Self::pod):
+    /// a pod keeps the guard it was opened with.
+    pub fn with_reserved(mut self, guard: Arc<dyn ReservedSpace>) -> Self {
+        self.reserved = Some(guard);
+        self
     }
 
     fn pod_dir(&self, user: Uuid) -> PathBuf {
@@ -164,7 +191,7 @@ impl StoreManager {
         if let Some(pod) = self.live_handles().get(&user).and_then(Weak::upgrade) {
             return Ok(pod);
         }
-        let pod = Arc::new(Pod::open(&self.pod_dir(user))?);
+        let pod = Arc::new(Pod::open(&self.pod_dir(user), self.reserved.clone())?);
         // Upgrade before publishing. Until this returns no other thread can
         // reach the pod, so its lock is uncontended; concurrent requests for
         // it wait on the cache. A failed upgrade returns here, leaving nothing

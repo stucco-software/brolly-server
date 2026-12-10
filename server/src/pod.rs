@@ -811,6 +811,21 @@ async fn remote_solid_subject(
     )))
 }
 
+/// Stage 4c, H0's refusal of a Solid write to a record. Worded for the one
+/// guard the server installs, ATProto's.
+const RESERVED: &str = "records under /~/at/ are written over XRPC for now";
+
+/// Stage 4c, H0's refusal of a write under `/~/at/` at no place in the
+/// namespace, naming the path the request used.
+fn malformed(resource: &str) -> String {
+    let path =
+        Url::parse(resource).map_or_else(|_| resource.to_string(), |url| url.path().to_string());
+    format!(
+        "{path} is not a place in the ATProto namespace: /~/at/ holds collections \
+         named by NSIDs, and records named by record keys"
+    )
+}
+
 /// Turn a refusal from `ldp` into a response.
 ///
 /// `authenticated` and `apex` are what this layer knows and `ldp` doesn't:
@@ -906,6 +921,13 @@ pub(crate) fn ldp_error(error: LdpError, authenticated: bool, apex: &str) -> Res
         // asked for a name it can't have needs to know which and why, not
         // just that it can't.
         LdpError::InvalidSlug(rule) => (StatusCode::BAD_REQUEST, rule).into_response(),
+        // Stage 4c, H0: the reserved-space guard. Records change over XRPC
+        // until the Solid record path (plan (b)); the 409 says so. A
+        // malformed path is a 422 naming what the namespace holds.
+        LdpError::Reserved => (StatusCode::CONFLICT, RESERVED).into_response(),
+        LdpError::Malformed(resource) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, malformed(&resource)).into_response()
+        }
         LdpError::Store(e) => {
             tracing::error!(error = %e, "ldp storage failure");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -2151,6 +2173,30 @@ mod tests {
         let body = body_text(response);
         assert!(body.contains("ldp:NonRDFSource"), "{body}");
         assert!(body.contains("text/turtle"), "{body}");
+    }
+
+    /// Stage 4c, H0: the guard's two refusals, in the spec's words. The 422
+    /// names the path, not the IRI, as the request did.
+    #[test]
+    fn the_guards_refusals_are_a_409_and_a_422_naming_the_path() {
+        let apex = "https://brolly.test";
+        let reserved = ldp_error(LdpError::Reserved, true, apex);
+        assert_eq!(reserved.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_text(reserved),
+            "records under /~/at/ are written over XRPC for now"
+        );
+        let malformed = ldp_error(
+            LdpError::Malformed("https://alice.brolly.test/~/at/readme".into()),
+            true,
+            apex,
+        );
+        assert_eq!(malformed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body_text(malformed),
+            "/~/at/readme is not a place in the ATProto namespace: /~/at/ holds \
+             collections named by NSIDs, and records named by record keys"
+        );
     }
 
     /// H1's table at the only place that knows both halves. The failure this

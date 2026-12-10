@@ -164,7 +164,7 @@ mod tests {
     /// A fresh pod, provisioned the way `Pod::write` hands one over.
     fn pod() -> (tempfile::TempDir, super::super::Pod) {
         let dir = tempfile::tempdir().unwrap();
-        let pod = super::super::Pod::open(dir.path()).unwrap();
+        let pod = super::super::Pod::open(dir.path(), None).unwrap();
         pod.write(|w| w.create_root(ROOT)).unwrap();
         (dir, pod)
     }

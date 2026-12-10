@@ -360,19 +360,19 @@ fn record(
     for (resource, kind) in found {
         match kind {
             Found::Container(quads) => {
-                w.put(
+                w.put_unguarded(
                     &resource,
                     Content::Container(&strip_container(&resource, quads)),
                 )?;
             }
             Found::Document(quads) => {
-                w.put(&resource, Content::Rdf(&quads))?;
+                w.put_unguarded(&resource, Content::Rdf(&quads))?;
             }
             Found::Auxiliary(quads) => {
-                w.put(&resource, Content::Auxiliary(&quads))?;
+                w.put_unguarded(&resource, Content::Auxiliary(&quads))?;
             }
             Found::Binary { blob, rest } => {
-                w.put(&resource, Content::Binary(blob))?;
+                w.put_unguarded(&resource, Content::Binary(blob))?;
                 if !rest.is_empty() {
                     descriptions.push((resource, rest));
                 }
@@ -693,7 +693,7 @@ fn move_description(
             )
         })
         .collect();
-    w.append(&meta, &moved)?;
+    w.append_unguarded(&meta, &moved)?;
     remove_quads_in(&mut w.transaction, quads);
     Ok(())
 }
@@ -838,7 +838,7 @@ mod tests {
     /// blob the record needs the digest of.
     fn layout_2_pod(quads: &[Quad]) -> (tempfile::TempDir, Pod) {
         let dir = tempfile::tempdir().unwrap();
-        let pod = Pod::open(dir.path()).unwrap();
+        let pod = Pod::open(dir.path(), None).unwrap();
         pod.raw_store().extend(quads.iter().cloned()).unwrap();
         (dir, pod)
     }
@@ -1008,7 +1008,7 @@ mod tests {
     #[test]
     fn a_meta_holding_bytes_is_removed_blob_and_all() {
         let dir = tempfile::tempdir().unwrap();
-        let pod = Pod::open(dir.path()).unwrap();
+        let pod = Pod::open(dir.path(), None).unwrap();
         let digest = pod.blobs().put(PNG).unwrap();
         let photo_meta = format!("{ROOT}photo.meta");
         let mut quads = vec![mark_2()];
@@ -1313,7 +1313,7 @@ mod tests {
     #[test]
     fn a_binarys_description_moves_to_its_meta() {
         let dir = tempfile::tempdir().unwrap();
-        let pod = Pod::open(dir.path()).unwrap();
+        let pod = Pod::open(dir.path(), None).unwrap();
         let digest = pod.blobs().put(PNG).unwrap();
         let photo = format!("{ROOT}photo.png");
         let mut quads = vec![mark_2()];
@@ -1379,7 +1379,7 @@ mod tests {
     #[test]
     fn a_description_lands_beside_a_stray_metas_content() {
         let dir = tempfile::tempdir().unwrap();
-        let pod = Pod::open(dir.path()).unwrap();
+        let pod = Pod::open(dir.path(), None).unwrap();
         let digest = pod.blobs().put(PNG).unwrap();
         let photo = format!("{ROOT}photo.png");
         let meta = format!("{photo}.meta");
@@ -1431,7 +1431,7 @@ mod tests {
     #[test]
     fn a_layout_1_binarys_description_becomes_its_meta() {
         let dir = tempfile::tempdir().unwrap();
-        let pod = Pod::open(dir.path()).unwrap();
+        let pod = Pod::open(dir.path(), None).unwrap();
         let digest = pod.blobs().put(PNG).unwrap();
         let photo = format!("{ROOT}photo.png");
         // Layout 1: everything in the resource's own graph — the root's

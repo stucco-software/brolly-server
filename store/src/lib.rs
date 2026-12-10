@@ -19,6 +19,7 @@ pub mod blobs;
 pub mod collection;
 pub mod index;
 pub mod manager;
+pub mod reserved;
 pub mod resources;
 pub mod write;
 
@@ -29,6 +30,7 @@ pub use manager::{StoreError, StoreManager};
 /// direct oxigraph dependency — the engine stays an implementation detail of
 /// this crate.
 pub use oxigraph::store::Store;
+pub use reserved::{Class, ReservedSpace};
 pub use resources::{
     BlobMeta, Content, Kind, METADATA_GRAPH, Pod, PodRead, PodWrite, ReadStore, ResourceMeta,
     ResourceRead, container_triples, modified_ms,

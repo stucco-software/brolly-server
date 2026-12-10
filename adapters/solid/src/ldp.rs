@@ -129,6 +129,15 @@ pub enum LdpError {
     /// Produced after the WAC check, so only a caller who may write learns
     /// what the server stores.
     ContentTypeNotAllowed(String),
+    /// A write to a position the pod's reserved-space guard keeps for its
+    /// protocol's records (stage 4c, H0): a PUT, PATCH or DELETE of a record,
+    /// or a POST into a collection. `pod.rs` answers 409. Produced after the
+    /// WAC check, so a caller who may not write here learns nothing.
+    Reserved,
+    /// A write inside the guard's reserved space at no place its protocol
+    /// names (stage 4c, H0). Carries the resource's IRI; `pod.rs` answers 422
+    /// naming its path. After the WAC check, like [`LdpError::Reserved`].
+    Malformed(String),
 }
 
 /// The LDP class a recorded kind is served as, for a refusal's body.
@@ -185,6 +194,10 @@ impl std::fmt::Display for LdpError {
                 media::ALLOWED_MEDIA_TYPES.join(", "),
                 media::ALLOWED_DOCUMENT_TYPES.join(", ")
             ),
+            LdpError::Reserved => write!(f, "this position is reserved for its protocol's records"),
+            LdpError::Malformed(resource) => {
+                write!(f, "{resource} is no place in its protocol's reserved space")
+            }
         }
     }
 }
@@ -213,6 +226,9 @@ impl From<StoreError> for LdpError {
             // same refusal reached by a caller composing its own transaction.
             StoreError::ContainerNotEmpty => LdpError::NotEmpty,
             StoreError::BlobMissing => LdpError::BlobMissing,
+            // Stage 4c, H0: the store's guard, reached through any write.
+            StoreError::Reserved => LdpError::Reserved,
+            StoreError::Malformed(resource) => LdpError::Malformed(resource),
             other => LdpError::Store(other.to_string()),
         }
     }
