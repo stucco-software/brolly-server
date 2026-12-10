@@ -7561,8 +7561,13 @@ async fn json_on_what_has_no_json_form_answers_as_before() {
 
 /// A member's pod head, read as the readers read it.
 fn pod_head(h: &Harness, user_id: uuid::Uuid) -> Option<brolly_atproto::head::PodHead> {
-    let pod = h.stores.pod(user_id).unwrap();
-    brolly_atproto::head::read(&pod.read_store()).unwrap()
+    // One snapshot, as `open_repo` reads it: `read_store()` snapshots per
+    // pattern, so its fields could come from different commits.
+    h.stores
+        .pod(user_id)
+        .unwrap()
+        .read(|r| brolly_atproto::head::read(r))
+        .unwrap()
 }
 
 /// A member's mirror row.
@@ -7677,9 +7682,12 @@ async fn repo_readers_follow_a_pod_head_ahead_of_the_mirror_and_sync_readers_do_
         &format!("/xrpc/com.atproto.sync.getRepoStatus?did=alice.{BASE}"),
     )
     .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["rev"], behind.rev.as_str(), "{}", r.text());
     for uri in [
         format!("/xrpc/com.atproto.sync.getRepo?did=alice.{BASE}"),
+        // The record is only in the pod's commit, so at the mirror's root
+        // this CAR is a proof of its absence.
         format!(
             "/xrpc/com.atproto.sync.getRecord?did=alice.{BASE}&collection=com.example.thing&rkey={}",
             FIVE[1]
@@ -7737,8 +7745,79 @@ async fn a_pod_head_ahead_of_the_mirror_refuses_old_path_writes_until_the_mirror
     assert_eq!(
         last.prev_cid.as_deref(),
         Some(ahead.as_str()),
-        "built on the pod head, not a fork from the mirror"
+        "the write lands on the repaired head"
     );
     assert_eq!(last.since_rev.as_ref(), Some(&ahead_rev));
     assert_eq!(record_value(&h, "com.example.thing", FIVE[1]).await["x"], 1);
+}
+
+#[tokio::test]
+async fn an_unreadable_pod_head_falls_back_to_the_mirror_for_readers_and_refuses_writes() {
+    // Stage 4c, H9. A pod head that doesn't parse (here, a root with no rev)
+    // leaves readers on the mirror, an old answer but never a wrong one,
+    // while a write refuses to base itself on a head it couldn't read.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    write_post(&h, &cookie, POST, FIVE[0], "in the mirror").await;
+    let behind = mirror(&h, user_id).await;
+    let graph = oxigraph::model::NamedNode::new(brolly_atproto::head::GRAPH).unwrap();
+    let root_only = oxigraph::model::Quad::new(
+        graph.clone(),
+        oxigraph::model::NamedNode::new(brolly_atproto::head::ROOT).unwrap(),
+        oxigraph::model::Literal::new_simple_literal(behind.root_cid.as_str()),
+        graph,
+    );
+    h.stores
+        .pod(user_id)
+        .unwrap()
+        .write(|w| w.replace_graph(brolly_atproto::head::GRAPH, &[root_only]))
+        .unwrap();
+    assert!(
+        h.stores
+            .pod(user_id)
+            .unwrap()
+            .read(|r| brolly_atproto::head::read(r))
+            .is_err(),
+        "the seeded pod head is malformed"
+    );
+
+    // repo.*: the mirror's head.
+    let r = get(
+        &h,
+        &format!(
+            "/xrpc/com.atproto.repo.getRecord?repo=alice.{BASE}&collection={POST}&rkey={}",
+            FIVE[0]
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "getRecord: {}", r.text());
+    assert_eq!(r.json()["value"]["text"], "in the mirror");
+    let r = get(
+        &h,
+        &format!("/xrpc/com.atproto.repo.describeRepo?repo=alice.{BASE}"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "describeRepo: {}", r.text());
+    assert_eq!(r.json()["collections"], json!([POST]));
+
+    // A write: no fallback.
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": POST, "rkey": FIVE[1], "record": post("refused")}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text());
+    assert_eq!(mirror(&h, user_id).await, behind, "the mirror did not move");
+
+    // sync.*: the mirror, as always.
+    let r = get(
+        &h,
+        &format!("/xrpc/com.atproto.sync.getLatestCommit?did=alice.{BASE}"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["cid"], behind.root_cid.as_str());
+    assert_eq!(r.json()["rev"], behind.rev.as_str());
 }

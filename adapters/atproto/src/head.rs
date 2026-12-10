@@ -125,6 +125,10 @@ fn relocated(r: &impl PodRead) -> Result<bool, StoreError> {
 /// with a root and no rev, a rev that isn't a TID, or an unknown layout is
 /// `StoreError::Invalid`: "absent" means "behind every mirror", and a broken
 /// head must not read as that.
+///
+/// `r` must be one snapshot: `Pod::read`'s reader or a `PodWrite`. Not
+/// `Pod::read_store()`, which snapshots per pattern, so the root, the rev and
+/// the mark could come from different commits.
 pub fn read(r: &impl PodRead) -> Result<Option<PodHead>, StoreError> {
     let Some(root) = value(r, ROOT)? else {
         return Ok(None);
