@@ -49,7 +49,9 @@ pub const LAYOUT_AT: &str = "at";
 /// The head as the pod holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PodHead {
+    /// The head commit's CID, as text.
     pub root: String,
+    /// The head commit's rev.
     pub rev: Tid,
     /// `brolly:layout "at"` is present: H10's relocation has completed.
     pub relocated: bool,
@@ -61,8 +63,12 @@ pub struct PodHead {
 /// from before this part) leaves, and catch-up repairs (H10).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Current {
+    /// The current head commit's CID, as text.
     pub root: String,
+    /// The current head commit's rev.
     pub rev: Tid,
+    /// The pod head is absent or older than the mirror, so catch-up has
+    /// work to do (H10). False when the two are equal.
     pub pod_behind: bool,
 }
 
@@ -78,18 +84,22 @@ fn statement(predicate: &str, value: &str) -> Quad {
     )
 }
 
-/// The value of `predicate` in the head graph, if it has one.
+/// The value of `predicate` in the head graph, if it has one. Two values are
+/// `StoreError::Invalid`: either could iterate first, so neither is the head.
 fn value(r: &impl PodRead, predicate: &str) -> Result<Option<String>, StoreError> {
     let graph = NamedNodeRef::new_unchecked(GRAPH);
-    let first = r
-        .quads_for_pattern(
-            Some(NamedOrBlankNodeRef::NamedNode(graph)),
-            Some(NamedNodeRef::new_unchecked(predicate)),
-            None,
-            Some(GraphNameRef::NamedNode(graph)),
-        )
-        .next()
-        .transpose()?;
+    let mut matches = r.quads_for_pattern(
+        Some(NamedOrBlankNodeRef::NamedNode(graph)),
+        Some(NamedNodeRef::new_unchecked(predicate)),
+        None,
+        Some(GraphNameRef::NamedNode(graph)),
+    );
+    let first = matches.next().transpose()?;
+    if matches.next().transpose()?.is_some() {
+        return Err(StoreError::Invalid(format!(
+            "the pod head has more than one <{predicate}>"
+        )));
+    }
     match first.map(|quad| quad.object) {
         None => Ok(None),
         Some(Term::Literal(literal)) => Ok(Some(literal.value().to_string())),
@@ -144,9 +154,13 @@ pub fn write(w: &mut PodWrite<'_>, root: &str, rev: &Tid) -> Result<(), StoreErr
     w.replace_graph(GRAPH, &quads)
 }
 
-/// Write the layout mark (H10 step 4). Idempotent: a graph holds a statement
-/// once.
+/// Write the layout mark (H10 step 4). Idempotent: a present mark is left as
+/// it is. An unknown layout is `StoreError::Invalid`, not overwritten or
+/// joined by a second one.
 pub fn mark_relocated(w: &mut PodWrite<'_>) -> Result<(), StoreError> {
+    if relocated(&*w)? {
+        return Ok(());
+    }
     w.insert(&[statement(LAYOUT, LAYOUT_AT)])
 }
 
@@ -324,6 +338,47 @@ mod tests {
                 "{rev:?} {layout:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_head_with_two_values_for_one_field_is_invalid() {
+        // Two revs would read as whichever quad iterates first.
+        let (_dir, pod) = pod();
+        let quads = [
+            statement(ROOT, "bafyone"),
+            statement(REV, A),
+            statement(REV, B),
+        ];
+        pod.write(|w| w.replace_graph(GRAPH, &quads)).unwrap();
+        assert!(matches!(
+            read(&pod.read_store()),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn marking_over_an_unknown_layout_is_refused_and_adds_no_second_one() {
+        let (_dir, pod) = pod();
+        let quads = [
+            statement(ROOT, "bafyone"),
+            statement(REV, A),
+            statement(LAYOUT, "elsewhere"),
+        ];
+        pod.write(|w| w.replace_graph(GRAPH, &quads)).unwrap();
+        assert!(matches!(
+            pod.write(mark_relocated),
+            Err(StoreError::Invalid(_))
+        ));
+        let layouts = pod
+            .read_store()
+            .quads_for_pattern(
+                None,
+                Some(NamedNodeRef::new_unchecked(LAYOUT)),
+                None,
+                Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(GRAPH))),
+            )
+            .count();
+        assert_eq!(layouts, 1, "the unknown layout stays the only one");
     }
 
     #[test]
