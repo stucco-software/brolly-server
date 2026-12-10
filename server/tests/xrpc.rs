@@ -3337,6 +3337,219 @@ async fn the_announcement_chains_to_the_previous_commit() {
     );
 }
 
+// --- the books (stage 4c, H4) ------------------------------------------------------
+
+/// Whether the member has a dirty row.
+async fn is_dirty(h: &Harness, user: uuid::Uuid) -> bool {
+    let (dirty,): (bool,) =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM atproto_dirty_repos WHERE user_id = $1)")
+            .bind(user)
+            .fetch_one(&h.db.pool)
+            .await
+            .unwrap();
+    dirty
+}
+
+/// The mirror's head rev, and what the firehose has announced.
+async fn mirror_books(h: &Harness, user: uuid::Uuid) -> (String, String) {
+    sqlx::query_as("SELECT rev, announced_rev FROM atproto_repos WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap()
+}
+
+/// Every logged event, every kind, in order.
+async fn all_events(h: &Harness) -> Vec<brolly_atproto::firehose::Event> {
+    brolly_atproto::firehose::since(&h.db.pool, None, 100)
+        .await
+        .unwrap()
+}
+
+/// Make every insert into `table` fail until [`allow_inserts_into`]: the
+/// announcement (or the dirty mark) failing after the write began. A
+/// trigger, because the failure has to be Postgres's own: each test has a
+/// database to itself, so nothing leaks.
+async fn refuse_inserts_into(h: &Harness, table: &str) {
+    sqlx::raw_sql(&format!(
+        "CREATE OR REPLACE FUNCTION refuse_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'inserts into % are refused', TG_TABLE_NAME; END $$;
+         CREATE TRIGGER refuse_insert BEFORE INSERT ON {table}
+             FOR EACH ROW EXECUTE PROCEDURE refuse_insert();"
+    ))
+    .execute(&h.db.pool)
+    .await
+    .unwrap();
+}
+
+async fn allow_inserts_into(h: &Harness, table: &str) {
+    sqlx::raw_sql(&format!("DROP TRIGGER refuse_insert ON {table};"))
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+}
+
+/// The pod head gone, as on a pod that predates it or whose old-path copy
+/// failed (stage 4c, H1).
+fn lose_the_pod_head(h: &Harness, user: uuid::Uuid) {
+    h.stores
+        .pod(user)
+        .unwrap()
+        .write(|w| w.replace_graph(brolly_atproto::head::GRAPH, &[]))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_write_that_lands_in_order_leaves_the_books_clean() {
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, POST, &tid(1), post("in order")).await;
+
+    assert!(
+        !is_dirty(&h, user_id).await,
+        "the row comes off when everything landed"
+    );
+    let (rev, announced) = mirror_books(&h, user_id).await;
+    assert_eq!(announced, rev);
+    assert!(matches!(
+        all_events(&h).await.as_slice(),
+        [brolly_atproto::firehose::Event::Commit(_)]
+    ));
+}
+
+#[tokio::test]
+async fn a_write_whose_dirty_mark_fails_is_refused_before_it_commits() {
+    // Postgres is down, and so would the announcement be (H3 step 5).
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let before = mirror_books(&h, user_id).await;
+    refuse_inserts_into(&h, "atproto_dirty_repos").await;
+
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": POST, "rkey": tid(1), "record": post("unrecorded")}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert_eq!(r.json()["error"], "InternalServerError");
+    assert_eq!(
+        r.json()["message"],
+        "the write could not be recorded; try again"
+    );
+
+    assert_eq!(
+        mirror_books(&h, user_id).await,
+        before,
+        "the head did not move"
+    );
+    assert!(all_events(&h).await.is_empty());
+    let pod = h.stores.pod(user_id).unwrap();
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(1))),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_lost_announcement_leaves_the_row_and_the_mirror_ahead() {
+    // The old path moved the mirror (state::advance), then its announcement
+    // failed: the write still answers what landed, and the books say so.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    refuse_inserts_into(&h, "atproto_firehose").await;
+    create(&h, &cookie, POST, &tid(1), post("unannounced")).await;
+    allow_inserts_into(&h, "atproto_firehose").await;
+
+    assert!(is_dirty(&h, user_id).await);
+    let (rev, announced) = mirror_books(&h, user_id).await;
+    assert!(announced < rev, "announced {announced}, head {rev}");
+    assert!(all_events(&h).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_write_after_a_lost_announcement_announces_a_sync_and_keeps_the_row() {
+    // W0's announcement fails; W1 lands before the pass. W1 must not
+    // announce a #commit whose `since` no consumer saw: one #sync at W1's
+    // head instead, and the row stays for the pass (H4).
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    refuse_inserts_into(&h, "atproto_firehose").await;
+    create(&h, &cookie, POST, &tid(1), post("W0")).await;
+    allow_inserts_into(&h, "atproto_firehose").await;
+    create(&h, &cookie, POST, &tid(2), post("W1")).await;
+
+    let mirror = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    match all_events(&h).await.as_slice() {
+        [brolly_atproto::firehose::Event::Sync(sync)] => {
+            assert_eq!(sync.rev, mirror.rev.as_str());
+            assert_eq!(sync.commit_cid, mirror.root_cid);
+            assert_eq!(sync.did, format!("did:web:alice.{BASE}"));
+        }
+        other => panic!("expected one #sync and nothing else, got {other:?}"),
+    }
+    assert_eq!(mirror.announced_rev, mirror.rev);
+    assert!(
+        is_dirty(&h, user_id).await,
+        "a #sync never clears the old path's row"
+    );
+}
+
+#[tokio::test]
+async fn a_write_to_a_pod_whose_head_is_behind_copies_its_records_and_keeps_the_row() {
+    // The pod head is absent (a pod from before it, or a lost copy): the
+    // records still land, the head stays behind, and the pass catches it
+    // up (H4, the old path's books).
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    lose_the_pod_head(&h, user_id);
+    create(&h, &cookie, POST, &tid(1), post("copied, headless")).await;
+
+    let pod = h.stores.pod(user_id).unwrap();
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(1))).unwrap()["text"],
+        "copied, headless"
+    );
+    assert_eq!(brolly_atproto::head::read(&pod.read_store()).unwrap(), None);
+    assert!(is_dirty(&h, user_id).await);
+    let (rev, announced) = mirror_books(&h, user_id).await;
+    assert_eq!(announced, rev, "the announcement itself was in order");
+}
+
+#[tokio::test]
+async fn a_write_whose_base_rev_is_not_its_commits_since_is_left_for_the_pass() {
+    // The books refuse to announce a commit whose `since` (the rev in its
+    // base commit block) is not the base rev the write read (books'
+    // BaseMismatch). Here the mirror's rev column is skewed past the block's
+    // own: the write still lands on that root, but its announcement is
+    // refused, nothing is logged, and the row stays for the pass, whose
+    // #sync at the head is the honest announcement (H4).
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let genesis = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let skewed = brolly_atproto::tid::mint_after(&genesis.rev);
+    sqlx::query("UPDATE atproto_repos SET rev = $2 WHERE user_id = $1")
+        .bind(user_id)
+        .bind(skewed.as_str())
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    create(&h, &cookie, POST, &tid(1), post("unannounceable")).await;
+
+    assert!(all_events(&h).await.is_empty(), "nothing was announced");
+    let (rev, announced) = mirror_books(&h, user_id).await;
+    assert!(rev.as_str() > skewed.as_str(), "the write landed");
+    assert_eq!(announced, genesis.announced_rev.as_str());
+    assert!(is_dirty(&h, user_id).await);
+}
+
 #[tokio::test]
 async fn the_firehose_endpoint_is_mounted() {
     // A plain GET is refused by the upgrade extractor, which is itself proof
@@ -7810,10 +8023,19 @@ async fn a_pod_head_ahead_of_the_mirror_refuses_old_path_writes_until_the_mirror
         Some(ahead.clone())
     );
 
-    // The pass's repair, by hand: the mirror moves forward to the pod head.
-    brolly_atproto::state::advance(&h.db.pool, user_id, &behind.root_cid, &ahead, &ahead_rev)
-        .await
-        .unwrap();
+    // The pass's repair, by hand (stage 4c, H4): one #sync at the pod head,
+    // which moves the mirror and what was announced forward together.
+    let mut tx = h.db.pool.begin().await.unwrap();
+    brolly_atproto::books::sync_in(
+        &mut tx,
+        user_id,
+        &format!("did:web:alice.{BASE}"),
+        &ahead,
+        &ahead_rev,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
     write_post(&h, &cookie, POST, FIVE[2], "lands").await;
     let events = commits(&h.db.pool).await;
     let last = events.last().unwrap();

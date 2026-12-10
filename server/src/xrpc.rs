@@ -207,6 +207,16 @@ fn write_conflict() -> Response {
     )
 }
 
+/// The write's dirty mark could not be recorded (stage 4c, H4): Postgres is
+/// down, and so would the announcement be, so nothing is committed.
+fn unrecorded() -> Response {
+    xrpc_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "InternalServerError",
+        "the write could not be recorded; try again",
+    )
+}
+
 /// Apex-only, matching the endpoint the PLC document publishes.
 fn wrong_host(state: &AppState, headers: &HeaderMap) -> bool {
     let host = headers
@@ -1475,6 +1485,17 @@ async fn perform_write(
             Err(e) => return Err(write_refused(e)),
         };
 
+        // The books (stage 4c, H4): the member is marked dirty before the
+        // commit, so a commit whose announcement or pod copy is then lost is
+        // one the recovery pass finds. Here rather than before the loop, so a
+        // write the gate or `apply` refuses leaves no row; one refused after
+        // this (a lost race) leaves its row, which the pass deletes.
+        // Idempotent across the retries.
+        if let Err(e) = brolly_atproto::books::mark_dirty(&state.pool, user.id).await {
+            tracing::error!(error = %e, user = %user.id, "marking a write dirty failed; refusing it");
+            return Err(unrecorded());
+        }
+
         // Compare-and-set: the head moves only from the root this write read,
         // and only forward in rev (1, C).
         match state::advance(
@@ -1543,33 +1564,51 @@ fn write_refused(e: brolly_atproto::repo::RepoError) -> Response {
     }
 }
 
-/// Record a commit on the firehose and hand it to attached consumers.
+/// Announce a landed commit through the books and hand the event to attached
+/// consumers (stage 4c, H4). `true` when it took the `#commit` branch — the
+/// commit followed the announced history — and the transaction committed.
 ///
-/// The durable write comes first and the broadcast second, deliberately: a
-/// consumer that misses the broadcast resumes from the log, but an event that
-/// was broadcast and never logged is invisible to anyone who reconnects.
+/// `announce_in` reads the mirror `FOR UPDATE`: a `#commit` when
+/// `announced_rev` equals this write's base, otherwise one `#sync` at this
+/// commit, so a write can't paper over an earlier lost announcement. The
+/// event and `announced_rev` commit together, before the broadcast: a
+/// consumer that misses the broadcast resumes from the log, but an event
+/// broadcast and never logged is invisible to anyone who reconnects. The
+/// append is the transaction's last statement and it commits at once, so the
+/// log's append lock is held no longer than that.
 ///
 /// The broadcast is the **fast path**, not the correctness mechanism (1, G):
-/// the notify that `record` rides inside its transaction is what the shared
-/// listener turns into a rebroadcast, and *that* is what reaches subscribers
-/// no matter which process wrote. This send spares this process's own writes
-/// the notify→listen→read round trip; the duplicate it creates — the listener
-/// rebroadcasts what was already sent here — is absorbed by the consumer's
-/// seq dedupe.
+/// the notify riding the transaction is what the shared listener turns into a
+/// rebroadcast; the duplicate is absorbed by the consumer's seq dedupe.
 ///
-/// A failure here does not fail the write. The record is already committed to
-/// the repo, and refusing a successful write because its announcement failed
-/// would be the worse outcome — the log is repairable, a rejected write the
-/// client believes failed is not.
-async fn announce(state: &AppState, did: &str, landed: &Landed) {
+/// A failure here does not fail the write. The commit already landed, and
+/// refusing a successful write because its announcement failed would be the
+/// worse outcome: the log is repairable, a rejected write the client
+/// believes failed is not. The member stays dirty, and the recovery pass
+/// announces what landed with one `#sync` at the head.
+///
+/// The books' refusals are failures here too, never retried. Under the
+/// member's lock neither should happen. `Stale`: `state::advance` just
+/// moved the mirror to exactly this commit, past every rev announced (only
+/// the books move `announced_rev`, always with the mirror and under the
+/// same lock), so it means something outside this process moved the books.
+/// `BaseMismatch`: the head's rev the write read should be the rev in its
+/// base commit's own block (the commit's `since`), so it means the head's
+/// rev and its root disagree. Either way nothing was appended and the
+/// mirror is ahead of `announced_rev`, so the row stays and the pass's
+/// `#sync` at the head is the announcement.
+async fn announce(state: &AppState, user: &User, landed: &Landed) -> bool {
+    let did = did_of(user, state);
     let applied = &landed.applied;
+    let commit_cid = applied.commit.to_string();
+    let prev_data = applied.prev_data.to_string();
     let commit = brolly_atproto::firehose::NewCommit {
-        did,
-        commit_cid: &applied.commit.to_string(),
+        did: &did,
+        commit_cid: &commit_cid,
         prev_cid: Some(&landed.prev_cid),
         rev: &applied.rev,
         since_rev: Some(&applied.since_rev),
-        prev_data: Some(&applied.prev_data.to_string()),
+        prev_data: Some(&prev_data),
         ops: applied
             .ops
             .iter()
@@ -1581,14 +1620,30 @@ async fn announce(state: &AppState, did: &str, landed: &Landed) {
             })
             .collect(),
     };
-    match brolly_atproto::firehose::record(&state.pool, &commit).await {
-        Ok(event) => {
+    let announced = async {
+        let mut tx = state.pool.begin().await?;
+        let announced =
+            brolly_atproto::books::announce_in(&mut tx, user.id, &landed.prev_rev, &commit).await?;
+        tx.commit().await?;
+        Ok::<_, brolly_atproto::books::Error>(announced)
+    }
+    .await;
+    match announced {
+        Ok(announced) => {
+            let in_order = matches!(announced, brolly_atproto::books::Announced::Commit(_));
             // `send` fails only when nobody is listening, which is normal.
-            let _ = state
-                .commits
-                .send(brolly_atproto::firehose::Event::Commit(event));
+            let _ = state.commits.send(announced.into_event());
+            in_order
         }
-        Err(e) => tracing::error!(error = %e, "recording a firehose event failed"),
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                user = %user.id,
+                rev = applied.rev.as_str(),
+                "announcing a commit failed; the member stays dirty and the recovery pass announces it"
+            );
+            false
+        }
     }
 }
 
@@ -1740,12 +1795,29 @@ async fn commit_write(
     let joined = crate::member_locks::finish_holding(serial, async move {
         let landed = perform_write(&state, &user, writes, head).await?;
         let _ = tell.send(landed.clone());
-        announce(&state, &did_of(&user, &state), &landed).await;
+        let in_order = announce(&state, &user, &landed).await;
         let copied = ingest_written(&state, &user, &landed).await;
         if copied.records && !copied.head {
             tracing::debug!(
                 user = %user.id,
                 "the pod head was not at this commit's base; it stays behind its mirror until catch-up"
+            );
+        }
+        // The old path announces before its pod copy, so its row comes off
+        // only after both, in its own statement, and only when the
+        // announcement was the commit's own #commit and the copy moved the
+        // pod head (H4). A #sync, a lost or refused announcement or a pod
+        // left behind keep it for the recovery pass. Still under the
+        // member's lock, so no later write of theirs can have marked the
+        // row this clears.
+        if in_order
+            && copied.head
+            && let Err(e) = brolly_atproto::books::clear_dirty(&state.pool, user.id).await
+        {
+            tracing::warn!(
+                error = %e,
+                user = %user.id,
+                "clearing a write's dirty mark failed; the recovery pass clears it"
             );
         }
         Ok(landed)
