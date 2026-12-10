@@ -1353,7 +1353,7 @@ async fn racing_puts_leave_the_pod_copy_equal_to_the_repo() {
     // H6: one member's writes reach the pod in commit order, so after two
     // puts to one rkey race, the pod holds the one the repo kept.
     let h = harness().await;
-    let (_, cookie) = a_member(&h, "alice").await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
     for round in 0..10u64 {
         let rkey = tid(round);
         let put = |text: String| {
@@ -1374,6 +1374,9 @@ async fn racing_puts_leave_the_pod_copy_equal_to_the_repo() {
             value,
             "round {round}: the resource is not the record the repo kept"
         );
+        // Stage 4c: serialized copies move the pod head with the mirror on
+        // every round; a copy out of order would leave it behind.
+        assert_pod_head_at_the_mirror(&h, user_id, &format!("round {round}")).await;
     }
 }
 
@@ -6437,7 +6440,7 @@ async fn racing_creates_and_deletes_leave_the_resource_equal_to_the_repo() {
     // H6 with H2: whichever order a create and a delete of one rkey commit
     // in, the resource ends as getRecord says — present and equal, or gone.
     let h = harness().await;
-    let (_, cookie) = a_member(&h, "alice").await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
     for round in 0..10u64 {
         let rkey = tid(round);
         let _ = tokio::join!(
@@ -6474,6 +6477,9 @@ async fn racing_creates_and_deletes_leave_the_resource_equal_to_the_repo() {
                 "round {round}: a deleted post is still served"
             );
         }
+        // Stage 4c: whichever order they committed in, the pod head is at
+        // the mirror after every round.
+        assert_pod_head_at_the_mirror(&h, user_id, &format!("round {round}")).await;
     }
 }
 

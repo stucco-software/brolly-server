@@ -1621,17 +1621,28 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> CopyO
         records: false,
         head: false,
     };
-    let Ok(pod) = state.stores.pod(user.id) else {
-        tracing::error!(user = %user.id, "the pod is unavailable after a repo write");
-        return lost;
+    let pod = match state.stores.pod(user.id) {
+        Ok(pod) => pod,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                user = %user.id,
+                "the pod is unavailable after a repo write"
+            );
+            return lost;
+        }
     };
     let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
     let webid = webid::webid(&user.username, &state.base_domain);
     let document = webid::profile_document(&user.username, &state.base_domain);
     let applied = &landed.applied;
     let commit = applied.commit.to_string();
+    // The op the copy is on, so a failure names where it stopped. `None`
+    // past the loop: the head, or the commit itself.
+    let mut at_op: Option<&str> = None;
     let copied = ingest::in_one_write(&pod, |w| {
         for op in &applied.ops {
+            at_op = Some(op.path.as_str());
             let Some((collection, rkey)) = op.path.split_once('/') else {
                 return Err(ingest::IngestError::NotARecordResource(op.path.clone()));
             };
@@ -1655,6 +1666,11 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> CopyO
                 }
             }
         }
+        at_op = None;
+        // An unreadable pod head is an error here, which aborts the copy.
+        // Under the member lock it can't happen: `open_repo` read this same
+        // head moments earlier with `HeadSource::Current`, and a head it
+        // couldn't read would have refused the write.
         let at_base = head::read(&*w)?.is_some_and(|pod_head| {
             pod_head.root == landed.prev_cid && pod_head.rev == landed.prev_rev
         });
@@ -1673,6 +1689,8 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> CopyO
                 error = %e,
                 user = %user.id,
                 rev = applied.rev.as_str(),
+                op = at_op.unwrap_or("(the pod head, or the commit)"),
+                ops = applied.ops.len(),
                 "the pod copy did not follow a repo write: its records and head are behind the repo"
             );
             lost

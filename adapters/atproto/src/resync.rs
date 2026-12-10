@@ -95,11 +95,14 @@ impl From<StoreError> for ResyncError {
 
 /// Every record in the repo at `root` (the head commit), in key order: one
 /// read of the commit and one walk of the MST. A record whose block cannot
-/// be read is listed with its error rather than ending the walk.
+/// be read, or whose key is not `collection/rkey`, is listed with its error
+/// rather than ending the walk or being skipped, so it reaches
+/// [`Report::failed`] and a head is never written past it.
 pub async fn records(blocks: &mut PodBlocks, root: Cid) -> Result<Vec<RepoRecord>, RepoError> {
     let mut out = Vec::new();
     for (key, cid) in repo::entries(blocks, root).await? {
         let Some((collection, rkey)) = key.split_once('/') else {
+            out.push(not_a_record_key(&key));
             continue;
         };
         let value = repo::record_at(blocks, cid)
@@ -112,6 +115,16 @@ pub async fn records(blocks: &mut PodBlocks, root: Cid) -> Result<Vec<RepoRecord
         });
     }
     Ok(out)
+}
+
+/// An MST key that is not `collection/rkey`: listed as a record that can't
+/// be read, so a resync reports it and writes no head.
+fn not_a_record_key(key: &str) -> RepoRecord {
+    RepoRecord {
+        collection: key.to_string(),
+        rkey: String::new(),
+        value: Err(format!("the MST key {key:?} is not collection/rkey")),
+    }
 }
 
 /// Bring the pod under `root` into line with `records` (H7).
@@ -204,9 +217,12 @@ pub fn reconcile(pod: &Pod, root: &str, webid: &str, records: &[RepoRecord]) -> 
 /// head written regardless could claim records that never landed.
 ///
 /// Never the layout mark: [`head::write`] keeps one it finds and adds none.
-/// Never backwards: a pod head already past `at` stays (callers pass the
-/// current head, so this is a guard, not a path). A head that can't be
-/// written is one more entry in [`Report::failed`], named by [`head::GRAPH`].
+/// Never backwards: a pod head already past `at` stays, and that is a
+/// failure in the report, not a clean catch-up, because the records were
+/// just reconciled to the older head. Callers pass the current head, read
+/// under the member lock, so this is a guard, not a path. A head that can't
+/// be written, or is past `at`, is one more entry in [`Report::failed`],
+/// named by [`head::GRAPH`].
 pub fn reconcile_at(
     pod: &Pod,
     root: &str,
@@ -219,15 +235,23 @@ pub fn reconcile_at(
         return report;
     }
     let moved = pod.write(|w| {
-        let ahead =
-            head::read(&*w)?.is_some_and(|pod_head| pod_head.rev.as_str() > at.rev.as_str());
-        if !ahead {
+        let ahead = head::read(&*w)?.filter(|pod_head| pod_head.rev.as_str() > at.rev.as_str());
+        if ahead.is_none() {
             head::write(w, &at.root, &at.rev)?;
         }
-        Ok(())
+        Ok(ahead)
     });
-    if let Err(e) = moved {
-        report.failed.push((head::GRAPH.to_string(), e.to_string()));
+    match moved {
+        Ok(None) => {}
+        Ok(Some(ahead)) => report.failed.push((
+            head::GRAPH.to_string(),
+            format!(
+                "the pod head {} is past the rebuild's {}; records were reconciled to an older head",
+                ahead.rev.as_str(),
+                at.rev.as_str()
+            ),
+        )),
+        Err(e) => report.failed.push((head::GRAPH.to_string(), e.to_string())),
     }
     report
 }
@@ -259,6 +283,13 @@ fn is_record_resource(read: &impl PodRead, resource: &str, nsid: &str) -> Result
 /// pass, catch-up and relocation rebuild every pod, active or not (stage
 /// 4c, H4, H10). The pod work runs on a blocking thread, so a large pod
 /// doesn't hold a runtime worker.
+///
+/// The caller holds the member lock (or the server is stopped), and `head`
+/// was read under it. Reconcile removes the record resources the given
+/// records don't hold, so a rebuild at a head older than the pod's would
+/// regress records a later commit wrote; the lock keeps the head from
+/// moving between the read and the rebuild. [`reconcile_at`] still reports
+/// a pod head past `head` as a failure rather than moving it back.
 pub async fn rebuild(
     _pool: &PgPool,
     stores: &StoreManager,
@@ -378,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clean_resync_writes_the_head_never_moves_one_back_and_adds_no_mark() {
+    fn a_clean_resync_writes_the_head_keeps_a_mark_and_adds_none() {
         let (_dir, pod) = pod();
         let records = [RepoRecord {
             collection: "app.bsky.feed.post".into(),
@@ -398,19 +429,56 @@ mod tests {
             "the head, and never the layout mark (H10)"
         );
 
-        // A head already past the one handed in stays.
-        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kaaaaaaaaaaa"));
-        assert_eq!(report.unchanged, 1, "{report:?}");
-        assert_eq!(
-            head::read(&pod.read_store()).unwrap().unwrap().rev.as_str(),
-            "3kbbbbbbbbbbb"
-        );
-
         // A mark already there is kept.
         pod.write(head::mark_relocated).unwrap();
-        reconcile_at(&pod, ROOT, WEBID, &records, &at("3kccccccccccc"));
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kccccccccccc"));
+        assert!(report.failed.is_empty(), "{report:?}");
         let marked = head::read(&pod.read_store()).unwrap().unwrap();
         assert_eq!(marked.rev.as_str(), "3kccccccccccc");
         assert!(marked.relocated);
+    }
+
+    #[test]
+    fn a_rebuild_at_a_head_older_than_the_pod_head_leaves_it_and_is_not_clean() {
+        let (_dir, pod) = pod();
+        let records = [RepoRecord {
+            collection: "app.bsky.feed.post".into(),
+            rkey: "3kbbb".into(),
+            value: Ok(post("written")),
+        }];
+        reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kaaaaaaaaaaa"));
+        assert_eq!(report.unchanged, 1, "{report:?}");
+        assert_eq!(
+            report.failed,
+            vec![(
+                head::GRAPH.to_string(),
+                "the pod head 3kbbbbbbbbbbb is past the rebuild's 3kaaaaaaaaaaa; \
+                 records were reconciled to an older head"
+                    .to_string()
+            )],
+            "no caller may read this as a clean catch-up"
+        );
+        assert_eq!(
+            head::read(&pod.read_store()).unwrap().unwrap().rev.as_str(),
+            "3kbbbbbbbbbbb",
+            "never backwards"
+        );
+    }
+
+    #[test]
+    fn a_key_that_is_not_collection_rkey_is_a_failure_and_writes_no_head() {
+        let (_dir, pod) = pod();
+        let records = [not_a_record_key("nonsense")];
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert!(
+            report.failed[0]
+                .1
+                .contains("\"nonsense\" is not collection/rkey"),
+            "{report:?}"
+        );
+        assert_eq!(head::read(&pod.read_store()).unwrap(), None);
     }
 }
