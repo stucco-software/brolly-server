@@ -649,6 +649,34 @@ async fn the_dirty_marks_queue_oldest_first_and_clear() {
 }
 
 #[tokio::test]
+async fn a_requeued_mark_goes_to_the_back_of_the_queue() {
+    // The recovery pass requeues a member whose repair failed, so members
+    // that keep failing can't stay at the front and starve the rest.
+    let (_db, pool) = fresh().await;
+    let alice = a_user(&pool, "alice").await;
+    let bob = a_user(&pool, "bob").await;
+    books::mark_dirty(&pool, alice).await.unwrap();
+    books::mark_dirty(&pool, bob).await.unwrap();
+    sqlx::query(
+        "UPDATE atproto_dirty_repos SET marked_at = marked_at - interval '1 minute'
+          WHERE user_id = $1",
+    )
+    .bind(alice)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(books::dirty(&pool, 10).await.unwrap(), vec![alice, bob]);
+
+    books::requeue(&pool, alice).await.unwrap();
+    assert_eq!(books::dirty(&pool, 10).await.unwrap(), vec![bob, alice]);
+
+    // Requeueing what is not marked marks nothing.
+    books::clear_dirty(&pool, bob).await.unwrap();
+    books::requeue(&pool, bob).await.unwrap();
+    assert_eq!(books::dirty(&pool, 10).await.unwrap(), vec![alice]);
+}
+
+#[tokio::test]
 async fn a_deleted_members_mark_goes_with_them() {
     let (_db, pool) = fresh().await;
     let alice = a_user(&pool, "alice").await;

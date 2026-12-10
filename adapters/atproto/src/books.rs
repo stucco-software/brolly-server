@@ -178,7 +178,34 @@ async fn lock_then_clear(
     Ok(())
 }
 
-/// Up to `limit` dirty members, oldest mark first.
+/// Send `user_id`'s mark to the back of the queue: the recovery pass's
+/// answer to a repair that failed, so members that keep failing can't hold
+/// the front of [`dirty`] and starve the rest. `marked_at` then reads "waiting
+/// since", not "first marked". A member not marked stays unmarked.
+///
+/// Takes the module's lock order (the member, then their repo row, then the
+/// dirty row), and waits at most ten seconds for any of them: it runs from
+/// the background pass, beside a repair that may still hold them.
+pub async fn requeue(pool: &PgPool, user_id: Uuid) -> Result<(), DbError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '10s'")
+        .execute(&mut *tx)
+        .await?;
+    hold_member(&mut tx, user_id).await?;
+    sqlx::query("SELECT 1 FROM atproto_repos WHERE user_id = $1 FOR UPDATE")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE atproto_dirty_repos SET marked_at = now() WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Up to `limit` dirty members, longest waiting first: oldest mark, or
+/// oldest [`requeue`].
 pub async fn dirty(pool: &PgPool, limit: u32) -> Result<Vec<Uuid>, DbError> {
     let rows: Vec<(Uuid,)> = sqlx::query_as(
         "SELECT user_id FROM atproto_dirty_repos ORDER BY marked_at, user_id LIMIT $1",

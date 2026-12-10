@@ -3690,7 +3690,15 @@ async fn the_pass_catches_up_an_inactive_member_too() {
         .unwrap();
 
     let report = recovery::pass(&h.state).await;
-    assert_eq!(report.caught_up, 1, "{report:?}");
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            caught_up: 1,
+            cleared: 1,
+            ..PassReport::default()
+        }
+    );
     let pod = h.stores.pod(user_id).unwrap();
     assert!(
         brolly_atproto::head::read(&pod.read_store())
@@ -3955,14 +3963,18 @@ async fn the_pass_announces_a_gap_from_before_the_migration() {
     assert!(!is_dirty(&h, user_id).await);
 }
 
-/// Wait until some statement in the test database is waiting on a lock: the
-/// pass has reached the row a test transaction holds.
+/// Wait until some session on this test's own database is waiting on a
+/// lock: the pass has reached the row a test transaction holds. Scoped to
+/// the database, so another test's waits on the shared cluster don't count.
 async fn until_a_lock_is_awaited(h: &Harness) {
     for _ in 0..200 {
-        let (waiting,): (i64,) = sqlx::query_as("SELECT count(*) FROM pg_locks WHERE NOT granted")
-            .fetch_one(&h.db.pool)
-            .await
-            .unwrap();
+        let (waiting,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap();
         if waiting > 0 {
             return;
         }
@@ -4006,6 +4018,7 @@ async fn a_sync_another_actor_already_announced_is_cleared_not_retried() {
         report,
         PassReport {
             dirty: 1,
+            stale: 1,
             cleared: 1,
             ..PassReport::default()
         }
@@ -4013,6 +4026,212 @@ async fn a_sync_another_actor_already_announced_is_cleared_not_retried() {
     assert!(!is_dirty(&h, user_id).await, "the row went");
     assert!(all_events(&h).await.is_empty(), "the pass appended nothing");
     assert_eq!(recovery::pass(&h.state).await, PassReport::default());
+}
+
+#[tokio::test]
+async fn a_refused_sync_with_the_head_unannounced_keeps_the_row() {
+    // Plan note 10's other Stale: the books refuse the pass's #sync because
+    // the mirror moved past the head the pass read, unannounced. That is an
+    // invariant breach, not someone else's announcement: the row stays.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    refuse_inserts_into(&h, "atproto_firehose").await;
+    create(&h, &cookie, POST, &tid(1), post("unannounced")).await;
+    allow_inserts_into(&h, "atproto_firehose").await;
+    let read = mirror(&h, user_id).await;
+
+    let mut other = h.db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM atproto_repos WHERE user_id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let state = h.state.clone();
+    let running = tokio::spawn(async move { recovery::pass(&state).await });
+    until_a_lock_is_awaited(&h).await;
+    let past = brolly_atproto::tid::mint_after(&read.rev);
+    sqlx::query(
+        "UPDATE atproto_repos SET rev = $2, root_cid = 'bafyreielsewhere' WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .bind(past.as_str())
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    other.commit().await.unwrap();
+
+    let report = running.await.unwrap();
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            failed: 1,
+            ..PassReport::default()
+        }
+    );
+    assert!(is_dirty(&h, user_id).await, "the row stays for an operator");
+    assert!(all_events(&h).await.is_empty(), "the pass appended nothing");
+}
+
+#[tokio::test]
+async fn a_failed_catch_up_still_announces_and_keeps_the_row() {
+    // The announcement needs the mirror and the repo, not the pod: a lost
+    // announcement is repaired even while the pod refuses its catch-up, and
+    // the row stays until the pod is level too. No second #sync after.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let storage = take_the_storage_root(&h, user_id);
+    refuse_inserts_into(&h, "atproto_firehose").await;
+    create(&h, &cookie, POST, &tid(1), post("unannounced and uncopied")).await;
+    allow_inserts_into(&h, "atproto_firehose").await;
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            synced: 1,
+            failed: 1,
+            ..PassReport::default()
+        }
+    );
+    assert!(is_dirty(&h, user_id).await, "the pod is still behind");
+    let (rev, announced) = mirror_books(&h, user_id).await;
+    assert_eq!(announced, rev);
+    assert!(matches!(
+        all_events(&h).await.as_slice(),
+        [brolly_atproto::firehose::Event::Sync(_)]
+    ));
+
+    restore_the_storage_root(&h, user_id, &storage);
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            caught_up: 1,
+            cleared: 1,
+            ..PassReport::default()
+        }
+    );
+    assert!(!is_dirty(&h, user_id).await);
+    assert_pod_head_at_the_mirror(&h, user_id, "the second pass").await;
+    assert_eq!(all_events(&h).await.len(), 1, "no second #sync");
+}
+
+/// A member whose pod the store can't open (a file where its directory
+/// would be), with a repo at `rev` announced through `announced`.
+async fn a_member_without_a_pod(
+    h: &Harness,
+    username: &str,
+    rev: u64,
+    announced: u64,
+) -> uuid::Uuid {
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, username, email, password_hash, role)
+         VALUES ($1, $2, NULL, 'not a hash', 'member')",
+    )
+    .bind(id)
+    .bind(username)
+    .execute(&h.db.pool)
+    .await
+    .unwrap();
+    let head = brolly_atproto::tid::Tid::new(tid(rev)).unwrap();
+    brolly_atproto::state::create(&h.db.pool, id, "bafyreinotread", &head)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE atproto_repos SET announced_rev = $2 WHERE user_id = $1")
+        .bind(id)
+        .bind(tid(announced))
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    std::fs::write(
+        h._dir.path().join("users").join(id.to_string()),
+        b"not a pod",
+    )
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn a_member_whose_pod_cannot_be_opened_is_still_announced() {
+    let h = harness().await;
+    let bob = a_member_without_a_pod(&h, "bob", 2, 1).await;
+    brolly_atproto::books::mark_dirty(&h.db.pool, bob)
+        .await
+        .unwrap();
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            synced: 1,
+            failed: 1,
+            ..PassReport::default()
+        }
+    );
+    assert!(is_dirty(&h, bob).await, "left for a later pass");
+    match all_events(&h).await.as_slice() {
+        [brolly_atproto::firehose::Event::Sync(sync)] => {
+            assert_eq!(
+                (sync.commit_cid.as_str(), sync.rev.as_str()),
+                ("bafyreinotread", tid(2).as_str())
+            );
+        }
+        other => panic!("expected one #sync at the mirror's head, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn members_that_keep_failing_cannot_starve_the_rest() {
+    // A full batch of members whose pods can't be opened, all marked before
+    // alice: a failure goes to the back of the queue, so alice is repaired
+    // on the second pass rather than never.
+    let h = harness().await;
+    let failing = recovery::DIRTY_PER_PASS as usize;
+    for n in 0..failing {
+        let id = a_member_without_a_pod(&h, &format!("failing{n}"), 1, 1).await;
+        sqlx::query(
+            "INSERT INTO atproto_dirty_repos (user_id, marked_at)
+             VALUES ($1, now() - interval '1 hour')",
+        )
+        .bind(id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    }
+    let (alice, _) = a_member(&h, "alice").await;
+    lose_the_pod_head(&h, alice);
+    brolly_atproto::books::mark_dirty(&h.db.pool, alice)
+        .await
+        .unwrap();
+
+    let first = recovery::pass(&h.state).await;
+    assert_eq!(
+        first,
+        PassReport {
+            dirty: failing,
+            failed: failing,
+            ..PassReport::default()
+        }
+    );
+    assert!(is_dirty(&h, alice).await, "alice was past the batch");
+
+    let second = recovery::pass(&h.state).await;
+    assert_eq!(
+        second,
+        PassReport {
+            dirty: failing,
+            caught_up: 1,
+            cleared: 1,
+            failed: failing - 1,
+            ..PassReport::default()
+        }
+    );
+    assert!(!is_dirty(&h, alice).await, "alice was repaired");
 }
 
 #[tokio::test]

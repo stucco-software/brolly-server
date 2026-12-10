@@ -711,7 +711,8 @@ async fn an_append_waits_for_every_earlier_one_to_commit() {
             let (waiting,): (i64,) = sqlx::query_as(
                 "SELECT count(*) FROM pg_locks
                   WHERE locktype = 'advisory' AND NOT granted
-                    AND classid::bigint = $1 AND objid::bigint = $2",
+                    AND classid::bigint = $1 AND objid::bigint = $2
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
             )
             .bind(key >> 32)
             .bind(key & 0xffff_ffff)
