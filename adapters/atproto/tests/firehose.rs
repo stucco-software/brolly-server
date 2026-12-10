@@ -234,6 +234,41 @@ async fn an_event_carries_all_of_its_commits_ops_in_order() {
 }
 
 #[tokio::test]
+async fn a_full_batch_logs_every_op_in_order_with_its_nulls() {
+    // The largest batch a write may apply (1, B): every op comes back, in
+    // apply order, each action and each absent CID as it went in. The ops
+    // go in as one statement, so the log's append lock waits on one round
+    // trip, not one per op (stage 4c, H4).
+    let (_db, pool) = fresh().await;
+    let mut revs = Revs::new();
+    let ops: Vec<NewOp> = (0..brolly_atproto::repo::MAX_BATCH_OPS)
+        .map(|i| {
+            let action = [Action::Create, Action::Update, Action::Delete][i % 3];
+            NewOp {
+                action,
+                path: format!("app.bsky.feed.post/3k{i:04}"),
+                record_cid: (action != Action::Delete).then(|| a_cid(&format!("record{i}"))),
+                prev_cid: (action != Action::Create).then(|| a_cid(&format!("prev{i}"))),
+            }
+        })
+        .collect();
+    commit(&pool, DID, 1, &revs.next(), ops.clone()).await;
+
+    let events = commits(&pool).await;
+    assert_eq!(events.len(), 1);
+    let expected: Vec<Op> = ops
+        .into_iter()
+        .map(|op| Op {
+            action: op.action,
+            path: op.path,
+            record_cid: op.record_cid,
+            prev_cid: op.prev_cid,
+        })
+        .collect();
+    assert_eq!(events[0].ops, expected);
+}
+
+#[tokio::test]
 async fn a_consumer_resumes_from_its_cursor_without_a_gap_or_a_duplicate() {
     // The whole point of the log outliving the connection.
     let (_db, pool) = fresh().await;

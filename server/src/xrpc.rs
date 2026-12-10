@@ -208,14 +208,24 @@ fn write_conflict() -> Response {
 }
 
 /// The write's dirty mark could not be recorded (stage 4c, H4): Postgres is
-/// down, and so would the announcement be, so nothing is committed.
+/// down, and so would the announcement be, so nothing is committed. A
+/// `Retry-After` of a couple of seconds: an outage is not over sooner, and
+/// nothing landed, so the same write is safe to send again.
 fn unrecorded() -> Response {
-    xrpc_error(
+    let mut response = xrpc_error(
         StatusCode::SERVICE_UNAVAILABLE,
         "InternalServerError",
         "the write could not be recorded; try again",
-    )
+    );
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static(UNRECORDED_RETRY_AFTER),
+    );
+    response
 }
+
+/// Seconds a client waits before resending a write [`unrecorded`] refused.
+const UNRECORDED_RETRY_AFTER: &str = "2";
 
 /// Apex-only, matching the endpoint the PLC document publishes.
 fn wrong_host(state: &AppState, headers: &HeaderMap) -> bool {
@@ -1526,12 +1536,16 @@ async fn perform_write(
                     invalid_swap("swapCommit did not match the current repo commit")
                 });
             }
+            // The advance may have committed with only its acknowledgement
+            // lost; the member is marked dirty, so the recovery pass repairs
+            // whichever it was (stage 4c, H4). The client can't know either,
+            // so it is told what `settle` tells a write that may have landed.
             Err(e) => {
-                tracing::error!(error = %e, "advancing the repo failed after a write");
+                tracing::error!(error = %e, user = %user.id, "advancing the repo failed after a write");
                 return Err(xrpc_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "InternalServerError",
-                    "the record was written but the repo pointer did not move",
+                    "the write did not finish and may have landed: check with getRecord before retrying",
                 ));
             }
         }
@@ -1635,7 +1649,32 @@ async fn announce(state: &AppState, user: &User, landed: &Landed) -> bool {
             let _ = state.commits.send(announced.into_event());
             in_order
         }
-        Err(e) => {
+        // Told apart for the operator: a refusal is the books' invariant
+        // breached (something moved them, or a head's rev and root disagree),
+        // which the pass papers over but someone should look at; the rest is
+        // an outage, or a member deleted mid-write.
+        Err(
+            e @ (brolly_atproto::books::Error::Stale { .. }
+            | brolly_atproto::books::Error::BaseMismatch { .. }),
+        ) => {
+            tracing::error!(
+                error = %e,
+                user = %user.id,
+                rev = applied.rev.as_str(),
+                "the books refused the announcement, an invariant breach; the member stays dirty and the recovery pass announces the head"
+            );
+            false
+        }
+        Err(e @ brolly_atproto::books::Error::NoRepo) => {
+            tracing::warn!(
+                error = %e,
+                user = %user.id,
+                rev = applied.rev.as_str(),
+                "the member's repo is gone; nothing to announce"
+            );
+            false
+        }
+        Err(e @ brolly_atproto::books::Error::Db(_)) => {
             tracing::error!(
                 error = %e,
                 user = %user.id,

@@ -3438,6 +3438,7 @@ async fn a_write_whose_dirty_mark_fails_is_refused_before_it_commits() {
         r.json()["message"],
         "the write could not be recorded; try again"
     );
+    assert_eq!(r.headers[header::RETRY_AFTER], "2");
 
     assert_eq!(
         mirror_books(&h, user_id).await,
@@ -3450,6 +3451,12 @@ async fn a_write_whose_dirty_mark_fails_is_refused_before_it_commits() {
         brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(1))),
         None
     );
+
+    // Postgres is back: no row was left, and the same write, same rkey,
+    // lands, so nothing of the refused one did.
+    allow_inserts_into(&h, "atproto_dirty_repos").await;
+    assert!(!is_dirty(&h, user_id).await);
+    create(&h, &cookie, POST, &tid(1), post("recorded")).await;
 }
 
 #[tokio::test]
@@ -3466,6 +3473,17 @@ async fn a_lost_announcement_leaves_the_row_and_the_mirror_ahead() {
     let (rev, announced) = mirror_books(&h, user_id).await;
     assert!(announced < rev, "announced {announced}, head {rev}");
     assert!(all_events(&h).await.is_empty());
+
+    // The pod copy still ran after the failed announcement: the record and
+    // the pod head both followed the commit.
+    let pod = h.stores.pod(user_id).unwrap();
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(1))).unwrap()["text"],
+        "unannounced"
+    );
+    let mirror = mirror(&h, user_id).await;
+    let head = pod_head(&h, user_id).expect("the copy moved the pod head");
+    assert_eq!((head.root, head.rev), (mirror.root_cid, mirror.rev));
 }
 
 #[tokio::test]
@@ -3524,10 +3542,13 @@ async fn a_write_to_a_pod_whose_head_is_behind_copies_its_records_and_keeps_the_
 async fn a_write_whose_base_rev_is_not_its_commits_since_is_left_for_the_pass() {
     // The books refuse to announce a commit whose `since` (the rev in its
     // base commit block) is not the base rev the write read (books'
-    // BaseMismatch). Here the mirror's rev column is skewed past the block's
-    // own: the write still lands on that root, but its announcement is
-    // refused, nothing is logged, and the row stays for the pass, whose
-    // #sync at the head is the honest announcement (H4).
+    // BaseMismatch). Here the head's rev, in the mirror and the pod alike,
+    // is skewed past the block's own: the write still lands on that root
+    // and its pod copy moves the pod head (the head was at its base), but
+    // its announcement is refused, nothing is logged, and the row stays for
+    // the pass, whose #sync at the head is the honest announcement (H4). The
+    // copy landing with the head is what pins the refusal: it alone keeps
+    // the row.
     let h = harness().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     let genesis = brolly_atproto::state::load(&h.db.pool, user_id)
@@ -3541,13 +3562,25 @@ async fn a_write_whose_base_rev_is_not_its_commits_since_is_left_for_the_pass() 
         .execute(&h.db.pool)
         .await
         .unwrap();
+    // The pod head level with the skewed mirror, so the copy finds it at the
+    // write's base and moves it.
+    h.stores
+        .pod(user_id)
+        .unwrap()
+        .write(|w| brolly_atproto::head::write(w, &genesis.root_cid, &skewed))
+        .unwrap();
     create(&h, &cookie, POST, &tid(1), post("unannounceable")).await;
 
     assert!(all_events(&h).await.is_empty(), "nothing was announced");
     let (rev, announced) = mirror_books(&h, user_id).await;
     assert!(rev.as_str() > skewed.as_str(), "the write landed");
+    let head = pod_head(&h, user_id).unwrap();
+    assert_eq!(head.rev.as_str(), rev, "the copy moved the pod head");
     assert_eq!(announced, genesis.announced_rev.as_str());
-    assert!(is_dirty(&h, user_id).await);
+    assert!(
+        is_dirty(&h, user_id).await,
+        "a refused announcement keeps the row"
+    );
 }
 
 #[tokio::test]

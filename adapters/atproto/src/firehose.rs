@@ -296,18 +296,36 @@ pub async fn record_in(
     .fetch_one(&mut **tx)
     .await?;
 
-    for (position, op) in commit.ops.iter().enumerate() {
+    // Every op in one statement, so the log's append lock, held from
+    // `lock_the_log` to commit, waits on one round trip rather than one per
+    // op (up to `repo::MAX_BATCH_OPS`). Parallel arrays, unnested in step;
+    // the CID arrays carry NULLs where an op has none.
+    if !commit.ops.is_empty() {
+        let mut positions = Vec::with_capacity(commit.ops.len());
+        let mut actions = Vec::with_capacity(commit.ops.len());
+        let mut paths = Vec::with_capacity(commit.ops.len());
+        let mut record_cids = Vec::with_capacity(commit.ops.len());
+        let mut prev_cids = Vec::with_capacity(commit.ops.len());
+        for (position, op) in commit.ops.iter().enumerate() {
+            positions.push(position as i32);
+            actions.push(op.action.as_str());
+            paths.push(op.path.as_str());
+            record_cids.push(op.record_cid.as_deref());
+            prev_cids.push(op.prev_cid.as_deref());
+        }
         sqlx::query(
             "INSERT INTO atproto_firehose_ops
                (seq, position, action, path, record_cid, prev_cid)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             SELECT $1, op.position, op.action, op.path, op.record_cid, op.prev_cid
+               FROM UNNEST($2::int[], $3::text[], $4::text[], $5::text[], $6::text[])
+                 AS op (position, action, path, record_cid, prev_cid)",
         )
         .bind(seq)
-        .bind(position as i32)
-        .bind(op.action.as_str())
-        .bind(&op.path)
-        .bind(&op.record_cid)
-        .bind(&op.prev_cid)
+        .bind(&positions)
+        .bind(&actions)
+        .bind(&paths)
+        .bind(&record_cids)
+        .bind(&prev_cids)
         .execute(&mut **tx)
         .await?;
     }
