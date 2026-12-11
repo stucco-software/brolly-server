@@ -372,6 +372,73 @@ Once the firehose log holds a `sync` row, an image older than this migration
 can't serve `subscribeRepos`: its reader fails on the row's kind. Roll back
 past it only if no `#sync` has been logged yet.
 
+### Rollout 3 (`/~/at/`) and rolling back
+
+Rollout 3 moves every member's ATProto records from `/~/{collection}/{rkey}`
+to `/~/at/{collection}/{rkey}` and installs the guard that keeps Solid writes
+out of the record places. New pods are laid out that way at registration; a
+pod from before is relocated by the recovery pass, a few each minute, or
+before its member's next ATProto write. It ships in two deploys.
+
+1. **Ship the dormant build first, as its own deploy.** That is everything up
+   to "fix(atproto): relocation keeps what a clear would lose (stage 4c,
+   H10)": the guard ("feat(store): a reserved-space guard, installed nowhere
+   (stage 4c, H0)"), the layout ("feat(atproto): the /~/at/ layout and its
+   Solid edge, dormant (stage 4c, H0, H2)", which brings the migration
+   `20261210000002_atproto_layout`), relocation ("feat(atproto): relocation
+   to /~/at/, dormant (stage 4c, H10)") and their fixes. None of it changes
+   what the server does. Let it run. It is the build you roll back to, and
+   it already has the migration.
+2. **Back up before the switch.** On Railway, back up the service's volume
+   and the Postgres database. With docker compose, stop the server, copy
+   the data directory, and dump the database.
+3. **Deploy the switch-over:** "feat(atproto): records live under /~/at/,
+   and every pod moves there (stage 4c, Rollout 3)" and what follows it. Its
+   first start records the cutover time. The pass logs each pod it moves
+   (`a pod was relocated to /~/at/`), and its minute lines count
+   `relocated`, `relocations_failed`, `relocations_busy` and
+   `relocations_deferred`. It's done when no member's `relocated_at` is
+   unset.
+
+**Relocation is one-way.** A relocated pod carries a layout mark, and no
+build moves records back. A build from before the dormant one doesn't know
+`20261210000002_atproto_layout` and won't start: sqlx refuses a database
+that holds a migration the build lacks, so the server crash-loops. **If you
+have to revert, revert only to the dormant build from step 1.** Restoring
+the step 2 backups instead loses everything written since.
+
+While the dormant build runs over relocated pods, the two layouts drift
+apart:
+
+- An ATProto create or update writes its pod copy at the old path,
+  `/~/{collection}/{rkey}`. The repo has it, but `/~/at/` doesn't.
+- An ATProto delete removes the old-path copy, which isn't there. The
+  `/~/at/` copy stays, and Solid apps can still read it, publicly for a
+  public collection, until the repair below.
+- The guard isn't installed, so a Solid app can write under `/~/at/`.
+- A member who registers is not laid out; the pass relocates them later.
+
+**Before rolling forward again, stop the server** and run the switch-over
+build's `brolly-admin atproto relocate --all --force` against the same
+volume and database. (On Railway, deploy the switch-over build with its
+start command set to that, read the report in the deploy log, then put the
+start command back.) It runs the move again on every member with a repo,
+whatever their status and whether or not their pod is marked, one at a
+time, and prints a line per member. It carries on past a failure and exits
+non-zero if any member failed; fix that member and run it again, since
+every step is idempotent. For each pod it:
+
+- writes every record the repo holds to `/~/at/` and clears its old-path
+  copy, which brings the window's creates and updates over;
+- removes the record resources under `/~/at/` the repo no longer holds,
+  which applies the window's deletes;
+- keeps an old-path resource a Solid app changed after the cutover, and
+  anything at a record's place under `/~/at/` that isn't a record. Both are
+  counted (kept, skipped) and named on stderr. A skipped record stays in
+  the repo, and once its place is cleared another forced run places it.
+
+Then start the switch-over build.
+
 ## Before pointing a live domain at it
 
 - **`FEDERATION_ENABLED` is `false`.** ActivityPub delivery to remote inboxes is

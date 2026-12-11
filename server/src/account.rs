@@ -245,7 +245,9 @@ pub async fn developers(State(state): State<AppState>, headers: HeaderMap) -> Re
                            Records change only through ATProto for now: a Solid app can read \
                            them, and its changes there are refused. A collection folder you \
                            empty and delete comes back, public again, with your next record \
-                           there. The rest of your pod is your own.",
+                           there. /~/at/ itself lists publicly, so your collections' \
+                           names (NSIDs) show, even for a collection you make private. The \
+                           rest of your pod is your own.",
                 },
             ],
             docs: ("https://atproto.com/guides/overview", "ATProto docs"),

@@ -73,6 +73,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // miss costs ~8ms against ~0.5us for a hit (ADR 0006).
         500, 3600,
     )?;
+    // And asked, before anything is served: a guard that doesn't reserve a
+    // record's position would let Solid write records past XRPC (H0), so the
+    // server refuses to start rather than run without it. The same probe
+    // relocation asks of each pod.
+    if !brolly_atproto::layout::stores_are_guarded(&stores) {
+        return Err(
+            "the stores opened without the ATProto layout's guard: a record's place \
+                    under /~/at/ is not reserved, so the server will not start (stage 4c, H0)"
+                .into(),
+        );
+    }
 
     // Loaded once, not per request: it signs and verifies on every token
     // operation. Generated on first start and reused forever after — rotating
@@ -198,6 +209,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_upload_bytes,
         pod_quota_bytes,
         member_locks: Default::default(),
+        relocations: Default::default(),
         layout_cutover_ms,
         stores: std::sync::Arc::new(stores),
         provider_key: std::sync::Arc::new(provider_key),

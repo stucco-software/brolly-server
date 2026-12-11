@@ -79,6 +79,7 @@ async fn harness_with(
         max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
         member_locks: Default::default(),
+        relocations: Default::default(),
         layout_cutover_ms: 0,
         stores: std::sync::Arc::new(brolly_server::open_stores(dir.path(), 4, 60).expect("stores")),
         provider_key: std::sync::Arc::new(
@@ -1774,7 +1775,9 @@ async fn put_file_rejects_invalid_turtle() {
 async fn an_acl_put_never_reaches_the_atproto_namespace() {
     // Stage 4c, H0: the service writes under bt/ alone, so a container in
     // /~/at/ (no place in the namespace, or a collection) is refused as a
-    // path before any write, never a logged 500 from the guard.
+    // path before any write, never a logged 500 from the guard. The 422 is
+    // `valid_file_path`'s; the guard's own refusals behind it are defence in
+    // depth, their answers pinned by `acl_write_answer`'s unit test.
     let (db, _dir, router, stores) = harness_with_stores(Some(TOKEN)).await;
     send(
         &router,

@@ -1000,6 +1000,19 @@ async fn put_acl(
             abort
         })
     });
+    acl_write_answer(stored, refused)
+}
+
+/// The service ACL write's answer: 204, 404 for no such resource, and the
+/// reserved space's refusals (stage 4c, H0) as the guard means them, a 409
+/// for a record's place and a 422 for no place, from either the store's
+/// error or the LDP write's own. Those two arms are defence in depth: the
+/// service writes under `bt/` alone, so [`valid_file_path`] refuses an
+/// `at/` path with its own 422 before any write.
+fn acl_write_answer<T>(
+    stored: Result<Option<T>, StoreError>,
+    refused: Option<brolly_solid::ldp::LdpError>,
+) -> Response {
     match (stored, refused) {
         (Ok(Some(_)), _) => StatusCode::NO_CONTENT.into_response(),
         (Ok(None), _) => not_found(),
@@ -1021,3 +1034,43 @@ async fn put_acl(
 /// answered as the guard means it should that ever widen.
 const RESERVED_SPACE: &str = "The path is no place in the ATProto namespace: /~/at/ holds collections named by NSIDs, \
      and records named by record keys.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brolly_solid::ldp::LdpError;
+
+    #[test]
+    fn the_reserved_spaces_refusals_are_answered_as_the_guard_means_them() {
+        let backend = || Err::<Option<()>, _>(StoreError::Backend("aborted".into()));
+        for (answer, status) in [
+            (acl_write_answer(Ok(Some(())), None), StatusCode::NO_CONTENT),
+            (
+                acl_write_answer::<()>(Ok(None), None),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                acl_write_answer::<()>(Err(StoreError::Reserved("r".into())), None),
+                StatusCode::CONFLICT,
+            ),
+            (
+                acl_write_answer(backend(), Some(LdpError::Reserved)),
+                StatusCode::CONFLICT,
+            ),
+            (
+                acl_write_answer::<()>(Err(StoreError::Malformed("m".into())), None),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                acl_write_answer(backend(), Some(LdpError::Malformed("m".into()))),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                acl_write_answer(backend(), None),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            assert_eq!(answer.status(), status);
+        }
+    }
+}

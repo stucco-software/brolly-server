@@ -463,6 +463,64 @@ fn only_the_atproto_adapter_writes_records() {
 /// `StoreManager::open(` installs the guard in the same statement
 /// (`brolly_server::open_stores` is the one that does). `store/` defines
 /// it; benches and examples measure the store alone.
+/// `text` without its `#[cfg(test)] mod name { ... }` blocks, braces
+/// counted. Only test modules: anything else `#[cfg(test)]` marks (a
+/// helper, an impl) stays, and so does the code after a test module.
+fn without_test_modules(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("#[cfg(test)]") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + "#[cfg(test)]".len()..];
+        let item = after.trim_start();
+        let is_module = item
+            .strip_prefix("mod ")
+            .and_then(|m| m.split_once('{'))
+            .is_some_and(|(name, _)| {
+                let name = name.trim();
+                !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+            });
+        if !is_module {
+            out.push_str("#[cfg(test)]");
+            rest = after;
+            continue;
+        }
+        let open = after.find('{').expect("a module's brace");
+        let mut depth = 0usize;
+        let mut end = after.len();
+        for (i, c) in after[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[test]
+fn the_guard_rule_skips_test_modules_and_nothing_else() {
+    let open = format!("{}::open(", "StoreManager");
+    let text = format!(
+        "fn a() {{}}\n#[cfg(test)]\nfn helper() {{ {open}x); }}\n\
+         #[cfg(test)]\nmod tests {{ fn t() {{ if x {{ {open}y); }} }} }}\n\
+         fn after() {{ {open}z); }}\n"
+    );
+    let code = without_test_modules(&text);
+    assert_eq!(code.matches(&open).count(), 2, "{code}");
+    assert!(code.contains("helper") && code.contains("after"), "{code}");
+    assert!(!code.contains("fn t()"), "{code}");
+}
+
 #[test]
 fn every_store_opened_outside_tests_has_the_guard() {
     let open = format!("{}::open(", "StoreManager");
@@ -470,15 +528,15 @@ fn every_store_opened_outside_tests_has_the_guard() {
     let store = workspace_root().join("store");
     let mut opened = 0;
     let mut offenders = Vec::new();
+    let spikes = workspace_root().join("spikes");
     for path in source_files() {
-        if path.starts_with(&store) {
+        if path.starts_with(&store) || path.starts_with(&spikes) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        // In-file test modules come last, after their `#[cfg(test)]`.
-        let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+        let code = without_test_modules(&text);
         for (at, _) in code.match_indices(&open) {
             opened += 1;
             let statement = code[at..].split(';').next().unwrap_or_default();

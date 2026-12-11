@@ -26,6 +26,7 @@ use atrium_repo::Cid;
 use brolly_domain::vocab;
 use brolly_identity::db::{DbError, User};
 use brolly_identity::{routing, webid};
+use brolly_store::reserved::Class;
 use brolly_store::resources::{Kind, Pod, PodRead};
 use brolly_store::{StoreError, StoreManager};
 use oxigraph::model::{GraphNameRef, Literal, NamedNodeRef, NamedOrBlankNodeRef, TermRef};
@@ -57,7 +58,8 @@ pub struct RepoRecord {
 ///
 /// A relocation (stage 4c, H10) reports here too, and adds what it left
 /// where it was and logged: `kept` resources, `skipped` records, and up to
-/// `relocate::NAMED` of them by name. A resync leaves those empty.
+/// `relocate::NAMED` of them by name. A resync reports the same for a
+/// record it leaves in place ([`reconcile`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Report {
     pub written: usize,
@@ -162,9 +164,30 @@ fn not_a_record_key(key: &str) -> RepoRecord {
 ///
 /// A fault — an unreadable record, a listing or a resource that cannot be
 /// read, a write that fails — goes into [`Report::failed`] and the rest goes
-/// on; what was already done stays in the report.
+/// on; what was already done stays in the report. A pod whose guard doesn't
+/// reserve a record's position is one fault, and nothing is written.
+///
+/// Left in place and reported, as relocation leaves them (stage 4c, H10),
+/// not failures, so a catch-up still ends at its head: a record with no
+/// place under `/~/at/` (a pre-4b rkey naming an auxiliary) is `skipped`;
+/// a place holding something that isn't this collection's record (the
+/// member's, from a `/~/at/` that predates Rollout 3) is `kept`, and the
+/// record skipped with it.
 pub fn reconcile(pod: &Pod, root: &str, webid: &str, records: &[RepoRecord]) -> Report {
     let mut report = Report::default();
+    match layout::pod_is_guarded(pod, root) {
+        Ok(true) => {}
+        Ok(false) => {
+            report
+                .failed
+                .push((root.to_string(), StoreError::NoGuard.to_string()));
+            return report;
+        }
+        Err(e) => {
+            report.failed.push((root.to_string(), e.to_string()));
+            return report;
+        }
+    }
     let mut wanted = HashSet::with_capacity(records.len());
     for record in records {
         let resource = ingest::resource_iri(root, &record.collection, &record.rkey);
@@ -176,6 +199,25 @@ pub fn reconcile(pod: &Pod, root: &str, webid: &str, records: &[RepoRecord]) -> 
                 continue;
             }
         };
+        match left_in_place(pod, &resource, &record.collection) {
+            Ok(None) => {}
+            Ok(Some(Left::NoPlace)) => {
+                tracing::warn!(%resource, "resync skips a record with no place under /~/at/; it stays in the repo");
+                report.skipped += 1;
+                name(&mut report, &resource);
+                continue;
+            }
+            Ok(Some(Left::Taken)) => {
+                tracing::warn!(%resource, "resync keeps what holds a record's place under /~/at/, and skips the record");
+                report.kept += 1;
+                name(&mut report, &resource);
+                continue;
+            }
+            Err(e) => {
+                report.failed.push((resource, e.to_string()));
+                continue;
+            }
+        }
         if ingest::read(&pod.read_store(), &resource).as_ref() == Some(value) {
             report.unchanged += 1;
             continue;
@@ -235,6 +277,34 @@ pub fn reconcile(pod: &Pod, root: &str, webid: &str, records: &[RepoRecord]) -> 
         }
     }
     report
+}
+
+/// Why [`reconcile`] leaves a record's resource as it is.
+enum Left {
+    /// No place under `/~/at/` for it.
+    NoPlace,
+    /// Its place holds something that isn't this collection's record.
+    Taken,
+}
+
+/// Whether the record at `resource`, of `collection`, is left in place.
+fn left_in_place(pod: &Pod, resource: &str, collection: &str) -> Result<Option<Left>, StoreError> {
+    if pod.classify(resource)? != Class::Reserved {
+        return Ok(Some(Left::NoPlace));
+    }
+    pod.read(|r| {
+        Ok(
+            (r.meta(resource)?.is_some() && !is_record_resource(r, resource, collection)?)
+                .then_some(Left::Taken),
+        )
+    })
+}
+
+/// Name `resource` in the report, up to `relocate::NAMED` names.
+fn name(report: &mut Report, resource: &str) {
+    if report.named.len() < relocate::NAMED {
+        report.named.push(resource.to_string());
+    }
 }
 
 /// [`reconcile`], then move the pod head to `at`, but only when nothing
@@ -538,6 +608,81 @@ mod tests {
                 .contains("\"nonsense\" is not collection/rkey"),
             "{report:?}"
         );
+        assert_eq!(head::read(&pod.read_store()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_place_holding_a_members_own_resource_is_kept_and_the_head_still_written() {
+        // Stage 4c, H10, as relocation does: a non-record the member put at
+        // a record's place before Rollout 3 is theirs, never overwritten,
+        // and no failure, so catch-up still ends at the head.
+        let (_dir, pod) = pod();
+        let theirs = ingest::resource_iri(ROOT, "app.bsky.feed.post", "3kaaa");
+        pod.write(|w| w.put_record(&theirs, &[]).map(|_| ()))
+            .unwrap();
+        let records = [
+            RepoRecord {
+                collection: "app.bsky.feed.post".into(),
+                rkey: "3kaaa".into(),
+                value: Ok(post("the repo's")),
+            },
+            RepoRecord {
+                collection: "app.bsky.feed.post".into(),
+                rkey: "3kbbb".into(),
+                value: Ok(post("written")),
+            },
+        ];
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!((report.written, report.kept, report.skipped), (1, 1, 0));
+        assert_eq!(report.named, vec![theirs.clone()]);
+        assert_eq!(ingest::read(&pod.read_store(), &theirs), None, "untouched");
+        assert_eq!(
+            head::read(&pod.read_store()).unwrap().unwrap().rev.as_str(),
+            "3kbbbbbbbbbbb"
+        );
+    }
+
+    #[test]
+    fn a_record_with_no_place_under_at_is_skipped_and_the_pod_still_caught_up() {
+        // A pre-4b rkey naming an auxiliary (relocation's plan note 7): it
+        // stays in the repo, and catch-up isn't stuck on it forever.
+        let (_dir, pod) = pod();
+        let records = [
+            RepoRecord {
+                collection: "app.bsky.feed.post".into(),
+                rkey: "old.acl".into(),
+                value: Ok(post("from before 4b")),
+            },
+            RepoRecord {
+                collection: "app.bsky.feed.post".into(),
+                rkey: "3kbbb".into(),
+                value: Ok(post("written")),
+            },
+        ];
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        assert!(report.failed.is_empty(), "{report:?}");
+        let nowhere = ingest::resource_iri(ROOT, "app.bsky.feed.post", "old.acl");
+        assert_eq!((report.written, report.skipped), (1, 1));
+        assert_eq!(report.named, vec![nowhere.clone()]);
+        assert!(pod.read_store().meta(&nowhere).unwrap().is_none());
+        assert!(head::read(&pod.read_store()).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_unguarded_pod_is_a_failure_not_a_pod_of_skipped_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = StoreManager::open(dir.path(), 4, 60).unwrap();
+        let pod = manager.pod(uuid::Uuid::new_v4()).unwrap();
+        pod.write(|w| w.create_root(ROOT)).unwrap();
+        let records = [RepoRecord {
+            collection: "app.bsky.feed.post".into(),
+            rkey: "3kbbb".into(),
+            value: Ok(post("written")),
+        }];
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(report.skipped, 0);
         assert_eq!(head::read(&pod.read_store()).unwrap(), None);
     }
 }

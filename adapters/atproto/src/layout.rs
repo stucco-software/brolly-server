@@ -25,9 +25,9 @@
 use atrium_api::types::string::{Nsid, RecordKey};
 use brolly_domain::vocab;
 use brolly_identity::db::DbError;
-use brolly_store::StoreError;
 use brolly_store::reserved::{Class, ReservedSpace};
-use brolly_store::resources::{Content, PodRead, PodWrite};
+use brolly_store::resources::{Content, Pod, PodRead, PodWrite};
+use brolly_store::{StoreError, StoreManager};
 use oxigraph::model::{NamedNode, Quad};
 use sqlx::PgPool;
 
@@ -88,6 +88,33 @@ fn place(rest: &str) -> Class {
         return Class::Malformed;
     }
     Class::Reserved
+}
+
+/// A record's position, relative to a storage root, that any guard keeping
+/// this layout reserves: the one probe every "is the guard installed?"
+/// check asks about.
+const PROBE: &str = "at/app.bsky.feed.post/3kaaaaaaaaaaa";
+
+/// The probe under `root`.
+fn probe(root: &str) -> String {
+    format!("{root}{PROBE}")
+}
+
+/// Whether `pod`, whose storage root is `root`, has a guard that reserves
+/// a record's position (H0). No guard reads every position `Open`, and a
+/// writer that walked records on such a pod would skip every one:
+/// relocation and resync refuse it. False, too, when `root` isn't the
+/// pod's root.
+pub fn pod_is_guarded(pod: &Pod, root: &str) -> Result<bool, StoreError> {
+    Ok(pod.classify(&probe(root))? == Class::Reserved)
+}
+
+/// Whether `stores` hands its pods a guard that reserves a record's
+/// position (H0), asked before any pod opens: the server refuses to start
+/// without one.
+pub fn stores_are_guarded(stores: &StoreManager) -> bool {
+    let root = "https://probe.invalid/~/";
+    stores.classify(root, &probe(root)) == Class::Reserved
 }
 
 /// The ATProto namespace as a store guard (H0).
@@ -233,7 +260,7 @@ pub async fn cutover(pool: &PgPool, now_ms: i64) -> Result<i64, DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brolly_store::resources::{Content, Pod, PodRead};
+    use brolly_store::resources::{Content, PodRead};
     use oxigraph::model::{GraphNameRef, NamedNodeRef};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
@@ -294,6 +321,27 @@ mod tests {
                 assert_eq!(AtLayout.classify(ROOT, resource), class, "{resource}");
             }
         }
+    }
+
+    #[test]
+    fn the_guard_check_asks_one_probe_of_a_pod_or_of_the_stores() {
+        let (_dir, pod) = pod();
+        assert!(pod_is_guarded(&pod, ROOT).unwrap());
+        assert!(
+            !pod_is_guarded(&pod, "https://bob.brolly.test/~/").unwrap(),
+            "another root's probe is outside this pod"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let bare = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+        assert!(!stores_are_guarded(&bare));
+        let unguarded = bare.pod(uuid::Uuid::new_v4()).unwrap();
+        unguarded.write(|w| w.create_root(ROOT)).unwrap();
+        assert!(!pod_is_guarded(&unguarded, ROOT).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let guarded = brolly_store::StoreManager::open(dir.path(), 4, 60)
+            .unwrap()
+            .with_reserved(Arc::new(AtLayout));
+        assert!(stores_are_guarded(&guarded));
     }
 
     #[test]

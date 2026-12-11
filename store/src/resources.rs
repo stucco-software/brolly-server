@@ -1249,7 +1249,7 @@ fn classify_in(
 /// 4c, H0): the guard's `Malformed` for one (an auxiliary of no place) stands,
 /// and any other answer reads as `Open`, so the member's grants and
 /// descriptions stay theirs and no guard can make one a record.
-fn guard_class(guard: &dyn ReservedSpace, root: &str, resource: &str) -> Class {
+pub(crate) fn guard_class(guard: &dyn ReservedSpace, root: &str, resource: &str) -> Class {
     let class = guard.classify(root, resource);
     if !is_auxiliary(resource) {
         return class;

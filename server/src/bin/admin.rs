@@ -22,7 +22,7 @@ USAGE:
     brolly-admin plc-retry [--dry-run]
     brolly-admin blob-sweep [--apply]
     brolly-admin atproto resync <username>|--all
-    brolly-admin atproto relocate <username> --force
+    brolly-admin atproto relocate <username>|--all --force
     brolly-admin whoami <username>
     brolly-admin quota <username> [<size>|default]
     brolly-admin agent-account <handle> [--email <address>]
@@ -51,8 +51,10 @@ COMMANDS:
                  pod-write failure; touches nothing a record write did not
                  make. --all does every active member with a repo. Runs
                  with the server STOPPED. A taken-down member is refused
-                 (the server's recovery pass relocates them). What a move
-                 left in place is counted (kept, skipped) and named.
+                 (the server's recovery pass relocates them). A record
+                 left in place, by a move or a rebuild, is counted and
+                 named: kept when its place holds something else, skipped
+                 when it has no place under /~/at/.
     atproto relocate
                  Run the move to /~/at/ again on a pod already marked as
                  moved: the repair for a pod marked wrongly (records still
@@ -62,7 +64,10 @@ COMMANDS:
                  (Solid DELETEs reach record places only once Solid writes
                  to records land; until then nothing in brolly clears one).
                  Requires --force. Runs with the server STOPPED; taken-down
-                 members too.
+                 members too. --all does every member with a repo, one at
+                 a time, reporting each and carrying on past a failure;
+                 it exits non-zero if any failed. It is the repair after
+                 a rollback (docs/deploying.md, Rollout 3).
     whoami       Print what a member's identity resolves to.
     quota        Print a member's quota, or set it: a size like 5G, 512M
                  or 1.5G (binary units; plain digits are bytes), or the
@@ -585,7 +590,7 @@ fn print_report(username: &str, report: &brolly_atproto::resync::Report) {
 /// --force`.
 async fn atproto(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> ExitCode {
     const USAGE: &str = "usage: brolly-admin atproto resync <username>|--all\n       \
-                         brolly-admin atproto relocate <username> --force";
+                         brolly-admin atproto relocate <username>|--all --force";
     if args.get(1).map(String::as_str) == Some("relocate") {
         return relocate_again(pool, base_domain, args).await;
     }
@@ -655,15 +660,19 @@ async fn atproto(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> Exi
     ExitCode::SUCCESS
 }
 
-/// `atproto relocate <username> --force` (stage 4c, H10): relocation's
-/// steps 1–3 again on a pod already marked, then the mark and the pod head
-/// at the current head. Refused without `--force`: an unrelocated pod is
-/// `atproto resync`'s to move, and a relocated one needs this only when it
-/// was marked wrongly or a skipped record's place has been cleared.
+/// `atproto relocate <username>|--all --force` (stage 4c, H10):
+/// relocation's steps 1–3 again on a pod already marked, then the mark and
+/// the pod head at the current head. Refused without `--force`: an
+/// unrelocated pod is `atproto resync`'s to move, and a relocated one needs
+/// this only when it was marked wrongly, a skipped record's place has been
+/// cleared, or a reverted deployment wrote records at the old paths.
+/// `--all` takes every member with a repo, whatever their status, one at a
+/// time, and carries on past a failure.
 async fn relocate_again(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> ExitCode {
-    const USAGE: &str = "usage: brolly-admin atproto relocate <username> --force";
-    let (Some(username), Some("--force"), None) = (
-        args.get(2).filter(|a| !a.starts_with('-')),
+    const USAGE: &str = "usage: brolly-admin atproto relocate <username>|--all --force";
+    let (Some(target), Some("--force"), None) = (
+        args.get(2)
+            .filter(|a| !a.starts_with('-') || a.as_str() == "--all"),
         args.get(3).map(String::as_str),
         args.get(4),
     ) else {
@@ -674,9 +683,17 @@ async fn relocate_again(pool: &sqlx::PgPool, base_domain: &str, args: &[String])
         );
         return ExitCode::FAILURE;
     };
-    let user = match member(pool, username).await {
-        Ok(user) => user,
-        Err(code) => return code,
+    let all = target == "--all";
+    let usernames: Vec<String> = if all {
+        match brolly_identity::db::list_users(pool).await {
+            Ok(rows) => rows.into_iter().map(|row| row.username).collect(),
+            Err(e) => {
+                eprintln!("could not list members: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        vec![target.clone()]
     };
     let data_dir = std::env::var("BROLLY_DATA_DIR").unwrap_or_else(|_| "data".to_string());
     let stores = match brolly_server::open_stores(&data_dir, 4, 60) {
@@ -696,17 +713,38 @@ async fn relocate_again(pool: &sqlx::PgPool, base_domain: &str, args: &[String])
                 return ExitCode::FAILURE;
             }
         };
-    // No member lock: the server is stopped, so nothing else writes the pod.
-    match brolly_atproto::relocate::run_again(pool, &stores, &user, base_domain, cutover).await {
-        Ok(moved) => {
-            print_report(username, &moved.report());
-            ExitCode::SUCCESS
+    let mut failed = 0usize;
+    for username in usernames {
+        let user = match member(pool, &username).await {
+            Ok(user) => user,
+            Err(_) => {
+                failed += 1;
+                continue;
+            }
+        };
+        // --all skips a member with no pod rather than creating one.
+        if all && !stores.pod_exists(user.id) {
+            continue;
         }
-        Err(e) => {
-            eprintln!("{username}: {e}");
-            ExitCode::FAILURE
+        // No member lock: the server is stopped, so nothing else writes the
+        // pod.
+        match brolly_atproto::relocate::run_again(pool, &stores, &user, base_domain, cutover).await
+        {
+            Ok(moved) => print_report(&username, &moved.report()),
+            Err(brolly_atproto::relocate::RelocateError::NoRepo(_)) if all => {}
+            Err(e) => {
+                eprintln!("{username}: {e}");
+                failed += 1;
+            }
         }
     }
+    if failed > 0 {
+        if all {
+            eprintln!("{failed} failure(s)");
+        }
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 async fn whoami(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> ExitCode {

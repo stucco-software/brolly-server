@@ -117,6 +117,10 @@ pub struct AppState {
     /// One write at a time per member, repo commit through pod write
     /// (stage 4b, H6). See [`member_locks`].
     pub member_locks: std::sync::Arc<member_locks::MemberLocks>,
+    /// The recovery pass's relocation bounds (stage 4c, H10): permits for
+    /// the relocations in flight, the half's budget, each one's timeout. See
+    /// [`recovery::Relocations`].
+    pub relocations: std::sync::Arc<recovery::Relocations>,
     /// When this instance moved ATProto records under `/~/at/` (stage 4c,
     /// H10), in milliseconds on the app host's clock: recorded by the first
     /// start of Rollout 3, read by every start after. Relocation keeps an

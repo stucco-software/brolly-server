@@ -46,15 +46,20 @@
 //! relocation is pod-internal and announces nothing. One the dirty half just
 //! took is left for the next tick, and so is one whose lock is held: a
 //! relocation never waits behind a write or an earlier relocation. Each runs
-//! to its end holding the lock, as a repair does.
+//! to its end holding the lock, as a repair does, and a permit: with
+//! [`RELOCATIONS_IN_FLIGHT`] still running past their timeout, the half
+//! starts no more, and after [`RELOCATION_BUDGET`] of its own wall time it
+//! leaves the rest to a later tick.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brolly_atproto::firehose::SyncEvent;
 use brolly_atproto::head::{self, Current};
 use brolly_atproto::{books, firehose, relocate, resync, state as repo_state};
 use brolly_identity::db;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -74,6 +79,46 @@ pub const REPAIR_TIMEOUT: Duration = Duration::from_secs(60);
 /// How many unrelocated members one tick relocates (stage 4c, H10).
 pub const RELOCATIONS_PER_TICK: i64 = 20;
 
+/// How long the relocation half starts relocations for: after this much of
+/// its own wall time it starts no more, and the members left are
+/// `relocations_deferred` to a later tick. One already started still has
+/// its [`REPAIR_TIMEOUT`].
+pub const RELOCATION_BUDGET: Duration = Duration::from_secs(45);
+
+/// How many of the relocation half's relocations may run at once. The half
+/// runs one at a time, so the others are ones that outlasted their timeout
+/// and run on: each keeps its permit until it finishes, and a tick that
+/// finds none free counts the member busy rather than start another.
+pub const RELOCATIONS_IN_FLIGHT: usize = 4;
+
+/// The relocation half's bounds (stage 4c, H10): its permits, its
+/// budget, and each relocation's timeout. One per process, in
+/// [`AppState`]; tests build tighter ones.
+#[derive(Debug)]
+pub struct Relocations {
+    permits: Arc<Semaphore>,
+    budget: Duration,
+    timeout: Duration,
+}
+
+impl Relocations {
+    /// `in_flight` permits, a `budget` of the half's wall time, and a
+    /// `timeout` for each relocation.
+    pub fn new(in_flight: usize, budget: Duration, timeout: Duration) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(in_flight)),
+            budget,
+            timeout,
+        }
+    }
+}
+
+impl Default for Relocations {
+    fn default() -> Self {
+        Self::new(RELOCATIONS_IN_FLIGHT, RELOCATION_BUDGET, REPAIR_TIMEOUT)
+    }
+}
+
 /// How many of a catch-up's failed resources a failure names.
 const FAILURES_NAMED: usize = 5;
 
@@ -85,8 +130,12 @@ pub struct PassReport {
     /// Pods caught up to their mirror, at `/~/at/`.
     pub caught_up: usize,
     /// Pods relocated to `/~/at/` (stage 4c, H10), by either half: a dirty
-    /// one behind its mirror, or one the relocation half took.
+    /// one behind its mirror, or one the relocation half took. Only pods
+    /// that moved: one already marked is `already_marked`.
     pub relocated: usize,
+    /// Pods a relocation found already marked (genesis laid them out, and
+    /// `relocated_at` didn't land): `relocated_at` recorded, nothing moved.
+    pub already_marked: usize,
     /// `#sync` events appended.
     pub synced: usize,
     /// `#sync`s the books refused because the head was already announced
@@ -103,12 +152,16 @@ pub struct PassReport {
     /// `synced`: the announcement doesn't wait on the pod.
     pub failed: usize,
     /// Relocations the relocation half attempted that failed or outlasted
-    /// [`REPAIR_TIMEOUT`]; a later tick retries them, after the members
-    /// that waited longer.
+    /// their timeout; a later tick retries them, after the members that
+    /// waited longer.
     pub relocations_failed: usize,
     /// Members still to relocate whose lock was held (a write, or an earlier
-    /// relocation still running), left for a later tick.
+    /// relocation still running), or for whom no permit was free
+    /// ([`RELOCATIONS_IN_FLIGHT`]), left for a later tick.
     pub relocations_busy: usize,
+    /// Members still to relocate that the half reached after its
+    /// [`RELOCATION_BUDGET`] was spent, left for a later tick.
+    pub relocations_deferred: usize,
 }
 
 /// One pass: up to [`DIRTY_PER_PASS`] dirty members, then up to
@@ -117,6 +170,11 @@ pub async fn pass(state: &AppState) -> PassReport {
     let (mut report, handled) = repair_dirty(state).await;
     relocate_some(state, &handled, &mut report).await;
     report
+}
+
+/// The startup run: the dirty half alone (H4's cost), no relocations.
+pub async fn startup_run(state: &AppState) -> PassReport {
+    repair_dirty(state).await.0
 }
 
 /// The dirty half, and the whole of the startup run (H4's cost). Answers
@@ -145,6 +203,7 @@ async fn repair_dirty(state: &AppState) -> (PassReport, HashSet<Uuid>) {
             Ok(Ok(repaired)) => {
                 report.caught_up += usize::from(repaired.caught_up);
                 report.relocated += usize::from(repaired.relocated);
+                report.already_marked += usize::from(repaired.already_marked);
                 report.synced += usize::from(repaired.synced);
                 report.stale += usize::from(repaired.stale);
                 if repaired.gone {
@@ -186,9 +245,13 @@ async fn repair_dirty(state: &AppState) -> (PassReport, HashSet<Uuid>) {
 /// The relocation half (stage 4c, H10): members whose `relocated_at` is
 /// unset, never attempted first, skipping any the dirty half just took and
 /// any whose lock is held. Each relocation runs in its own task holding the
-/// member's lock to its end ([`finish_holding`]), so one that outlasts
-/// [`REPAIR_TIMEOUT`] runs on, locked, and the next tick finds it busy.
+/// member's lock and a permit to its end ([`finish_holding`]), so one that
+/// outlasts its timeout runs on, locked, and the next tick finds it busy;
+/// with [`RELOCATIONS_IN_FLIGHT`] still running, the half starts no more.
+/// Nor does it once [`RELOCATION_BUDGET`] of its wall time is spent.
 async fn relocate_some(state: &AppState, handled: &HashSet<Uuid>, report: &mut PassReport) {
+    let started = Instant::now();
+    let bounds = &state.relocations;
     let due = match relocate::due(&state.pool, RELOCATIONS_PER_TICK).await {
         Ok(due) => due,
         Err(e) => {
@@ -200,6 +263,10 @@ async fn relocate_some(state: &AppState, handled: &HashSet<Uuid>, report: &mut P
         if handled.contains(&member) {
             continue;
         }
+        if started.elapsed() >= bounds.budget {
+            report.relocations_deferred += 1;
+            continue;
+        }
         let Some(held) = state.member_locks.try_lock(member) else {
             report.relocations_busy += 1;
             tracing::info!(
@@ -208,40 +275,82 @@ async fn relocate_some(state: &AppState, handled: &HashSet<Uuid>, report: &mut P
             );
             continue;
         };
-        let running = finish_holding(held, relocate_one(state.clone(), member));
-        let failure = match tokio::time::timeout(REPAIR_TIMEOUT, running).await {
-            Ok(Ok(Ok(true))) => {
+        let Ok(permit) = Arc::clone(&bounds.permits).try_acquire_owned() else {
+            report.relocations_busy += 1;
+            tracing::info!(
+                user = %member,
+                in_flight = RELOCATIONS_IN_FLIGHT,
+                "earlier relocations still run on; a later tick takes this member"
+            );
+            continue;
+        };
+        let state = state.clone();
+        let running = finish_holding(held, async move {
+            let outcome = relocate_one(state, member).await;
+            drop(permit);
+            outcome
+        });
+        let failure = match tokio::time::timeout(bounds.timeout, running).await {
+            Ok(Ok(Ok(Moved::Relocated))) => {
                 report.relocated += 1;
                 continue;
             }
-            Ok(Ok(Ok(false))) => continue,
-            // `relocate::run` logged the failure itself, naming the member.
-            Ok(Ok(Err(e))) => e,
-            Ok(Err(e)) => format!("the relocation did not finish: {e}"),
-            Err(_) => format!(
-                "the relocation outlasted {} s; it runs on, holding the member's lock",
-                REPAIR_TIMEOUT.as_secs()
-            ),
+            Ok(Ok(Ok(Moved::AlreadyMarked))) => {
+                report.already_marked += 1;
+                continue;
+            }
+            Ok(Ok(Ok(Moved::Gone))) => continue,
+            // `relocate::run` logged the error itself, naming the member.
+            Ok(Ok(Err(Failed::Logged))) => None,
+            Ok(Ok(Err(Failed::Unread(e)))) => Some(e),
+            Ok(Err(e)) => Some(format!("the relocation did not finish: {e}")),
+            Err(_) => Some(format!(
+                "the relocation outlasted {} ms; it runs on, holding the member's lock",
+                bounds.timeout.as_millis()
+            )),
         };
         report.relocations_failed += 1;
-        tracing::warn!(
-            user = %member,
-            error = %failure,
-            "a pod could not be relocated this tick; a later tick retries it"
-        );
+        match failure {
+            Some(error) => tracing::warn!(
+                user = %member,
+                error = %error,
+                "a pod could not be relocated this tick; a later tick retries it"
+            ),
+            None => tracing::warn!(
+                user = %member,
+                "a pod could not be relocated this tick (logged above); a later tick retries it"
+            ),
+        }
     }
 }
 
-/// One member's relocation; the caller holds their lock. `false` when they
-/// were deleted since the read.
-async fn relocate_one(state: AppState, member: Uuid) -> Result<bool, String> {
+/// What one of the relocation half's relocations did.
+enum Moved {
+    /// The pod moved to `/~/at/`.
+    Relocated,
+    /// The pod was already marked; `relocated_at` recorded.
+    AlreadyMarked,
+    /// The member was deleted since the read.
+    Gone,
+}
+
+/// Why one of the relocation half's relocations failed.
+enum Failed {
+    /// `relocate::run` failed, and logged why.
+    Logged,
+    /// The member couldn't be read.
+    Unread(String),
+}
+
+/// One member's relocation; the caller holds their lock.
+async fn relocate_one(state: AppState, member: Uuid) -> Result<Moved, Failed> {
     let Some(user) = db::find_by_id(&state.pool, member)
         .await
-        .map_err(|e| format!("the member can't be read: {e}"))?
+        .map_err(|e| Failed::Unread(format!("the member can't be read: {e}")))?
     else {
-        return Ok(false);
+        return Ok(Moved::Gone);
     };
-    relocate::run(
+    match relocate::run(
         &state.pool,
         &state.stores,
         &user,
@@ -249,8 +358,11 @@ async fn relocate_one(state: AppState, member: Uuid) -> Result<bool, String> {
         state.layout_cutover_ms,
     )
     .await
-    .map_err(|e| format!("relocation: {e}"))?;
-    Ok(true)
+    {
+        Ok(relocate::Relocated::Done(_)) => Ok(Moved::Relocated),
+        Ok(relocate::Relocated::AlreadyMarked) => Ok(Moved::AlreadyMarked),
+        Err(_) => Err(Failed::Logged),
+    }
 }
 
 /// The startup run (the dirty rows only), then a [`pass`] every [`PERIOD`],
@@ -274,7 +386,7 @@ pub fn spawn(state: AppState) {
             let started = Instant::now();
             let ran = tokio::spawn(async move {
                 if dirty_only {
-                    repair_dirty(&state).await.0
+                    startup_run(&state).await
                 } else {
                     pass(&state).await
                 }
@@ -290,6 +402,7 @@ pub fn spawn(state: AppState) {
                     batch_full = report.dirty >= DIRTY_PER_PASS as usize,
                     caught_up = report.caught_up,
                     relocated = report.relocated,
+                    already_marked = report.already_marked,
                     synced = report.synced,
                     stale = report.stale,
                     cleared = report.cleared,
@@ -297,6 +410,7 @@ pub fn spawn(state: AppState) {
                     failed = report.failed,
                     relocations_failed = report.relocations_failed,
                     relocations_busy = report.relocations_busy,
+                    relocations_deferred = report.relocations_deferred,
                     elapsed_ms,
                     "the recovery pass ran"
                 ),
@@ -320,6 +434,8 @@ struct Repaired {
     /// An unrelocated pod behind its mirror was relocated rather than caught
     /// up at the old location (stage 4c, H10).
     relocated: bool,
+    /// Its relocation found the pod already marked: nothing moved.
+    already_marked: bool,
     synced: bool,
     stale: bool,
     /// Why the row was kept.
@@ -392,8 +508,12 @@ async fn repair_into(
         .await
         {
             Err(e) => Err(format!("relocation: {e}")),
-            Ok(_) => {
+            Ok(relocate::Relocated::Done(_)) => {
                 repaired.relocated = true;
+                Ok(())
+            }
+            Ok(relocate::Relocated::AlreadyMarked) => {
+                repaired.already_marked = true;
                 Ok(())
             }
         };

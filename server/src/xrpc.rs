@@ -648,9 +648,11 @@ fn being_moved() -> Response {
 /// relocation completes even if the client goes. Otherwise the write's new
 /// collection would get the default ACL under `/~/at/`, and relocation,
 /// which never overwrites an ACL, would lose the member's customised one.
-/// A failure refuses the write (503) before anything commits or is marked
-/// dirty; the pass retries the relocation. A store with no guard installed
-/// is a misconfiguration, not a move in progress: 500.
+/// A failure (an unreadable repo record, a failed write, a pod head ahead)
+/// refuses the write (503) before anything commits or is marked dirty; the
+/// pass retries the relocation. A store with no guard installed is a
+/// misconfiguration, not a move in progress: 500. A pod with nothing to lay
+/// out (no repo, no storage root) is let through, as before Rollout 3.
 async fn relocate_first(state: &AppState, user: &User) -> Result<(), Response> {
     let marked = state
         .stores
@@ -674,6 +676,22 @@ async fn relocate_first(state: &AppState, user: &User) -> Result<(), Response> {
     .await
     {
         Ok(_) => Ok(()),
+        // Nothing to lay out: no repo, or a pod with no storage root (or
+        // another's). The write is answered as it was before Rollout 3, by
+        // `perform_write` and the pod copy, rather than refused for ever.
+        Err(
+            e @ (brolly_atproto::relocate::RelocateError::NoRepo(_)
+            | brolly_atproto::relocate::RelocateError::Store(brolly_store::StoreError::NoRoot)
+            | brolly_atproto::relocate::RelocateError::NotThePodsRoot { .. }),
+        ) => {
+            tracing::warn!(
+                error = %e,
+                user = %user.id,
+                username = %user.username,
+                "a pod with nothing to relocate; the write goes ahead in the old layout"
+            );
+            Ok(())
+        }
         Err(brolly_atproto::relocate::RelocateError::Store(brolly_store::StoreError::NoGuard)) => {
             tracing::error!(user = %user.id, "the stores have no ATProto guard installed; open them with open_stores");
             Err(storage_unavailable())

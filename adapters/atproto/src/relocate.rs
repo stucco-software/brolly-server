@@ -88,13 +88,6 @@ pub const MARGIN_MS: i64 = 60_000;
 /// How many kept and skipped resources [`Moved::report`] names.
 pub const NAMED: usize = 10;
 
-/// A record's position, relative to the storage root, that any guard
-/// keeping the ATProto layout reserves: relocation asks the pod's guard
-/// about it before anything else, and refuses a pod whose guard doesn't
-/// answer `Reserved` (no guard at all reads every position `Open`, which
-/// would skip every record and still clear and mark).
-const PROBE: &str = "at/app.bsky.feed.post/3kaaaaaaaaaaa";
-
 /// What a relocation did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Moved {
@@ -393,7 +386,9 @@ fn relocate_in(
         }
         Some(_) => {}
     }
-    if pod.classify(&format!("{root}{PROBE}"))? != Class::Reserved {
+    // No guard at all reads every position `Open`, which would skip every
+    // record and still clear and mark.
+    if !layout::pod_is_guarded(pod, root)? {
         return Err(RelocateError::Store(StoreError::NoGuard));
     }
     let (marked, pod_head) = pod.read(|r| Ok((head::relocated(r)?, head::read(r)?)))?;

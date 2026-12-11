@@ -177,8 +177,9 @@ pub fn ingest(
 /// write, put [`collection_acl`] beside it. An existing container keeps
 /// whatever ACL it has, or none, and an ACL the member put before the
 /// container existed is theirs; brolly never rewrites an ACL (Decision E).
-/// The first record in a pod also makes `/~/at/` and, under the same rule,
-/// `/~/at/.acl` ([`layout::at_acl`]).
+/// Every record write also makes `/~/at/` if it is missing, and
+/// `/~/at/.acl` ([`layout::at_acl`]) if that is, as relocation and genesis
+/// do; an existing one is never rewritten.
 pub fn write_resource(
     w: &mut PodWrite<'_>,
     record: &Value,
@@ -191,8 +192,9 @@ pub fn write_resource(
 
 /// [`write_resource`] with the record's `$type` already read. The record
 /// goes in through `put_record`, the guard's record writer (stage 4c, H0);
-/// a new collection gets its ACL, and a new namespace `/~/at/.acl`, in the
-/// same write.
+/// a new collection gets its ACL, and `/~/at/` its ACL if it has none
+/// ([`layout::ensure_namespace`], the rule relocation and genesis keep), in
+/// the same write.
 fn put_resource(
     w: &mut PodWrite<'_>,
     record: &Value,
@@ -202,20 +204,16 @@ fn put_resource(
 ) -> Result<usize, IngestError> {
     let container = container_of(resource)?;
     let namespace = container_of(container.strip_suffix('/').unwrap_or(container))?;
-    let namespace_acl = format!("{namespace}.acl");
-    let new_namespace = w.meta(namespace)?.is_none() && w.meta(&namespace_acl)?.is_none();
+    let root = namespace
+        .strip_suffix(layout::AT)
+        .ok_or_else(|| IngestError::NotARecordResource(resource.to_string()))?;
+    layout::ensure_namespace(w, root, webid)?;
     let acl = format!("{container}.acl");
     let new_collection = w.meta(container)?.is_none() && w.meta(&acl)?.is_none();
     let quads = encode(record, lexicon, resource)?;
     w.put_record(resource, &quads)?;
     if new_collection {
         w.put(&acl, Content::Auxiliary(&collection_acl(container, webid)))?;
-    }
-    if new_namespace {
-        w.put(
-            &namespace_acl,
-            Content::Auxiliary(&layout::at_acl(namespace, webid)),
-        )?;
     }
     Ok(quads.len())
 }
@@ -830,5 +828,25 @@ mod tests {
             store.write(|w| w.put(&uri, Content::Rdf(&[])).map(|_| ())),
             Err(StoreError::Reserved(_))
         ));
+    }
+
+    #[test]
+    fn a_record_write_gives_a_namespace_without_an_acl_its_acl() {
+        // One rule for /~/at/.acl on every server-side write (stage 4c,
+        // plan note 4): written when absent, as relocation and genesis do.
+        // Only a collection made over Solid keeps the only-if-new rule.
+        let (_dir, store) = store();
+        store
+            .write(|w| w.put(AT, Content::Container(&[])).map(|_| ()))
+            .unwrap();
+        let acl = format!("{AT}.acl");
+        assert!(store.read_store().meta(&acl).unwrap().is_none());
+        put(
+            &store,
+            &json!({"$type": "app.bsky.feed.post", "text": "one"}),
+            &resource("app.bsky.feed.post", "3kaaa"),
+        )
+        .unwrap();
+        assert!(store.read_store().meta(&acl).unwrap().is_some());
     }
 }

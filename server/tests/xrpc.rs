@@ -112,6 +112,7 @@ async fn harness_built(
         max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
         member_locks: Default::default(),
+        relocations: Default::default(),
         layout_cutover_ms,
         stores: std::sync::Arc::clone(&stores),
         provider_key: std::sync::Arc::new(
@@ -8523,49 +8524,7 @@ async fn the_admin_cli_relocates_a_wrongly_marked_pod_again_only_when_forced() {
     );
     let user_id = {
         let stores = brolly_server::open_stores(dir.path(), 4, 60).unwrap();
-        let user = db::create_user(&h.db.pool, "alice", None, "correct-horse-battery", "member")
-            .await
-            .unwrap();
-        let pod = stores.pod(user.id).unwrap();
-        brolly_server::provision::pod(&pod, "alice", BASE).unwrap();
-        let (private, public) = brolly_atproto::keys::generate_pair().unwrap();
-        db::store_key(
-            &h.db.pool,
-            user.id,
-            brolly_atproto::keys::ATPROTO_SIGNING,
-            &private,
-            &public,
-        )
-        .await
-        .unwrap();
-        let key = brolly_atproto::keys::SigningKey::from_bytes(&private).unwrap();
-        let blocks =
-            || brolly_atproto::blocks::PodBlocks::new(stores.repo_blocks(user.id).unwrap());
-        let (genesis, rev) =
-            brolly_atproto::repo::create(blocks(), &format!("did:web:alice.{BASE}"), &key)
-                .await
-                .unwrap();
-        let record = post("at the old place");
-        let write = PlannedWrite::create(POST, Some(&rkey), &record, Validate::Optimistic).unwrap();
-        let applied = brolly_atproto::repo::apply(blocks(), genesis, &key, vec![write], &rev)
-            .await
-            .unwrap();
-        brolly_atproto::state::create(
-            &h.db.pool,
-            user.id,
-            &applied.commit.to_string(),
-            &applied.rev,
-        )
-        .await
-        .unwrap();
-        let quads = brolly_atproto::ingest::record_quads(&record, &old).unwrap();
-        pod.write(|w| {
-            w.put(&old, brolly_store::Content::Rdf(&quads))?;
-            // Marked, wrongly: the record never moved.
-            brolly_atproto::head::mark_relocated(w)
-        })
-        .unwrap();
-        user.id
+        a_wrongly_marked_member(&h, &stores, "alice", &rkey).await
     }; // closed: the CLI must be the only process holding the stores
 
     let (ok, _, stderr) = run_admin(&h, dir.path(), &["atproto", "relocate", "alice"]).await;
@@ -8601,6 +8560,137 @@ async fn the_admin_cli_relocates_a_wrongly_marked_pod_again_only_when_forced() {
         Some(mirror(&h, user_id).await.rev)
     );
     assert!(relocated_at_is_set(&h, user_id).await);
+}
+
+/// A member whose pod carries the layout mark with a record still at 4b's
+/// place, `/~/{collection}/{rkey}`: a pod marked wrongly, or one a reverted
+/// deployment wrote at the old path after it was relocated (stage 4c, H10).
+async fn a_wrongly_marked_member(
+    h: &Harness,
+    stores: &brolly_store::StoreManager,
+    username: &str,
+    rkey: &str,
+) -> uuid::Uuid {
+    let old = format!(
+        "{}{POST}/{rkey}",
+        brolly_identity::routing::storage_root(username, BASE)
+    );
+    let user = db::create_user(
+        &h.db.pool,
+        username,
+        None,
+        "correct-horse-battery",
+        "member",
+    )
+    .await
+    .unwrap();
+    let pod = stores.pod(user.id).unwrap();
+    brolly_server::provision::pod(&pod, username, BASE).unwrap();
+    let (private, public) = brolly_atproto::keys::generate_pair().unwrap();
+    db::store_key(
+        &h.db.pool,
+        user.id,
+        brolly_atproto::keys::ATPROTO_SIGNING,
+        &private,
+        &public,
+    )
+    .await
+    .unwrap();
+    let key = brolly_atproto::keys::SigningKey::from_bytes(&private).unwrap();
+    let blocks = || brolly_atproto::blocks::PodBlocks::new(stores.repo_blocks(user.id).unwrap());
+    let (genesis, rev) =
+        brolly_atproto::repo::create(blocks(), &format!("did:web:{username}.{BASE}"), &key)
+            .await
+            .unwrap();
+    let record = post("at the old place");
+    let write = PlannedWrite::create(POST, Some(rkey), &record, Validate::Optimistic).unwrap();
+    let applied = brolly_atproto::repo::apply(blocks(), genesis, &key, vec![write], &rev)
+        .await
+        .unwrap();
+    brolly_atproto::state::create(
+        &h.db.pool,
+        user.id,
+        &applied.commit.to_string(),
+        &applied.rev,
+    )
+    .await
+    .unwrap();
+    let quads = brolly_atproto::ingest::record_quads(&record, &old).unwrap();
+    pod.write(|w| {
+        w.put(&old, brolly_store::Content::Rdf(&quads))?;
+        // Marked, wrongly: the record never moved.
+        brolly_atproto::head::mark_relocated(w)
+    })
+    .unwrap();
+    user.id
+}
+
+#[tokio::test]
+async fn the_admin_cli_relocates_every_member_again_and_carries_on_past_a_failure() {
+    // The rollback runbook's repair (docs/deploying.md): `relocate --all
+    // --force` takes every member with a repo, one at a time, reports each,
+    // and exits non-zero if any failed, after doing the rest.
+    let h = harness_with_cutover(brolly_atproto::layout::now_ms() + 600_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let rkey = tid(1);
+    let (alice, bob, broken) = {
+        let stores = brolly_server::open_stores(dir.path(), 4, 60).unwrap();
+        let broken = a_wrongly_marked_member(&h, &stores, "broken", &rkey).await;
+        let alice = a_wrongly_marked_member(&h, &stores, "alice", &rkey).await;
+        let bob = a_wrongly_marked_member(&h, &stores, "bob", &rkey).await;
+        // A repo this server can't walk: its relocation fails.
+        sqlx::query("UPDATE atproto_repos SET root_cid = 'not-a-cid' WHERE user_id = $1")
+            .bind(broken)
+            .execute(&h.db.pool)
+            .await
+            .unwrap();
+        // Taken down: relocated all the same.
+        sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+            .bind(bob)
+            .execute(&h.db.pool)
+            .await
+            .unwrap();
+        // No pod and no repo: skipped, not failed.
+        db::create_user(&h.db.pool, "carol", None, "correct-horse-battery", "member")
+            .await
+            .unwrap();
+        (alice, bob, broken)
+    };
+
+    let (ok, _, stderr) = run_admin(&h, dir.path(), &["atproto", "relocate", "--all"]).await;
+    assert!(!ok && stderr.contains("--force"), "{stderr}");
+    let (ok, stdout, stderr) =
+        run_admin(&h, dir.path(), &["atproto", "relocate", "--all", "--force"]).await;
+    assert!(!ok, "one failed: {stdout} {stderr}");
+    assert!(stderr.contains("broken: "), "{stderr}");
+    assert!(stderr.contains("1 failure(s)"), "{stderr}");
+    for username in ["alice", "bob"] {
+        assert!(
+            stdout.contains(&format!("{username}\t1 written\t0 unchanged\t2 removed")),
+            "{stdout}"
+        );
+    }
+    assert!(!stdout.contains("carol"), "{stdout}");
+
+    let stores = brolly_server::open_stores(dir.path(), 4, 60).unwrap();
+    for member in [alice, bob] {
+        let pod = stores.pod(member).unwrap();
+        assert_eq!(
+            brolly_atproto::ingest::read(&pod.read_store(), &resource_of(member, &h, &rkey).await)
+                .unwrap()["text"],
+            "at the old place"
+        );
+    }
+    assert!(!relocated_at_is_set(&h, broken).await);
+}
+
+/// The `/~/at/` place of `member`'s post `rkey`.
+async fn resource_of(member: uuid::Uuid, h: &Harness, rkey: &str) -> String {
+    let user = db::find_by_id(&h.db.pool, member).await.unwrap().unwrap();
+    format!(
+        "{}at/{POST}/{rkey}",
+        brolly_identity::routing::storage_root(&user.username, BASE)
+    )
 }
 
 /// A pod's head, in one snapshot.
@@ -9746,6 +9836,172 @@ async fn the_relocation_half_skips_a_member_whose_lock_is_held() {
 }
 
 #[tokio::test]
+async fn the_relocation_half_starts_nothing_once_its_budget_is_spent() {
+    // Stage 4c, H10: the half stops starting relocations after its wall
+    // time; the rest are deferred to a later tick, not failed.
+    let h = harness().await;
+    let (user_id, _) = an_unrelocated_member(&h, "alice").await;
+    let mut state = h.state.clone();
+    state.relocations = std::sync::Arc::new(recovery::Relocations::new(
+        1,
+        std::time::Duration::ZERO,
+        recovery::REPAIR_TIMEOUT,
+    ));
+    let report = recovery::pass(&state).await;
+    assert_eq!(
+        (
+            report.relocated,
+            report.relocations_failed,
+            report.relocations_deferred
+        ),
+        (0, 0, 1),
+        "{report:?}"
+    );
+    assert!(!pod_head(&h, user_id).unwrap().relocated);
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(report.relocated, 1, "{report:?}");
+}
+
+#[tokio::test]
+async fn relocations_still_running_past_their_timeout_cap_those_in_flight_across_ticks() {
+    // Stage 4c, H10: a relocation that outlasts its timeout runs on holding
+    // its permit, so a stuck store can't pile up a relocation per tick.
+    let h = harness().await;
+    let (alice, _) = an_unrelocated_member(&h, "alice").await;
+    let (bob, _) = an_unrelocated_member(&h, "bob").await;
+    let mut state = h.state.clone();
+    state.relocations = std::sync::Arc::new(recovery::Relocations::new(
+        1,
+        recovery::RELOCATION_BUDGET,
+        std::time::Duration::from_millis(300),
+    ));
+    // Both rows locked: a relocation's first step (`relocation_attempted_at`)
+    // waits on the lock, as on a stuck database.
+    let mut stuck = h.db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM atproto_repos WHERE user_id = ANY($1) FOR UPDATE")
+        .bind(vec![alice, bob])
+        .execute(&mut *stuck)
+        .await
+        .unwrap();
+
+    let first = recovery::pass(&state).await;
+    assert_eq!(
+        (
+            first.relocated,
+            first.relocations_failed,
+            first.relocations_busy
+        ),
+        (0, 1, 1),
+        "one started and outlasted its timeout; the other found no permit: {first:?}"
+    );
+    let second = recovery::pass(&state).await;
+    assert_eq!(
+        (
+            second.relocated,
+            second.relocations_failed,
+            second.relocations_busy
+        ),
+        (0, 0, 2),
+        "the first still runs, holding its lock and the permit: {second:?}"
+    );
+
+    stuck.rollback().await.unwrap();
+    for _ in 0..100 {
+        if relocated_at_is_set(&h, alice).await || relocated_at_is_set(&h, bob).await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // The permit goes back when the task ends, just after relocated_at.
+    let mut third = PassReport::default();
+    for _ in 0..100 {
+        third = recovery::pass(&state).await;
+        if third.relocated == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(third.relocated, 1, "{third:?}");
+    for member in [alice, bob] {
+        assert!(relocated_at_is_set(&h, member).await);
+        assert!(pod_head(&h, member).unwrap().relocated);
+    }
+}
+
+#[tokio::test]
+async fn the_startup_run_relocates_nothing() {
+    // H4's cost: the startup run takes the dirty rows only.
+    let h = harness().await;
+    let (user_id, _) = an_unrelocated_member(&h, "alice").await;
+    assert_eq!(recovery::startup_run(&h.state).await, PassReport::default());
+    assert!(!pod_head(&h, user_id).unwrap().relocated);
+    assert!(!relocated_at_is_set(&h, user_id).await);
+}
+
+#[tokio::test]
+async fn a_genesis_whose_layout_write_failed_is_relocated_by_the_pass() {
+    // Registration's pod head and layout are one write, never fatal: when it
+    // fails the member has a repo and a pod with neither (stage 4c, H10).
+    let h = harness().await;
+    let user = db::create_user(&h.db.pool, "alice", None, "correct-horse-battery", "member")
+        .await
+        .unwrap();
+    let pod = h.stores.pod(user.id).unwrap();
+    brolly_server::provision::pod(&pod, "alice", BASE).unwrap();
+    let (private, _) = brolly_atproto::keys::generate_pair().unwrap();
+    let key = brolly_atproto::keys::SigningKey::from_bytes(&private).unwrap();
+    let blocks = brolly_atproto::blocks::PodBlocks::new(h.stores.repo_blocks(user.id).unwrap());
+    let (root, rev) = brolly_atproto::repo::create(blocks, "did:web:alice.example", &key)
+        .await
+        .unwrap();
+    brolly_atproto::state::create(&h.db.pool, user.id, &root.to_string(), &rev)
+        .await
+        .unwrap();
+    assert!(pod_head(&h, user.id).is_none());
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        (report.relocated, report.already_marked),
+        (1, 0),
+        "{report:?}"
+    );
+    let head = pod_head(&h, user.id).unwrap();
+    assert!(head.relocated);
+    assert_eq!((head.root, head.rev), (root.to_string(), rev));
+    assert!(relocated_at_is_set(&h, user.id).await);
+    let r = pod_request(
+        &h,
+        "GET",
+        "/~/at/",
+        None,
+        &[("accept", "text/turtle")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+#[tokio::test]
+async fn a_pod_already_marked_is_counted_apart_from_the_pods_that_moved() {
+    // Genesis laid the pod out and relocated_at never landed: the pass
+    // records it, and says so, but moved nothing.
+    let h = harness().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    sqlx::query("UPDATE atproto_repos SET relocated_at = NULL WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        (report.relocated, report.already_marked),
+        (0, 1),
+        "{report:?}"
+    );
+    assert!(relocated_at_is_set(&h, user_id).await);
+}
+
+#[tokio::test]
 async fn an_at_that_predates_this_part_is_adopted_by_relocation() {
     // A member made /~/at/ before Rollout 3: their own ACL on it, a file at
     // no place in the namespace, and one at a record's place. The admin
@@ -9851,4 +10107,70 @@ async fn an_at_that_predates_this_part_is_adopted_by_relocation() {
         ),
         "at a record's place, it waits for plan (b)'s DELETE"
     );
+}
+
+#[tokio::test]
+async fn a_member_with_no_repo_gets_the_answer_they_got_before_rollout_3() {
+    // Relocation has nothing to move without a repo: the write is answered
+    // as before (no repository), never "being moved" for ever (stage 4c, H10).
+    let h = harness().await;
+    let user = db::create_user(&h.db.pool, "alice", None, "correct-horse-battery", "member")
+        .await
+        .unwrap();
+    brolly_server::provision::pod(&h.stores.pod(user.id).unwrap(), "alice", BASE).unwrap();
+    let session = db::create_session(&h.db.pool, user.id, time::Duration::hours(1), None)
+        .await
+        .unwrap();
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": POST, "rkey": tid(1), "record": post("no repo")}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    assert_eq!(r.json()["message"], "this repository does not exist");
+}
+
+#[tokio::test]
+async fn a_pod_with_no_storage_root_writes_as_it_did_before_rollout_3() {
+    // Relocation can't lay out a pod with no storage root: the write goes
+    // ahead as it did before (the commit lands, the pod copy is logged as
+    // lost), not a 503 on every write.
+    let h = harness().await;
+    let user = db::create_user(&h.db.pool, "alice", None, "correct-horse-battery", "member")
+        .await
+        .unwrap();
+    let (private, public) = brolly_atproto::keys::generate_pair().unwrap();
+    db::store_key(
+        &h.db.pool,
+        user.id,
+        brolly_atproto::keys::ATPROTO_SIGNING,
+        &private,
+        &public,
+    )
+    .await
+    .unwrap();
+    let key = brolly_atproto::keys::SigningKey::from_bytes(&private).unwrap();
+    let blocks = brolly_atproto::blocks::PodBlocks::new(h.stores.repo_blocks(user.id).unwrap());
+    let (root, rev) = brolly_atproto::repo::create(blocks, &format!("did:web:alice.{BASE}"), &key)
+        .await
+        .unwrap();
+    brolly_atproto::state::create(&h.db.pool, user.id, &root.to_string(), &rev)
+        .await
+        .unwrap();
+    let session = db::create_session(&h.db.pool, user.id, time::Duration::hours(1), None)
+        .await
+        .unwrap();
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": POST, "rkey": tid(1), "record": post("rootless")}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(record_value(&h, POST, &tid(1)).await["text"], "rootless");
 }

@@ -122,6 +122,7 @@ async fn harness_with_jwks(
             max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
             pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
             member_locks: Default::default(),
+            relocations: Default::default(),
             layout_cutover_ms: 0,
             stores: std::sync::Arc::new(brolly_server::open_stores(dir.path(), 8, 60).unwrap()),
             provider_key: std::sync::Arc::new(

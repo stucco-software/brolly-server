@@ -163,6 +163,20 @@ impl StoreManager {
         self
     }
 
+    /// What a pod rooted at `root` would call `resource` under the installed
+    /// guard (stage 4c, H0), as `Pod::classify` answers for its own root:
+    /// `Open` with no guard and outside `root`, and an auxiliary never a
+    /// record's position or a collection. Asks no pod, so a process can
+    /// check its guard before it serves anything.
+    pub fn classify(&self, root: &str, resource: &str) -> crate::reserved::Class {
+        match &self.reserved {
+            Some(guard) if resource.starts_with(root) => {
+                crate::resources::guard_class(guard.as_ref(), root, resource)
+            }
+            _ => crate::reserved::Class::Open,
+        }
+    }
+
     fn pod_dir(&self, user: Uuid) -> PathBuf {
         self.base.join("users").join(user.to_string())
     }

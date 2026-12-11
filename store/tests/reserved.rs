@@ -426,3 +426,26 @@ fn a_guard_installed_after_a_pod_is_open_is_refused() {
     let _pod = stores.pod(Uuid::new_v4()).unwrap();
     let _late = stores.with_reserved(Arc::new(Shaped));
 }
+
+#[test]
+fn the_manager_answers_for_its_guard_before_any_pod_opens() {
+    // The server's startup self-test asks this (stage 4c, H0): with no pod
+    // open, what would a pod rooted at ROOT call a record's position?
+    let dir = tempfile::tempdir().unwrap();
+    let stores = guarded(dir.path());
+    assert_eq!(stores.classify(ROOT, &iri("ns/c1/r")), Class::Reserved);
+    assert_eq!(stores.classify(ROOT, &iri("ns/c1/")), Class::Collection);
+    assert_eq!(
+        stores.classify(ROOT, &iri("ns/c1/r.acl")),
+        Class::Open,
+        "an auxiliary is never a record's position"
+    );
+    assert_eq!(
+        stores.classify(ROOT, "https://elsewhere.test/~/ns/c1/r"),
+        Class::Open,
+        "outside the root"
+    );
+    assert_eq!(stores.open_pods(), 0);
+    let bare = StoreManager::open(dir.path().join("bare"), 4, 60).unwrap();
+    assert_eq!(bare.classify(ROOT, &iri("ns/c1/r")), Class::Open);
+}

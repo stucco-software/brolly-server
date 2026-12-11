@@ -73,6 +73,7 @@ async fn harness_sized(max_upload_bytes: usize, pod_quota_bytes: u64) -> Harness
             max_upload_bytes,
             pod_quota_bytes,
             member_locks: Default::default(),
+            relocations: Default::default(),
             layout_cutover_ms: 0,
             stores: std::sync::Arc::clone(&stores),
             provider_key: std::sync::Arc::new(
