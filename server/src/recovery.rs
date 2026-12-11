@@ -85,10 +85,10 @@ pub const RELOCATIONS_PER_TICK: i64 = 20;
 /// its [`REPAIR_TIMEOUT`].
 pub const RELOCATION_BUDGET: Duration = Duration::from_secs(45);
 
-/// How many of the relocation half's relocations may run at once. The half
-/// runs one at a time, so the others are ones that outlasted their timeout
-/// and run on: each keeps its permit until it finishes, and a tick that
-/// finds none free counts the member busy rather than start another.
+/// How many of the pass's relocations may run at once, either half's. The
+/// pass runs one at a time, so the others are ones that outlasted their
+/// timeout and run on: each keeps its permit until it finishes, and a pass
+/// that finds none free counts the member busy rather than start another.
 pub const RELOCATIONS_IN_FLIGHT: usize = 4;
 
 /// The relocation half's bounds (stage 4c, H10): its permits, its
@@ -157,7 +157,8 @@ pub struct PassReport {
     pub relocations_failed: usize,
     /// Members still to relocate whose lock was held (a write, or an earlier
     /// relocation still running), or for whom no permit was free
-    /// ([`RELOCATIONS_IN_FLIGHT`]), left for a later tick.
+    /// ([`RELOCATIONS_IN_FLIGHT`]), left for a later tick; a dirty one keeps
+    /// its row.
     pub relocations_busy: usize,
     /// Members still to relocate that the half reached after its
     /// [`RELOCATION_BUDGET`] was spent, left for a later tick.
@@ -208,6 +209,19 @@ async fn repair_dirty(state: &AppState) -> (PassReport, HashSet<Uuid>) {
                 report.stale += usize::from(repaired.stale);
                 if repaired.gone {
                     report.gone += 1;
+                    continue;
+                }
+                if repaired.busy && repaired.failure.is_none() {
+                    // Behind the members that waited longer, so a cap
+                    // that stays full can't fill every pass's batch.
+                    report.relocations_busy += 1;
+                    if let Err(e) = books::requeue(&state.pool, member).await {
+                        tracing::warn!(
+                            user = %member,
+                            error = %e,
+                            "a member left for a free relocation permit could not be requeued"
+                        );
+                    }
                     continue;
                 }
                 match repaired.failure {
@@ -436,6 +450,9 @@ struct Repaired {
     relocated: bool,
     /// Its relocation found the pod already marked: nothing moved.
     already_marked: bool,
+    /// Its pod needed relocating and no permit was free
+    /// ([`RELOCATIONS_IN_FLIGHT`]): the row stays for a later pass.
+    busy: bool,
     synced: bool,
     stale: bool,
     /// Why the row was kept.
@@ -492,29 +509,26 @@ async fn repair_into(
         Err(e) => (head::current(None, &mirror), false, Err(e)),
     };
 
+    // Held until this repair ends, in its own task: a relocation that
+    // outlasts the pass's timeout keeps its permit while it runs on.
+    let mut _permit = None;
     if level.is_ok() && current.pod_behind && !relocated {
         // From Rollout 3 an unrelocated pod is relocated instead of caught
         // up at the old location: relocation ends at the current head, so it
         // covers catch-up, and its step 3 keeps what Solid wrote at the old
         // location since the cutover, which catch-up's removals would not
         // (H10). A failure keeps the row, but not the announcement below.
-        level = match relocate::run(
-            &state.pool,
-            &state.stores,
-            &user,
-            &state.base_domain,
-            state.layout_cutover_ms,
-        )
-        .await
-        {
-            Err(e) => Err(format!("relocation: {e}")),
-            Ok(relocate::Relocated::Done(_)) => {
-                repaired.relocated = true;
+        // Under the relocation half's in-flight cap: with no permit free the
+        // row stays for a later pass, counted busy, and the announcement
+        // below goes ahead.
+        level = match Arc::clone(&state.relocations.permits).try_acquire_owned() {
+            Err(_) => {
+                repaired.busy = true;
                 Ok(())
             }
-            Ok(relocate::Relocated::AlreadyMarked) => {
-                repaired.already_marked = true;
-                Ok(())
+            Ok(permit) => {
+                _permit = Some(permit);
+                relocate_dirty(state, &user, repaired).await
             }
         };
     } else if level.is_ok() && current.pod_behind {
@@ -548,7 +562,7 @@ async fn repair_into(
         };
     }
     // The row comes off only with a level pod.
-    let clear = level.is_ok();
+    let clear = level.is_ok() && !repaired.busy;
 
     if current.rev.as_str() > mirror.announced_rev.as_str() {
         // Commits landed unannounced, perhaps several: one #sync at the
@@ -611,6 +625,34 @@ async fn repair_into(
             .map_err(|e| e.to_string())?;
     }
     level
+}
+
+/// The dirty half's relocation of an unrelocated pod behind its mirror;
+/// the caller holds the member's lock and a permit.
+async fn relocate_dirty(
+    state: &AppState,
+    user: &db::User,
+    repaired: &mut Repaired,
+) -> Result<(), String> {
+    match relocate::run(
+        &state.pool,
+        &state.stores,
+        user,
+        &state.base_domain,
+        state.layout_cutover_ms,
+    )
+    .await
+    {
+        Err(e) => Err(format!("relocation: {e}")),
+        Ok(relocate::Relocated::Done(_)) => {
+            repaired.relocated = true;
+            Ok(())
+        }
+        Ok(relocate::Relocated::AlreadyMarked) => {
+            repaired.already_marked = true;
+            Ok(())
+        }
+    }
 }
 
 /// One `#sync` at `current`, in its own transaction, and the row's deletion

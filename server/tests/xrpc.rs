@@ -8654,6 +8654,24 @@ async fn the_admin_cli_relocates_every_member_again_and_carries_on_past_a_failur
         db::create_user(&h.db.pool, "carol", None, "correct-horse-battery", "member")
             .await
             .unwrap();
+        // A pod with no storage root: nothing to relocate, so skipped with a
+        // warning, as a write's relocation skips it.
+        let rootless = a_wrongly_marked_member(&h, &stores, "rootless", &rkey).await;
+        let pod = stores.pod(rootless).unwrap();
+        let raw = pod.raw_store();
+        let storage: Vec<oxigraph::model::Quad> = raw
+            .quads_for_pattern(
+                None,
+                Some(NamedNodeRef::new_unchecked(brolly_domain::vocab::RDF_TYPE)),
+                Some(NamedNodeRef::new_unchecked(brolly_domain::vocab::PIM_STORAGE).into()),
+                None,
+            )
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!storage.is_empty());
+        for quad in &storage {
+            raw.remove(quad).unwrap();
+        }
         (alice, bob, broken)
     };
 
@@ -8663,6 +8681,7 @@ async fn the_admin_cli_relocates_every_member_again_and_carries_on_past_a_failur
         run_admin(&h, dir.path(), &["atproto", "relocate", "--all", "--force"]).await;
     assert!(!ok, "one failed: {stdout} {stderr}");
     assert!(stderr.contains("broken: "), "{stderr}");
+    assert!(stderr.contains("rootless: skipped"), "{stderr}");
     assert!(stderr.contains("1 failure(s)"), "{stderr}");
     for username in ["alice", "bob"] {
         assert!(
@@ -9652,6 +9671,44 @@ async fn the_pass_relocates_a_pod_from_4bs_layout() {
         PassReport::default(),
         "once"
     );
+}
+
+#[tokio::test]
+async fn the_dirty_halfs_relocations_take_a_permit_too() {
+    // Stage 4c, H10: a dirty pod behind its mirror and unrelocated is
+    // relocated by the dirty half under the same in-flight cap; with no
+    // permit free it stays dirty for a later pass, counted busy, not failed.
+    let h = harness().await;
+    let (user_id, _) = an_unrelocated_member(&h, "alice").await;
+    a_commit_the_pod_never_saw(&h, user_id, creates(&[(tid(1), post("in the repo"))])).await;
+    brolly_atproto::books::mark_dirty(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    let mut state = h.state.clone();
+    state.relocations = std::sync::Arc::new(recovery::Relocations::new(
+        0,
+        recovery::RELOCATION_BUDGET,
+        recovery::REPAIR_TIMEOUT,
+    ));
+
+    let report = recovery::pass(&state).await;
+    assert_eq!(
+        (
+            report.relocated,
+            report.relocations_busy,
+            report.failed,
+            report.cleared
+        ),
+        (0, 1, 0, 0),
+        "{report:?}"
+    );
+    assert!(is_dirty(&h, user_id).await, "left for a later pass");
+    assert!(!pod_head(&h, user_id).unwrap().relocated);
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!((report.relocated, report.cleared), (1, 1), "{report:?}");
+    assert!(!is_dirty(&h, user_id).await);
+    assert!(pod_head(&h, user_id).unwrap().relocated);
 }
 
 #[tokio::test]

@@ -457,14 +457,9 @@ fn only_the_atproto_adapter_writes_records() {
     );
 }
 
-/// The reserved-space guard is opt-in per `StoreManager` (stage 4c, H0), so
-/// a store opened without it is a silent bypass: Solid writes to records
-/// succeed, and relocation refuses the pod. Outside tests, every
-/// `StoreManager::open(` installs the guard in the same statement
-/// (`brolly_server::open_stores` is the one that does). `store/` defines
-/// it; benches and examples measure the store alone.
 /// `text` without its `#[cfg(test)] mod name { ... }` blocks, braces
-/// counted. Only test modules: anything else `#[cfg(test)]` marks (a
+/// counted outside string, raw string and char literals and comments
+/// ([`block_end`]). Only test modules: anything else `#[cfg(test)]` marks (a
 /// helper, an impl) stays, and so does the code after a test module.
 fn without_test_modules(text: &str) -> String {
     let mut out = String::new();
@@ -486,25 +481,81 @@ fn without_test_modules(text: &str) -> String {
             continue;
         }
         let open = after.find('{').expect("a module's brace");
-        let mut depth = 0usize;
-        let mut end = after.len();
-        for (i, c) in after[open..].char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = open + i + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        rest = &after[end..];
+        rest = &after[block_end(after, open)..];
     }
     out.push_str(rest);
     out
+}
+
+/// Where the block whose `{` is at `open` ends, just past its `}` (or the
+/// end of `text`). Braces in string literals (`"..."`, escapes included),
+/// raw strings (`r#"..."#`, any number of `#`), char literals (`'{'`,
+/// `'\''`; a lifetime is not one) and comments (`//`, `/* */`, unnested)
+/// aren't counted.
+fn block_end(text: &str, open: usize) -> usize {
+    let b = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'r' if matches!(b.get(i + 1), Some(b'"' | b'#'))
+                && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) =>
+            {
+                let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+                if b.get(i + 1 + hashes) == Some(&b'"') {
+                    let close = format!("\"{}", "#".repeat(hashes));
+                    let body = i + 2 + hashes;
+                    i = text[body..]
+                        .find(&close)
+                        .map_or(b.len(), |at| body + at + close.len() - 1);
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                // A char literal closes within a few bytes; a lifetime
+                // doesn't close at all.
+                if b.get(i + 1) == Some(&b'\\') {
+                    if let Some(at) = text[i + 3..].find('\'') {
+                        i += 3 + at;
+                    }
+                } else if let Some(c) = text[i + 1..].chars().next()
+                    && text[i + 1 + c.len_utf8()..].starts_with('\'')
+                {
+                    i += 1 + c.len_utf8();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    b.len()
 }
 
 #[test]
@@ -521,6 +572,28 @@ fn the_guard_rule_skips_test_modules_and_nothing_else() {
     assert!(!code.contains("fn t()"), "{code}");
 }
 
+#[test]
+fn the_guard_rules_brace_count_skips_literals_and_comments() {
+    // Braces in a test module's strings, chars and comments don't end it
+    // early (leaving test code in) or late (taking the code after it out).
+    let open = format!("{}::open(", "StoreManager");
+    let text = format!(
+        "#[cfg(test)]\nmod tests {{\n\
+         fn t<'a>(x: &'a str) {{ let _ = \"}} \\\" }}\"; let _ = '}}'; let _ = '\\'';\n\
+         let _ = r#\"}} \" }}\"#; // }} a comment\n\
+         /* }} a block comment */ {open}y); }}\n}}\n\
+         fn after() {{ {open}z); }}\n"
+    );
+    let code = without_test_modules(&text);
+    assert_eq!(code.trim(), format!("fn after() {{ {open}z); }}"), "{text}");
+}
+
+/// The reserved-space guard is opt-in per `StoreManager` (stage 4c, H0), so
+/// a store opened without it is a silent bypass: Solid writes to records
+/// succeed, and relocation refuses the pod. Outside tests, every
+/// `StoreManager::open(` installs the guard in the same statement
+/// (`brolly_server::open_stores` is the one that does). `store/` defines
+/// it; benches and examples measure the store alone.
 #[test]
 fn every_store_opened_outside_tests_has_the_guard() {
     let open = format!("{}::open(", "StoreManager");

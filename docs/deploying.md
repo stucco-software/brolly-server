@@ -378,23 +378,29 @@ Rollout 3 moves every member's ATProto records from `/~/{collection}/{rkey}`
 to `/~/at/{collection}/{rkey}` and installs the guard that keeps Solid writes
 out of the record places. New pods are laid out that way at registration; a
 pod from before is relocated by the recovery pass, a few each minute, or
-before its member's next ATProto write. It ships in two deploys.
+before its member's next ATProto write. It ships in two deploys, and since
+every push to `main` deploys, that means two pushes.
 
-1. **Ship the dormant build first, as its own deploy.** That is everything up
-   to "fix(atproto): relocation keeps what a clear would lose (stage 4c,
-   H10)": the guard ("feat(store): a reserved-space guard, installed nowhere
+1. **Ship the dormant build first, as its own deploy.** Push only up to
+   "fix(atproto): relocation keeps what a clear would lose (stage 4c, H10)":
+   `git push origin <that commit>:main`, naming that commit, not `main`.
+   That covers the guard ("feat(store): a reserved-space guard, installed nowhere
    (stage 4c, H0)"), the layout ("feat(atproto): the /~/at/ layout and its
    Solid edge, dormant (stage 4c, H0, H2)", which brings the migration
    `20261210000002_atproto_layout`), relocation ("feat(atproto): relocation
    to /~/at/, dormant (stage 4c, H10)") and their fixes. None of it changes
-   what the server does. Let it run. It is the build you roll back to, and
-   it already has the migration.
+   what the server does. Wait until the deploy is healthy, and let it run.
+   It is the build you roll back to, and it already has the migration.
 2. **Back up before the switch.** On Railway, back up the service's volume
    and the Postgres database. With docker compose, stop the server, copy
    the data directory, and dump the database.
-3. **Deploy the switch-over:** "feat(atproto): records live under /~/at/,
-   and every pod moves there (stage 4c, Rollout 3)" and what follows it. Its
-   first start records the cutover time. The pass logs each pod it moves
+3. **Deploy the switch-over:** push `main`. That brings "feat(atproto):
+   records live under /~/at/, and every pod moves there (stage 4c, Rollout
+   3)" together with its review fixes, "fix(atproto): Rollout 3's review
+   fixes (stage 4c, H10)" and "fix(atproto): Rollout 3's last review fixes
+   (stage 4c, H10)". Never push the
+   switch-over commit without them. Its first start records the cutover
+   time. The pass logs each pod it moves
    (`a pod was relocated to /~/at/`), and its minute lines count
    `relocated`, `relocations_failed`, `relocations_busy` and
    `relocations_deferred`. It's done when no member's `relocated_at` is
@@ -420,9 +426,24 @@ apart:
 
 **Before rolling forward again, stop the server** and run the switch-over
 build's `brolly-admin atproto relocate --all --force` against the same
-volume and database. (On Railway, deploy the switch-over build with its
-start command set to that, read the report in the deploy log, then put the
-start command back.) It runs the move again on every member with a repo,
+volume and database. **Rehearse this on the test instance first.** On
+Railway, it is a one-off deploy of the switch-over build:
+
+- Set the service's start command to
+  `docker-entrypoint.sh brolly-admin atproto relocate --all --force`. A
+  Railway start command replaces the image's `ENTRYPOINT`, so without
+  `docker-entrypoint.sh` (the repository's, on the image's `PATH`) the
+  volume's ownership fix and the drop to the unprivileged user are
+  skipped.
+- Set the restart policy to Never, and clear the healthcheck path: the
+  command exits when it's done and never serves a healthcheck.
+- Deploy, and read the report in the deploy log. Railway never runs two
+  deployments on one volume at once, so the server is stopped while it
+  runs.
+- Then restore the start command (empty, so the image's `brolly-server`
+  runs), the restart policy and the healthcheck path, and deploy again.
+
+It runs the move again on every member with a repo,
 whatever their status and whether or not their pod is marked, one at a
 time, and prints a line per member. It carries on past a failure and exits
 non-zero if any member failed; fix that member and run it again, since
@@ -437,7 +458,7 @@ every step is idempotent. For each pod it:
   counted (kept, skipped) and named on stderr. A skipped record stays in
   the repo, and once its place is cleared another forced run places it.
 
-Then start the switch-over build.
+Then start the switch-over build (on Railway, the last step above).
 
 ## Before pointing a live domain at it
 

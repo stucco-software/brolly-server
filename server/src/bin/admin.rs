@@ -66,7 +66,8 @@ COMMANDS:
                  Requires --force. Runs with the server STOPPED; taken-down
                  members too. --all does every member with a repo, one at
                  a time, reporting each and carrying on past a failure;
-                 it exits non-zero if any failed. It is the repair after
+                 it exits non-zero if any failed. A pod with no storage
+                 root (or another's) is skipped with a warning. It is the repair after
                  a rollback (docs/deploying.md, Rollout 3).
     whoami       Print what a member's identity resolves to.
     quota        Print a member's quota, or set it: a size like 5G, 512M
@@ -732,6 +733,14 @@ async fn relocate_again(pool: &sqlx::PgPool, base_domain: &str, args: &[String])
         {
             Ok(moved) => print_report(&username, &moved.report()),
             Err(brolly_atproto::relocate::RelocateError::NoRepo(_)) if all => {}
+            // Nothing to relocate, as a write's relocation finds it: a
+            // warning, not a failure.
+            Err(
+                e @ (brolly_atproto::relocate::RelocateError::Store(
+                    brolly_store::StoreError::NoRoot,
+                )
+                | brolly_atproto::relocate::RelocateError::NotThePodsRoot { .. }),
+            ) if all => eprintln!("{username}: skipped, nothing to relocate: {e}"),
             Err(e) => {
                 eprintln!("{username}: {e}");
                 failed += 1;

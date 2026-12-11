@@ -292,6 +292,8 @@ async fn the_developers_page_lists_the_members_connection_details() {
         "change only through ATProto",
         "/~/at/ itself lists publicly",
         "even for a collection you make private",
+        "replace /~/at/.acl",
+        "the next record you write puts it back",
         "The rest of your pod is your own",
     ] {
         assert!(reply.body.contains(says), "the records row says: {says}");
