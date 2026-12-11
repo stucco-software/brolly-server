@@ -21,7 +21,6 @@ use brolly_server::{AppState, app};
 use brolly_solid::oidc::dpop;
 use brolly_solid::oidc::tokens::{RemoteDiscovery, RemoteJwks};
 use brolly_solid::webid_documents::{self, WebIdDocument};
-use brolly_store::StoreManager;
 use brolly_store::resources::Content;
 use http_body_util::BodyExt;
 use oxigraph::model::{GraphName, NamedNode, NamedOrBlankNode, Quad, Term};
@@ -107,7 +106,7 @@ async fn harness_with((issuer_discovery, issuer_jwks, webid_documents): RemoteLo
     let db = brolly_test_support::postgres().await;
     db::MIGRATOR.run(&db.pool).await.expect("migrations");
     let dir = tempfile::tempdir().unwrap();
-    let stores = std::sync::Arc::new(StoreManager::open(dir.path(), 4, 60).unwrap());
+    let stores = std::sync::Arc::new(brolly_server::open_stores(dir.path(), 4, 60).unwrap());
 
     let user = db::create_user(&db.pool, "alice", None, "correct-horse-battery", "member")
         .await
@@ -162,6 +161,7 @@ async fn harness_with((issuer_discovery, issuer_jwks, webid_documents): RemoteLo
             max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
             pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
             member_locks: Default::default(),
+            layout_cutover_ms: 0,
             stores,
             provider_key: std::sync::Arc::new(
                 brolly_solid::oidc::store::load_or_create_key(&db.pool)

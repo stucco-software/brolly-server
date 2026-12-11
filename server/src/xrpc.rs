@@ -632,6 +632,57 @@ fn storage_unavailable() -> Response {
     )
 }
 
+/// The repository's move to `/~/at/` did not finish (stage 4c, H10), so the
+/// write was refused before anything committed.
+fn being_moved() -> Response {
+    xrpc_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "InternalServerError",
+        "this repository is being moved; try again shortly",
+    )
+}
+
+/// Relocate an unrelocated pod before the old path writes to it (stage 4c,
+/// H10), under the member lock the write already holds: `commit_write` runs
+/// this inside its `finish_holding` task, so the lock is held until the
+/// relocation completes even if the client goes. Otherwise the write's new
+/// collection would get the default ACL under `/~/at/`, and relocation,
+/// which never overwrites an ACL, would lose the member's customised one.
+/// A failure refuses the write (503) before anything commits or is marked
+/// dirty; the pass retries the relocation. A store with no guard installed
+/// is a misconfiguration, not a move in progress: 500.
+async fn relocate_first(state: &AppState, user: &User) -> Result<(), Response> {
+    let marked = state
+        .stores
+        .pod(user.id)
+        .and_then(|pod| pod.read(|r| head::relocated(r)));
+    match marked {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!(error = %e, user = %user.id, "the pod's layout can't be read before a write");
+            return Err(storage_unavailable());
+        }
+    }
+    match brolly_atproto::relocate::run(
+        &state.pool,
+        &state.stores,
+        user,
+        &state.base_domain,
+        state.layout_cutover_ms,
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(brolly_atproto::relocate::RelocateError::Store(brolly_store::StoreError::NoGuard)) => {
+            tracing::error!(user = %user.id, "the stores have no ATProto guard installed; open them with open_stores");
+            Err(storage_unavailable())
+        }
+        // `run` logged the failure, naming the member.
+        Err(_) => Err(being_moved()),
+    }
+}
+
 /// Which head a reader or a writer opens the repo at (stage 4c, H9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeadSource {
@@ -1694,15 +1745,16 @@ pub(crate) struct CopyOutcome {
     pub head: bool,
 }
 
-/// And into the pod: each op is its resource, `/~/{collection}/{rkey}`
-/// (stage 4b, H1–H3), all of them in **one** `Pod::write` (stage 4c,
+/// And into the pod: each op is its resource, `/~/at/{collection}/{rkey}`
+/// (stage 4b, H1–H3; stage 4c, H0), written and removed through the store
+/// guard's record writers, all of them in **one** `Pod::write` (stage 4c,
 /// Rollout 1), so the pod head can never claim ops that didn't land.
 ///
 /// A create or update puts the committed record (stage 4a, H1) as the
 /// resource, with the collection's ACL if its container is new, and the
 /// canonical triples in the profile document. A delete removes the
 /// resource, its own `.acl`/`.meta` and its containment. A resource the
-/// member already deleted over Solid is no error.
+/// pod no longer holds (a lost copy) is no error.
 ///
 /// The pod head moves to the commit only when it is at the commit's base
 /// (`landed.prev_cid`, `landed.prev_rev`) (H4), read inside the same write.
@@ -1833,6 +1885,8 @@ async fn commit_write(
     let (tell, committed) = tokio::sync::oneshot::channel();
     let (state, user) = (state.clone(), user.clone());
     let joined = crate::member_locks::finish_holding(serial, async move {
+        // An unrelocated pod moves to /~/at/ first (stage 4c, H10).
+        relocate_first(&state, &user).await?;
         let landed = perform_write(&state, &user, writes, head).await?;
         let _ = tell.send(landed.clone());
         let in_order = announce(&state, &user, &landed).await;

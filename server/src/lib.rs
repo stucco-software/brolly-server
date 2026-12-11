@@ -117,6 +117,12 @@ pub struct AppState {
     /// One write at a time per member, repo commit through pod write
     /// (stage 4b, H6). See [`member_locks`].
     pub member_locks: std::sync::Arc<member_locks::MemberLocks>,
+    /// When this instance moved ATProto records under `/~/at/` (stage 4c,
+    /// H10), in milliseconds on the app host's clock: recorded by the first
+    /// start of Rollout 3, read by every start after. Relocation keeps an
+    /// old-location record copy modified within a minute of it, or after.
+    pub layout_cutover_ms: i64,
+    /// Opened by [`open_stores`], with the ATProto layout's guard installed.
     pub stores: std::sync::Arc<brolly_store::StoreManager>,
     /// The Solid-OIDC provider's signing key, loaded once at startup.
     ///
@@ -269,6 +275,20 @@ impl AppState {
             theme_css: self.theme_css,
         }
     }
+}
+
+/// The stores, with the ATProto layout's guard installed (stage 4c, H0):
+/// records under `/~/at/` are written over XRPC alone. The server and
+/// `brolly-admin` open them this way, and so does every test that writes
+/// records. A `StoreManager::open` without the guard is a silent bypass of
+/// it, which `server/tests/architecture.rs` refuses outside tests.
+pub fn open_stores(
+    base: impl Into<std::path::PathBuf>,
+    max_open: u64,
+    idle_secs: u64,
+) -> Result<brolly_store::StoreManager, brolly_store::StoreError> {
+    Ok(brolly_store::StoreManager::open(base, max_open, idle_secs)?
+        .with_reserved(std::sync::Arc::new(brolly_atproto::layout::AtLayout)))
 }
 
 /// The CORS posture for the whole server.

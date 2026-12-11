@@ -974,6 +974,9 @@ async fn put_acl(
     let is_container = path.ends_with('/');
     let resource = format!("{}{}", target.base, target.path);
     let acl_path = format!("{}.acl", target.path);
+    // The LDP write's own refusal, kept typed so the reserved space's
+    // answers aren't flattened into a 500 (stage 4c, H0).
+    let mut refused = None;
     let stored = pod.write(|w| {
         if w.meta(&resource)?.is_none() {
             if !is_container {
@@ -991,14 +994,30 @@ async fn put_acl(
             &brolly_solid::conditional::Preconditions::NONE,
         )
         .map(Some)
-        .map_err(|e| StoreError::Backend(e.to_string()))
+        .map_err(|e| {
+            let abort = StoreError::Backend(e.to_string());
+            refused = Some(e);
+            abort
+        })
     });
-    match stored {
-        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
-        Ok(None) => not_found(),
-        Err(e) => {
+    match (stored, refused) {
+        (Ok(Some(_)), _) => StatusCode::NO_CONTENT.into_response(),
+        (Ok(None), _) => not_found(),
+        (Err(StoreError::Reserved(_)), _)
+        | (Err(_), Some(brolly_solid::ldp::LdpError::Reserved)) => conflict("reserved"),
+        (Err(StoreError::Malformed(_)), _)
+        | (Err(_), Some(brolly_solid::ldp::LdpError::Malformed(_))) => {
+            validation("path", RESERVED_SPACE)
+        }
+        (Err(e), _) => {
             tracing::error!(error = %e, "service ACL write failed");
             server_error()
         }
     }
 }
+
+/// Why a path in the ATProto namespace is refused (stage 4c, H0). Unreached
+/// while the service writes under `bt/` alone ([`valid_file_path`]), and
+/// answered as the guard means it should that ever widen.
+const RESERVED_SPACE: &str = "The path is no place in the ATProto namespace: /~/at/ holds collections named by NSIDs, \
+     and records named by record keys.";

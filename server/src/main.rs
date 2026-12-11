@@ -59,8 +59,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // no-op on every start after the first person registers.
     brolly_server::admin::bootstrap(&pool).await?;
 
+    // Stage 4c, H10: when records moved under /~/at/. Recorded once, by the
+    // first start of Rollout 3, from this host's clock (the clock that
+    // stamps `modified`), before serving; every later start reads it.
+    let layout_cutover_ms =
+        brolly_atproto::layout::cutover(&pool, brolly_atproto::layout::now_ms()).await?;
+
     let data_dir = std::env::var("BROLLY_DATA_DIR").unwrap_or_else(|_| "data".to_string());
-    let stores = brolly_store::StoreManager::open(
+    // The ATProto layout's guard installed (stage 4c, H0).
+    let stores = brolly_server::open_stores(
         &data_dir,
         // Working-set estimate, to be revised from a hit-rate metric — an LRU
         // miss costs ~8ms against ~0.5us for a hit (ADR 0006).
@@ -191,6 +198,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_upload_bytes,
         pod_quota_bytes,
         member_locks: Default::default(),
+        layout_cutover_ms,
         stores: std::sync::Arc::new(stores),
         provider_key: std::sync::Arc::new(provider_key),
         instance_actor: std::sync::Arc::new(instance_actor),

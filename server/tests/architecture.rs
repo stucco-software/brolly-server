@@ -421,3 +421,79 @@ fn raw_store_is_reached_only_from_tests() {
          Pod::write, which keeps the metadata true."
     );
 }
+
+/// Records under `/~/at/` are ATProto's to write (stage 4c, H0): the store's
+/// record writers are called from `brolly-atproto` alone, and from the store
+/// that defines them. Anything else writing a record would bypass the commit
+/// the record belongs to. Integration tests may (a fixture setting up a
+/// record under a test guard, as `adapters/solid/tests/reserved_space.rs`
+/// does), as `raw_store_is_reached_only_from_tests` allows them.
+#[test]
+fn only_the_atproto_adapter_writes_records() {
+    // Built at runtime, so this file doesn't name the calls it forbids.
+    let calls = ["put_record", "remove_record"].map(|method| format!(".{method}("));
+    let owner = workspace_root().join("adapters/atproto/src/ingest.rs");
+    assert!(
+        std::fs::read_to_string(&owner)
+            .is_ok_and(|text| calls.iter().all(|call| text.contains(call.as_str()))),
+        "{} no longer writes records through the guard; this rule would pass vacuously",
+        owner.display()
+    );
+    let store = workspace_root().join("store");
+    let atproto = workspace_root().join("adapters/atproto");
+    let offenders: Vec<_> = rust_files()
+        .into_iter()
+        .filter(|p| !p.starts_with(&store) && !p.starts_with(&atproto))
+        .filter(|p| !p.components().any(|c| c.as_os_str() == "tests"))
+        .filter(|p| {
+            std::fs::read_to_string(p)
+                .is_ok_and(|text| calls.iter().any(|call| text.contains(call.as_str())))
+        })
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "put_record or remove_record is called outside brolly-atproto in {offenders:?}. \
+         Write records through brolly_atproto::ingest."
+    );
+}
+
+/// The reserved-space guard is opt-in per `StoreManager` (stage 4c, H0), so
+/// a store opened without it is a silent bypass: Solid writes to records
+/// succeed, and relocation refuses the pod. Outside tests, every
+/// `StoreManager::open(` installs the guard in the same statement
+/// (`brolly_server::open_stores` is the one that does). `store/` defines
+/// it; benches and examples measure the store alone.
+#[test]
+fn every_store_opened_outside_tests_has_the_guard() {
+    let open = format!("{}::open(", "StoreManager");
+    let guard = ".with_reserved(";
+    let store = workspace_root().join("store");
+    let mut opened = 0;
+    let mut offenders = Vec::new();
+    for path in source_files() {
+        if path.starts_with(&store) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        // In-file test modules come last, after their `#[cfg(test)]`.
+        let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+        for (at, _) in code.match_indices(&open) {
+            opened += 1;
+            let statement = code[at..].split(';').next().unwrap_or_default();
+            if !statement.contains(guard) {
+                offenders.push(format!("{}:{at}", path.display()));
+            }
+        }
+    }
+    assert!(
+        opened > 0,
+        "no store is opened outside tests; this rule would pass vacuously"
+    );
+    assert!(
+        offenders.is_empty(),
+        "a StoreManager is opened without the ATProto guard at {offenders:?}. \
+         Open the stores with brolly_server::open_stores."
+    );
+}

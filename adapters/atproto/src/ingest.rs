@@ -10,9 +10,11 @@
 //!   `urn:atproto:field:text`, which silently merged `app.bsky.feed.post#text`
 //!   with `site.standard.doc#text` — two unrelated lexicons writing over each
 //!   other in one pod. They are the content of the resource
-//!   `{root}{collection}/{rkey}` (ADR 0022; stage 4b, H1): `at://{did}/{c}/{r}`
-//!   maps to it by the identity function on `{c}/{r}`, so a Solid app reads,
-//!   lists and governs records like any other document.
+//!   `{root}at/{collection}/{rkey}` (ADR 0022; stage 4b, H1; stage 4c, H0):
+//!   `at://{did}/{c}/{r}` maps to it by the identity function on `{c}/{r}`,
+//!   so a Solid app reads, lists and governs records like any other
+//!   document. Only this module writes them, through the store guard's
+//!   record writers (`PodWrite::put_record`, `PodWrite::remove_record`).
 //! * **Canonical** triples are asserted onto the member's WebID for the handful
 //!   of types in the mapping table (D8), so a profile written through
 //!   ATProtocol lands on the same node the Solid and ActivityPub writers use.
@@ -28,13 +30,15 @@ use brolly_store::resources::{Content, Pod, PodRead, PodWrite};
 use oxigraph::model::{NamedNode, Quad};
 use serde_json::Value;
 
+use crate::layout;
+
 #[derive(Debug)]
 pub enum IngestError {
     /// A record with no `$type` cannot name its own term space, so its fields
     /// have nowhere to land that would not collide with another lexicon's.
     NoType,
-    /// The IRI is not `{root}{collection}/{rkey}`: nothing above it to be its
-    /// collection container.
+    /// The IRI is not `{root}at/{collection}/{rkey}`: nothing above it to be
+    /// its collection container.
     NotARecordResource(String),
     Encode(faithful::FaithfulError),
     Store(StoreError),
@@ -103,10 +107,11 @@ pub fn at_uri(did: &str, collection: &str, rkey: &str) -> String {
     format!("at://{did}/{collection}/{rkey}")
 }
 
-/// The resource a record is: `{root}{collection}/{rkey}` (ADR 0022; stage 4b,
-/// H1). `root` is the member's storage root, ending in `/`.
+/// The resource a record is: `{root}at/{collection}/{rkey}` (ADR 0022;
+/// stage 4b, H1; stage 4c, H0). `root` is the member's storage root, ending
+/// in `/`.
 pub fn resource_iri(root: &str, collection: &str, rkey: &str) -> String {
-    format!("{root}{collection}/{rkey}")
+    format!("{}{rkey}", layout::collection_container(root, collection))
 }
 
 /// The record type, which is also its term space.
@@ -164,14 +169,16 @@ pub fn ingest(
 /// which must not re-assert a profile onto a WebID the member has since
 /// changed.
 ///
-/// `put` replaces the content, records the kind, a new modified time and
-/// version, and creates `{root}{collection}/` and its containment if missing.
-/// A `.acl`/`.meta` the member made for the record is untouched.
+/// `put_record` replaces the content, records the kind, a new modified time
+/// and version, and creates `{root}at/{collection}/` and its containment if
+/// missing. A `.acl`/`.meta` the member made for the record is untouched.
 ///
 /// The ACL rule: if neither the container nor its ACL existed before this
 /// write, put [`collection_acl`] beside it. An existing container keeps
 /// whatever ACL it has, or none, and an ACL the member put before the
 /// container existed is theirs; brolly never rewrites an ACL (Decision E).
+/// The first record in a pod also makes `/~/at/` and, under the same rule,
+/// `/~/at/.acl` ([`layout::at_acl`]).
 pub fn write_resource(
     w: &mut PodWrite<'_>,
     record: &Value,
@@ -182,7 +189,10 @@ pub fn write_resource(
     put_resource(w, record, lexicon, resource, webid)
 }
 
-/// [`write_resource`] with the record's `$type` already read.
+/// [`write_resource`] with the record's `$type` already read. The record
+/// goes in through `put_record`, the guard's record writer (stage 4c, H0);
+/// a new collection gets its ACL, and a new namespace `/~/at/.acl`, in the
+/// same write.
 fn put_resource(
     w: &mut PodWrite<'_>,
     record: &Value,
@@ -191,12 +201,21 @@ fn put_resource(
     webid: &str,
 ) -> Result<usize, IngestError> {
     let container = container_of(resource)?;
+    let namespace = container_of(container.strip_suffix('/').unwrap_or(container))?;
+    let namespace_acl = format!("{namespace}.acl");
+    let new_namespace = w.meta(namespace)?.is_none() && w.meta(&namespace_acl)?.is_none();
     let acl = format!("{container}.acl");
     let new_collection = w.meta(container)?.is_none() && w.meta(&acl)?.is_none();
     let quads = encode(record, lexicon, resource)?;
-    w.put(resource, Content::Rdf(&quads))?;
+    w.put_record(resource, &quads)?;
     if new_collection {
         w.put(&acl, Content::Auxiliary(&collection_acl(container, webid)))?;
+    }
+    if new_namespace {
+        w.put(
+            &namespace_acl,
+            Content::Auxiliary(&layout::at_acl(namespace, webid)),
+        )?;
     }
     Ok(quads.len())
 }
@@ -217,10 +236,13 @@ fn encode(record: &Value, lexicon: &str, resource: &str) -> Result<Vec<Quad>, In
 
 /// Remove a deleted record's resource (stage 4b, H2): `true` if one was
 /// there. Refuses — [`IngestError::NotARecordResource`] — anything that is
-/// not a direct member `{root}{collection}/{rkey}` of a collection container
-/// under `root` (the collection a valid NSID; the rkey neither `.` nor `..`),
-/// and any auxiliary (`.acl`, `.meta`), so a delete can never
-/// take a container, an ACL, or a resource elsewhere in the pod with it.
+/// not a direct member `{root}at/{collection}/{rkey}` of a collection
+/// container (`root` is the storage root; the collection a valid NSID; the
+/// rkey neither `.` nor `..`), and any auxiliary (`.acl`, `.meta`), so a
+/// delete can never take a container, an ACL, or a resource elsewhere in
+/// the pod with it. Through `remove_record` (stage 4c, H0), whose guard
+/// refuses the same again; these checks stay so the refusal is this
+/// module's own error, and holds on a pod with no guard.
 pub fn remove_resource(
     w: &mut PodWrite<'_>,
     root: &str,
@@ -228,7 +250,7 @@ pub fn remove_resource(
 ) -> Result<bool, IngestError> {
     let not_a_record = || IngestError::NotARecordResource(resource.to_string());
     let (collection, rkey) = resource
-        .strip_prefix(root)
+        .strip_prefix(layout::at_container(root).as_str())
         .and_then(|rest| rest.split_once('/'))
         .ok_or_else(not_a_record)?;
     if Nsid::new(collection.to_string()).is_err()
@@ -241,7 +263,7 @@ pub fn remove_resource(
     {
         return Err(not_a_record());
     }
-    Ok(w.remove(resource)?)
+    Ok(w.remove_record(resource)?)
 }
 
 /// A new collection container's ACL (stage 4b, H3): the owner may read, write
@@ -269,13 +291,16 @@ mod tests {
 
     const DID: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
     const ROOT: &str = "https://alice.brolly.test/~/";
+    const AT: &str = "https://alice.brolly.test/~/at/";
     const WEBID: &str = "https://alice.brolly.test/profile#me";
     const PROFILE: &str = "https://alice.brolly.test/profile";
 
     /// A pod with a storage root: `put` writes nothing under none.
     fn store() -> (tempfile::TempDir, std::sync::Arc<Pod>) {
         let dir = tempfile::tempdir().unwrap();
-        let manager = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+        let manager = brolly_store::StoreManager::open(dir.path(), 4, 60)
+            .unwrap()
+            .with_reserved(std::sync::Arc::new(crate::layout::AtLayout));
         let store = manager.pod(uuid::Uuid::new_v4()).unwrap();
         store.write(|w| w.create_root(ROOT)).unwrap();
         (dir, store)
@@ -491,7 +516,7 @@ mod tests {
         assert_eq!(
             store
                 .read_store()
-                .members(&format!("{ROOT}app.bsky.feed.post/"))
+                .members(&format!("{AT}app.bsky.feed.post/"))
                 .unwrap(),
             vec![first, second]
         );
@@ -547,7 +572,7 @@ mod tests {
     #[test]
     fn a_new_collection_gets_an_owner_grant_and_a_public_read_once() {
         let (_dir, store) = store();
-        let container = format!("{ROOT}app.bsky.feed.post/");
+        let container = format!("{AT}app.bsky.feed.post/");
         let acl_iri = format!("{container}.acl");
         put(
             &store,
@@ -609,7 +634,7 @@ mod tests {
         // The member made the folder first: brolly adds no ACL to it.
         let (_dir, store) = store();
         store
-            .write(|w| w.put(&format!("{ROOT}com.example.notes/mine"), Content::Rdf(&[])))
+            .write(|w| w.put(&format!("{AT}com.example.notes/"), Content::Container(&[])))
             .unwrap();
         put(
             &store,
@@ -620,7 +645,7 @@ mod tests {
         assert_eq!(
             store
                 .read_store()
-                .meta(&format!("{ROOT}com.example.notes/.acl"))
+                .meta(&format!("{AT}com.example.notes/.acl"))
                 .unwrap(),
             None
         );
@@ -632,8 +657,8 @@ mod tests {
             &resource("app.bsky.feed.post", "3kaaa"),
         )
         .unwrap();
-        let acl_iri = format!("{ROOT}app.bsky.feed.post/.acl");
-        let theirs: Vec<Quad> = collection_acl(&format!("{ROOT}app.bsky.feed.post/"), WEBID)
+        let acl_iri = format!("{AT}app.bsky.feed.post/.acl");
+        let theirs: Vec<Quad> = collection_acl(&format!("{AT}app.bsky.feed.post/"), WEBID)
             .into_iter()
             .filter(|q| q.subject.to_string().contains("#owner"))
             .collect();
@@ -660,7 +685,7 @@ mod tests {
         // A member can PUT `{collection}/.acl` before the container exists;
         // the first record write must not replace it (Decision E).
         let (_dir, store) = store();
-        let container = format!("{ROOT}com.example.thing/");
+        let container = format!("{AT}com.example.thing/");
         let acl_iri = format!("{container}.acl");
         let theirs: Vec<Quad> = collection_acl(&container, WEBID)
             .into_iter()
@@ -694,17 +719,17 @@ mod tests {
         let (_dir, store) = store();
         let uri = resource("com.example.thing", "3kaaa");
         put(&store, &json!({"$type": "com.example.thing", "x": 1}), &uri).unwrap();
-        let acl_iri = format!("{ROOT}com.example.thing/.acl");
+        let acl_iri = format!("{AT}com.example.thing/.acl");
         for refused in [
             acl_iri.clone(),
-            format!("{ROOT}com.example.thing/3kaaa.meta"),
-            format!("{ROOT}com.example.thing/"),
-            format!("{ROOT}com.example.thing"),
-            format!("{ROOT}com.example.thing/sub/3kaaa"),
+            format!("{AT}com.example.thing/3kaaa.meta"),
+            format!("{AT}com.example.thing/"),
+            format!("{AT}com.example.thing"),
+            format!("{AT}com.example.thing/sub/3kaaa"),
             format!("{ROOT}3kaaa"),
             format!("{ROOT}settings/3kaaa"),
-            format!("{ROOT}com.example.thing/."),
-            format!("{ROOT}com.example.thing/.."),
+            format!("{AT}com.example.thing/."),
+            format!("{AT}com.example.thing/.."),
             ROOT.to_string(),
             "https://bob.brolly.test/~/com.example.thing/3kaaa".to_string(),
             WEBID.to_string(),
@@ -753,7 +778,7 @@ mod tests {
         let (_dir, store) = store();
         let uri = resource("app.bsky.feed.post", "3kaaa");
         let refused = in_one_write(&store, |w| {
-            w.put(&uri, Content::Rdf(&[]))?;
+            w.put_record(&uri, &[])?;
             Err::<(), _>(IngestError::NoType)
         });
         assert!(
@@ -768,9 +793,42 @@ mod tests {
         assert_eq!(
             store
                 .read_store()
-                .meta(&format!("{ROOT}app.bsky.feed.post/"))
+                .meta(&format!("{AT}app.bsky.feed.post/"))
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn the_first_record_makes_the_namespace_acl_once_and_only_the_record_writer_writes_records() {
+        let (_dir, store) = store();
+        put(
+            &store,
+            &json!({"$type": "app.bsky.feed.post", "text": "one"}),
+            &resource("app.bsky.feed.post", "3kaaa"),
+        )
+        .unwrap();
+        let acl = format!("{AT}.acl");
+        let first = store
+            .read_store()
+            .meta(&acl)
+            .unwrap()
+            .expect("the namespace's ACL")
+            .version;
+        put(
+            &store,
+            &json!({"$type": "com.example.notes", "x": 1}),
+            &resource("com.example.notes", "3kaaa"),
+        )
+        .unwrap();
+        assert_eq!(
+            store.read_store().meta(&acl).unwrap().unwrap().version,
+            first
+        );
+        let uri = resource("app.bsky.feed.post", "3kbbb");
+        assert!(matches!(
+            store.write(|w| w.put(&uri, Content::Rdf(&[])).map(|_| ())),
+            Err(StoreError::Reserved(_))
+        ));
     }
 }

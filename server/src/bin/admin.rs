@@ -22,6 +22,7 @@ USAGE:
     brolly-admin plc-retry [--dry-run]
     brolly-admin blob-sweep [--apply]
     brolly-admin atproto resync <username>|--all
+    brolly-admin atproto relocate <username> --force
     brolly-admin whoami <username>
     brolly-admin quota <username> [<size>|default]
     brolly-admin agent-account <handle> [--email <address>]
@@ -44,11 +45,24 @@ COMMANDS:
                  H7). Read-only without it. Runs with the server STOPPED:
                  a running server holds the stores' locks.
     atproto resync
-                 Rebuild a member's record resources (/~/{collection}/{rkey})
-                 from their ATProto repo, repairing a logged pod-write
-                 failure; touches nothing a record write did not make. --all
-                 does every active member with a repo. Runs with the server
-                 STOPPED. A taken-down member is refused.
+                 Move a member's records to /~/at/{collection}/{rkey} if
+                 their pod is still in the old layout, or else rebuild
+                 them there from their ATProto repo, repairing a logged
+                 pod-write failure; touches nothing a record write did not
+                 make. --all does every active member with a repo. Runs
+                 with the server STOPPED. A taken-down member is refused
+                 (the server's recovery pass relocates them). What a move
+                 left in place is counted (kept, skipped) and named.
+    atproto relocate
+                 Run the move to /~/at/ again on a pod already marked as
+                 moved: the repair for a pod marked wrongly (records still
+                 at the old /~/{collection}/{rkey}), and the way to place a
+                 record the move skipped because its place under /~/at/
+                 held something else, once that place has been cleared
+                 (Solid DELETEs reach record places only once Solid writes
+                 to records land; until then nothing in brolly clears one).
+                 Requires --force. Runs with the server STOPPED; taken-down
+                 members too.
     whoami       Print what a member's identity resolves to.
     quota        Print a member's quota, or set it: a size like 5G, 512M
                  or 1.5G (binary units; plain digits are bytes), or the
@@ -474,7 +488,7 @@ async fn blob_sweep(pool: &sqlx::PgPool, args: &[String]) -> ExitCode {
 
     // The server's own budget numbers: the walk holds one pod at a time, and
     // the LRU keeps a handful open rather than all of them.
-    let stores = match brolly_store::StoreManager::open(&data_dir, 4, 60) {
+    let stores = match brolly_server::open_stores(&data_dir, 4, 60) {
         Ok(stores) => stores,
         Err(e) => {
             eprintln!("could not open the stores under {data_dir}: {e}");
@@ -546,9 +560,35 @@ async fn blob_sweep(pool: &sqlx::PgPool, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `atproto resync <username>|--all` (stage 4b, H7).
+/// One member's report line: written, unchanged, removed, and what a
+/// relocation left in place, if anything, with up to `relocate::NAMED` of
+/// those named on stderr (stage 4c, H10).
+fn print_report(username: &str, report: &brolly_atproto::resync::Report) {
+    let mut line = format!(
+        "{username}\t{} written\t{} unchanged\t{} removed",
+        report.written, report.unchanged, report.removed
+    );
+    if report.kept > 0 || report.skipped > 0 {
+        line.push_str(&format!(
+            "\t{} kept\t{} skipped",
+            report.kept, report.skipped
+        ));
+    }
+    println!("{line}");
+    for resource in &report.named {
+        eprintln!("{username}: left in place: {resource}");
+    }
+}
+
+/// `atproto resync <username>|--all` (stage 4b, H7; a relocation for an
+/// unrelocated pod, stage 4c, H10) and `atproto relocate <username>
+/// --force`.
 async fn atproto(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> ExitCode {
-    const USAGE: &str = "usage: brolly-admin atproto resync <username>|--all";
+    const USAGE: &str = "usage: brolly-admin atproto resync <username>|--all\n       \
+                         brolly-admin atproto relocate <username> --force";
+    if args.get(1).map(String::as_str) == Some("relocate") {
+        return relocate_again(pool, base_domain, args).await;
+    }
     let (Some("resync"), Some(target)) = (args.get(1).map(String::as_str), args.get(2)) else {
         eprintln!("{USAGE}");
         return ExitCode::FAILURE;
@@ -571,7 +611,7 @@ async fn atproto(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> Exi
     };
 
     let data_dir = std::env::var("BROLLY_DATA_DIR").unwrap_or_else(|_| "data".to_string());
-    let stores = match brolly_store::StoreManager::open(&data_dir, 4, 60) {
+    let stores = match brolly_server::open_stores(&data_dir, 4, 60) {
         Ok(stores) => stores,
         Err(e) => {
             eprintln!("could not open the stores under {data_dir}: {e}");
@@ -595,10 +635,7 @@ async fn atproto(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> Exi
         }
         match brolly_atproto::resync::resync(pool, &stores, &user, base_domain).await {
             Ok(report) => {
-                println!(
-                    "{username}\t{} written\t{} unchanged\t{} removed",
-                    report.written, report.unchanged, report.removed
-                );
+                print_report(&username, &report);
                 for (resource, error) in &report.failed {
                     eprintln!("{username}: {resource}: {error}");
                     failed += 1;
@@ -616,6 +653,60 @@ async fn atproto(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> Exi
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// `atproto relocate <username> --force` (stage 4c, H10): relocation's
+/// steps 1–3 again on a pod already marked, then the mark and the pod head
+/// at the current head. Refused without `--force`: an unrelocated pod is
+/// `atproto resync`'s to move, and a relocated one needs this only when it
+/// was marked wrongly or a skipped record's place has been cleared.
+async fn relocate_again(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> ExitCode {
+    const USAGE: &str = "usage: brolly-admin atproto relocate <username> --force";
+    let (Some(username), Some("--force"), None) = (
+        args.get(2).filter(|a| !a.starts_with('-')),
+        args.get(3).map(String::as_str),
+        args.get(4),
+    ) else {
+        eprintln!("{USAGE}");
+        eprintln!(
+            "relocate runs the move to /~/at/ again on a pod already marked as moved; \
+             --force says that is meant. To move a pod that hasn't been, use atproto resync."
+        );
+        return ExitCode::FAILURE;
+    };
+    let user = match member(pool, username).await {
+        Ok(user) => user,
+        Err(code) => return code,
+    };
+    let data_dir = std::env::var("BROLLY_DATA_DIR").unwrap_or_else(|_| "data".to_string());
+    let stores = match brolly_server::open_stores(&data_dir, 4, 60) {
+        Ok(stores) => stores,
+        Err(e) => {
+            eprintln!("could not open the stores under {data_dir}: {e}");
+            eprintln!("is the server running? it holds the stores' locks; stop it first");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Recorded if no server start has (a value already there is kept).
+    let cutover =
+        match brolly_atproto::layout::cutover(pool, brolly_atproto::layout::now_ms()).await {
+            Ok(cutover) => cutover,
+            Err(e) => {
+                eprintln!("could not record the cutover: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+    // No member lock: the server is stopped, so nothing else writes the pod.
+    match brolly_atproto::relocate::run_again(pool, &stores, &user, base_domain, cutover).await {
+        Ok(moved) => {
+            print_report(username, &moved.report());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{username}: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 async fn whoami(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> ExitCode {
@@ -723,7 +814,7 @@ async fn agent_account(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) 
     }
 
     let data_dir = std::env::var("BROLLY_DATA_DIR").unwrap_or_else(|_| "data".to_string());
-    let stores = match brolly_store::StoreManager::open(&data_dir, 4, 60) {
+    let stores = match brolly_server::open_stores(&data_dir, 4, 60) {
         Ok(stores) => stores,
         Err(e) => {
             eprintln!("could not open the stores under {data_dir}: {e}");

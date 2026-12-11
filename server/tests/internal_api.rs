@@ -79,9 +79,8 @@ async fn harness_with(
         max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
         member_locks: Default::default(),
-        stores: std::sync::Arc::new(
-            brolly_store::StoreManager::open(dir.path(), 4, 60).expect("stores"),
-        ),
+        layout_cutover_ms: 0,
+        stores: std::sync::Arc::new(brolly_server::open_stores(dir.path(), 4, 60).expect("stores")),
         provider_key: std::sync::Arc::new(
             brolly_solid::oidc::store::load_or_create_key(&db.pool)
                 .await
@@ -1769,4 +1768,35 @@ async fn put_file_rejects_invalid_turtle() {
     let body = json(&body);
     assert_eq!(body["error"], "validation");
     assert_eq!(body["field"], "body");
+}
+
+#[tokio::test]
+async fn an_acl_put_never_reaches_the_atproto_namespace() {
+    // Stage 4c, H0: the service writes under bt/ alone, so a container in
+    // /~/at/ (no place in the namespace, or a collection) is refused as a
+    // path before any write, never a logged 500 from the guard.
+    let (db, _dir, router, stores) = harness_with_stores(Some(TOKEN)).await;
+    send(
+        &router,
+        call("POST", "/internal/v1/accounts", Some(alice())),
+    )
+    .await;
+    let id = db::find_by_username(&db.pool, "alice")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    for path in ["at/foo/", "at/app.bsky.feed.post/"] {
+        let target = format!("https://alice.brolly.test/~/{path}");
+        let acl = owner_only_acl(&target, &target);
+        let (status, _, _) = send(&router, put_acl(path, Some(TOKEN), &acl)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+        let pod = stores.pod(id).unwrap();
+        assert!(
+            brolly_store::resources::PodRead::meta(&pod.read_store(), &target)
+                .unwrap()
+                .is_none(),
+            "{path}: nothing made"
+        );
+    }
 }

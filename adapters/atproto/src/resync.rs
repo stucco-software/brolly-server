@@ -13,6 +13,11 @@
 //! mark, and never moves a pod head backwards.
 //!
 //! Idempotent: a second run writes nothing.
+//!
+//! From Rollout 3 (stage 4c, H0, H10) records live at
+//! `{root}at/{collection}/{rkey}`, and this rebuilds them there. A pod not
+//! yet relocated is relocated instead ([`crate::relocate`]); `rebuild`
+//! refuses one.
 
 use std::collections::HashSet;
 
@@ -30,6 +35,8 @@ use sqlx::PgPool;
 use crate::blocks::PodBlocks;
 use crate::head::{self, Current};
 use crate::ingest;
+use crate::layout;
+use crate::relocate::{self, RelocateError, Relocated};
 use crate::repo::{self, RepoError};
 use crate::state;
 
@@ -70,6 +77,10 @@ pub enum ResyncError {
     Db(DbError),
     Repo(RepoError),
     Store(StoreError),
+    /// `rebuild` on a pod not yet relocated to `/~/at/` (stage 4c, H10):
+    /// relocate it instead.
+    NotRelocated(String),
+    Relocate(RelocateError),
 }
 
 impl std::fmt::Display for ResyncError {
@@ -82,6 +93,10 @@ impl std::fmt::Display for ResyncError {
             ResyncError::Db(e) => write!(f, "database: {e}"),
             ResyncError::Repo(e) => write!(f, "{e}"),
             ResyncError::Store(e) => write!(f, "store: {e}"),
+            ResyncError::NotRelocated(username) => {
+                write!(f, "{username}'s pod has not been relocated to /~/at/ yet")
+            }
+            ResyncError::Relocate(e) => write!(f, "relocation: {e}"),
         }
     }
 }
@@ -140,7 +155,7 @@ fn not_a_record_key(key: &str) -> RepoRecord {
 ///    H1's put and H3's ACL rule, **not** the canonical layer — unless its
 ///    graph already decodes to the record.
 /// 2. A resource is removed only when all hold: it is a direct, non-container
-///    member of `{root}{nsid}/` for a valid NSID; its graph carries
+///    member of `{root}at/{nsid}/` for a valid NSID; its graph carries
 ///    `<resource> brolly:lexicon "{nsid}"`, the marker only a record write
 ///    into that collection puts there; and no record is at it. Never descends
 ///    into a subcontainer.
@@ -172,17 +187,20 @@ pub fn reconcile(pod: &Pod, root: &str, webid: &str, records: &[RepoRecord]) -> 
         }
     }
 
+    // The collections under /~/at/ (stage 4c, H0). 4b's root children are
+    // relocation's to clear, never resync's.
     let read = pod.read_store();
-    let containers = match read.members(root) {
+    let at = layout::at_container(root);
+    let containers = match read.members(&at) {
         Ok(containers) => containers,
         Err(e) => {
-            report.failed.push((root.to_string(), e.to_string()));
+            report.failed.push((at.clone(), e.to_string()));
             return report;
         }
     };
     for container in containers {
         let Some(nsid) = container
-            .strip_prefix(root)
+            .strip_prefix(at.as_str())
             .and_then(|rest| rest.strip_suffix('/'))
         else {
             continue;
@@ -295,6 +313,10 @@ pub(crate) fn is_record_resource(
 /// 4c, H4, H10). The pod work runs on a blocking thread, so a large pod
 /// doesn't hold a runtime worker.
 ///
+/// Catch-up happens at `/~/at/` only: a pod without the layout mark is
+/// refused ([`ResyncError::NotRelocated`]) and relocated instead, which
+/// ends at the current head too.
+///
 /// The caller holds the member lock (or the server is stopped), and `head`
 /// was read under it. Reconcile removes the record resources the given
 /// records don't hold, so a rebuild at a head older than the pod's would
@@ -308,6 +330,9 @@ pub async fn rebuild(
     base_domain: &str,
     head: &Current,
 ) -> Result<Report, ResyncError> {
+    if !stores.pod(user.id)?.read(|r| head::relocated(r))? {
+        return Err(ResyncError::NotRelocated(user.username.clone()));
+    }
     let root: Cid = head
         .root
         .parse()
@@ -327,10 +352,16 @@ pub async fn rebuild(
         })
 }
 
-/// Resync one member: their repo's records into their pod, at the current
-/// head (stage 4c, H10), never the mirror alone, so it can't move a pod
-/// head backwards. Refuses a member who is not active, whose pod already
-/// answers 404 (`server/src/pod.rs`).
+/// Resync one member (`brolly-admin atproto resync`). An unrelocated pod is
+/// relocated (stage 4c, H10: from Rollout 3, resync *is* a relocation),
+/// recording the cutover first if no server start has. A relocated one is
+/// rebuilt at `/~/at/` from the current head, never the mirror alone, so it
+/// can't move a pod head backwards. Refuses a member who is not active,
+/// whose pod already answers 404 (`server/src/pod.rs`); the pass relocates
+/// those.
+///
+/// No member lock: `brolly-admin` runs with the server stopped, so nothing
+/// else can write the pod (H10, *The lock*).
 pub async fn resync(
     pool: &PgPool,
     stores: &StoreManager,
@@ -344,8 +375,23 @@ pub async fn resync(
         .await
         .map_err(ResyncError::Db)?
         .ok_or_else(|| ResyncError::NoRepo(user.username.clone()))?;
-    // One snapshot, so the root and the rev are one commit's (plan note 9).
-    let pod_head = stores.pod(user.id)?.read(|r| head::read(r))?;
+    // One snapshot, so the root, the rev and the mark are one commit's (plan
+    // note 9).
+    let (pod_head, relocated) = stores
+        .pod(user.id)?
+        .read(|r| Ok((head::read(r)?, head::relocated(r)?)))?;
+    if !relocated {
+        let cutover = layout::cutover(pool, layout::now_ms())
+            .await
+            .map_err(ResyncError::Db)?;
+        match relocate::run(pool, stores, user, base_domain, cutover)
+            .await
+            .map_err(ResyncError::Relocate)?
+        {
+            Relocated::Done(moved) => return Ok(moved.report()),
+            Relocated::AlreadyMarked => {}
+        }
+    }
     let current = head::current(pod_head.as_ref(), &mirror);
     rebuild(pool, stores, user, base_domain, &current).await
 }
@@ -361,7 +407,9 @@ mod tests {
 
     fn pod() -> (tempfile::TempDir, std::sync::Arc<Pod>) {
         let dir = tempfile::tempdir().unwrap();
-        let manager = StoreManager::open(dir.path(), 4, 60).unwrap();
+        let manager = StoreManager::open(dir.path(), 4, 60)
+            .unwrap()
+            .with_reserved(std::sync::Arc::new(crate::layout::AtLayout));
         let pod = manager.pod(uuid::Uuid::new_v4()).unwrap();
         pod.write(|w| w.create_root(ROOT)).unwrap();
         (dir, pod)

@@ -50,6 +50,12 @@
 //!
 //! The caller holds the member lock until the relocation has finished (H10,
 //! *The lock*); `brolly-admin` runs with the server stopped instead.
+//!
+//! [`relocate_again`] (and [`run_again`], `brolly-admin atproto relocate
+//! --force`) runs steps 1–3 on a pod that already carries the mark: the
+//! repair for a pod marked wrongly, and the way a record skipped because
+//! its place under `/~/at/` held something else is placed once that place
+//! is cleared.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -143,6 +149,14 @@ impl Moved {
         self.carried += done.carried;
         self.kept.extend(done.kept);
     }
+}
+
+/// Whether a relocation stops at a pod already marked (every caller but
+/// one) or runs again on it (the operator's repair).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Once,
+    Again,
 }
 
 /// How a relocation ended.
@@ -339,6 +353,36 @@ pub fn relocate(
     head: &Current,
     cutover_ms: i64,
 ) -> Result<Relocated, RelocateError> {
+    relocate_in(Mode::Once, pod, root, webid, records, head, cutover_ms)
+}
+
+/// [`relocate`] whether or not the pod carries the mark: steps 1–3 again,
+/// then the pod head at `head` and the mark (kept if present). For an
+/// operator repairing a pod marked wrongly, or placing a record whose place
+/// was taken when the pod was relocated. Never [`Relocated::AlreadyMarked`].
+pub fn relocate_again(
+    pod: &Pod,
+    root: &str,
+    webid: &str,
+    records: &[RepoRecord],
+    head: &Current,
+    cutover_ms: i64,
+) -> Result<Moved, RelocateError> {
+    match relocate_in(Mode::Again, pod, root, webid, records, head, cutover_ms)? {
+        Relocated::Done(moved) => Ok(moved),
+        Relocated::AlreadyMarked => Ok(Moved::default()),
+    }
+}
+
+fn relocate_in(
+    mode: Mode,
+    pod: &Pod,
+    root: &str,
+    webid: &str,
+    records: &[RepoRecord],
+    head: &Current,
+    cutover_ms: i64,
+) -> Result<Relocated, RelocateError> {
     match pod.read(|r| r.storage_root())? {
         None => return Err(RelocateError::Store(StoreError::NoRoot)),
         Some(theirs) if theirs != root => {
@@ -353,7 +397,7 @@ pub fn relocate(
         return Err(RelocateError::Store(StoreError::NoGuard));
     }
     let (marked, pod_head) = pod.read(|r| Ok((head::relocated(r)?, head::read(r)?)))?;
-    if marked {
+    if marked && mode == Mode::Once {
         return Ok(Relocated::AlreadyMarked);
     }
     if let Some(ahead) = pod_head.filter(|p| p.rev.as_str() > head.rev.as_str()) {
@@ -393,7 +437,7 @@ pub fn relocate(
     }
     let mark = pod
         .write(|w| {
-            if head::relocated(&*w)? {
+            if mode == Mode::Once && head::relocated(&*w)? {
                 return Ok(Mark::Already);
             }
             if let Some(ahead) = head::read(&*w)?.filter(|p| p.rev.as_str() > head.rev.as_str()) {
@@ -877,7 +921,8 @@ pub(crate) fn rebased(quads: &[Quad], from: &str, to: &str, graph: &str) -> Vec<
 /// MST, [`relocate`] on a blocking thread, then record `relocated_at`. A pod
 /// already marked only records `relocated_at`, which finishes a crash
 /// between the mark and Postgres. No activity check: every pod is
-/// relocated.
+/// relocated. The outcome is logged, naming the member: what moved at
+/// info, a failure at error.
 ///
 /// The caller holds the member lock until this future **completes**, not
 /// merely while it is awaited: the pod work runs on in `spawn_blocking` if
@@ -885,6 +930,36 @@ pub(crate) fn rebased(quads: &[Quad], from: &str, to: &str, graph: &str) -> Vec<
 /// cancelled pass) must hand the lock to the work itself, as the recovery
 /// pass does with `finish_holding`.
 pub async fn run(
+    pool: &PgPool,
+    stores: &StoreManager,
+    user: &User,
+    base_domain: &str,
+    cutover_ms: i64,
+) -> Result<Relocated, RelocateError> {
+    let outcome = run_in(Mode::Once, pool, stores, user, base_domain, cutover_ms).await;
+    log(user, &outcome);
+    outcome
+}
+
+/// [`run`] with [`relocate_again`]: steps 1–3 whether or not the pod is
+/// marked, for `brolly-admin atproto relocate --force`. The same lock rule.
+pub async fn run_again(
+    pool: &PgPool,
+    stores: &StoreManager,
+    user: &User,
+    base_domain: &str,
+    cutover_ms: i64,
+) -> Result<Moved, RelocateError> {
+    let outcome = run_in(Mode::Again, pool, stores, user, base_domain, cutover_ms).await;
+    log(user, &outcome);
+    match outcome? {
+        Relocated::Done(moved) => Ok(moved),
+        Relocated::AlreadyMarked => Ok(Moved::default()),
+    }
+}
+
+async fn run_in(
+    mode: Mode,
     pool: &PgPool,
     stores: &StoreManager,
     user: &User,
@@ -899,7 +974,7 @@ pub async fn run(
     // One snapshot, so the root, the rev and the mark are one commit's (plan
     // note 9).
     let (pod_head, marked) = pod.read(|r| Ok((head::read(r)?, head::relocated(r)?)))?;
-    if marked {
+    if marked && mode == Mode::Once {
         record_relocated(pool, user.id).await?;
         return Ok(Relocated::AlreadyMarked);
     }
@@ -913,12 +988,45 @@ pub async fn run(
     let storage = routing::storage_root(&user.username, base_domain);
     let owner = webid::webid(&user.username, base_domain);
     let relocated = tokio::task::spawn_blocking(move || {
-        relocate(&pod, &storage, &owner, &records, &current, cutover_ms)
+        relocate_in(mode, &pod, &storage, &owner, &records, &current, cutover_ms)
     })
     .await
     .map_err(|e| RelocateError::Task(e.to_string()))??;
     record_relocated(pool, user.id).await?;
     Ok(relocated)
+}
+
+/// A relocation's outcome in the log, naming the member: what moved (and
+/// what was kept or skipped, with up to [`NAMED`] of them) at info, a pod
+/// already marked at debug, a failure at error.
+fn log(user: &User, outcome: &Result<Relocated, RelocateError>) {
+    match outcome {
+        Ok(Relocated::Done(moved)) => tracing::info!(
+            user = %user.id,
+            username = %user.username,
+            written = moved.written,
+            unchanged = moved.unchanged,
+            removed = moved.removed,
+            cleared = moved.cleared,
+            carried = moved.carried,
+            kept = moved.kept.len(),
+            skipped = moved.skipped.len(),
+            chunks = moved.chunks,
+            named = ?moved.report().named,
+            "a pod was relocated to /~/at/"
+        ),
+        Ok(Relocated::AlreadyMarked) => tracing::debug!(
+            user = %user.id,
+            username = %user.username,
+            "the pod was already relocated; relocated_at recorded"
+        ),
+        Err(e) => tracing::error!(
+            user = %user.id,
+            username = %user.username,
+            error = %e,
+            "a relocation to /~/at/ stopped before its mark; a later run starts over"
+        ),
+    }
 }
 
 /// `relocation_attempted_at`, on every attempt, first (H10 step 4).

@@ -55,7 +55,7 @@ async fn harness_sized(max_upload_bytes: usize, pod_quota_bytes: u64) -> Harness
     let db = brolly_test_support::postgres().await;
     db::MIGRATOR.run(&db.pool).await.expect("migrations");
     let dir = tempfile::tempdir().unwrap();
-    let stores = std::sync::Arc::new(brolly_store::StoreManager::open(dir.path(), 8, 60).unwrap());
+    let stores = std::sync::Arc::new(brolly_server::open_stores(dir.path(), 8, 60).unwrap());
     let router = app(
         AppState {
             pool: db.pool.clone(),
@@ -73,6 +73,7 @@ async fn harness_sized(max_upload_bytes: usize, pod_quota_bytes: u64) -> Harness
             max_upload_bytes,
             pod_quota_bytes,
             member_locks: Default::default(),
+            layout_cutover_ms: 0,
             stores: std::sync::Arc::clone(&stores),
             provider_key: std::sync::Arc::new(
                 brolly_solid::oidc::store::load_or_create_key(&db.pool)

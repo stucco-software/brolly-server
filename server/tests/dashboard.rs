@@ -40,7 +40,7 @@ async fn harness() -> Harness {
     let db = brolly_test_support::postgres().await;
     db::MIGRATOR.run(&db.pool).await.expect("migrations");
     let dir = tempfile::tempdir().unwrap();
-    let stores = std::sync::Arc::new(StoreManager::open(dir.path(), 4, 60).unwrap());
+    let stores = std::sync::Arc::new(brolly_server::open_stores(dir.path(), 4, 60).unwrap());
 
     let user = db::create_user(&db.pool, "alice", None, PASSWORD, "member")
         .await
@@ -65,6 +65,7 @@ async fn harness() -> Harness {
             max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
             pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
             member_locks: Default::default(),
+            layout_cutover_ms: 0,
             stores: std::sync::Arc::clone(&stores),
             provider_key: std::sync::Arc::new(
                 brolly_solid::oidc::store::load_or_create_key(&db.pool)
@@ -281,15 +282,15 @@ async fn the_developers_page_lists_the_members_connection_details() {
         "did:plc:abc123".to_string(),
         format!("@alice@{BASE}"),
         format!("https://alice.{BASE}/actor"),
-        format!("{ROOT}app.bsky.feed.post/"),
+        format!("{ROOT}at/app.bsky.feed.post/"),
     ] {
         assert!(reply.body.contains(&value), "missing {value}");
     }
-    assert!(
-        reply.body.contains("does not reach Bluesky"),
-        "the records row says what a Solid edit does"
-    );
-    for says in ["inherits its public read", "beside the folder"] {
+    for says in [
+        "/~/at/{collection}/{rkey}",
+        "change only through ATProto",
+        "The rest of your pod is your own",
+    ] {
         assert!(reply.body.contains(says), "the records row says: {says}");
     }
     assert!(reply.body.contains("aria-current=\"page\""));

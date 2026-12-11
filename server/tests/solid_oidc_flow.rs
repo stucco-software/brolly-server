@@ -80,9 +80,8 @@ async fn harness_with_webids(
         max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
         member_locks: Default::default(),
-        stores: std::sync::Arc::new(
-            brolly_store::StoreManager::open(dir.path(), 4, 60).expect("stores"),
-        ),
+        layout_cutover_ms: 0,
+        stores: std::sync::Arc::new(brolly_server::open_stores(dir.path(), 4, 60).expect("stores")),
         provider_key: std::sync::Arc::new(key),
         instance_actor: std::sync::Arc::new(
             brolly_identity::instance::load_or_create(&db.pool, brolly_activitypub::keys::generate)
@@ -1006,9 +1005,8 @@ async fn our_own_profile_is_not_a_client_id_document() {
         max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
         member_locks: Default::default(),
-        stores: std::sync::Arc::new(
-            brolly_store::StoreManager::open(dir.path(), 4, 60).expect("stores"),
-        ),
+        layout_cutover_ms: 0,
+        stores: std::sync::Arc::new(brolly_server::open_stores(dir.path(), 4, 60).expect("stores")),
         provider_key: std::sync::Arc::new(key),
         instance_actor: std::sync::Arc::new(
             brolly_identity::instance::load_or_create(&db.pool, brolly_activitypub::keys::generate)

@@ -40,7 +40,7 @@ async fn harness() -> Harness {
     let db = brolly_test_support::postgres().await;
     db::MIGRATOR.run(&db.pool).await.expect("migrations");
     let dir = tempfile::tempdir().unwrap();
-    let stores = std::sync::Arc::new(StoreManager::open(dir.path(), 8, 60).unwrap());
+    let stores = std::sync::Arc::new(brolly_server::open_stores(dir.path(), 8, 60).unwrap());
 
     let mut ids = std::collections::HashMap::new();
     for name in ["alice", "bob", "mallory"] {
@@ -70,6 +70,7 @@ async fn harness() -> Harness {
         max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
         member_locks: Default::default(),
+        layout_cutover_ms: 0,
         stores: std::sync::Arc::clone(&stores),
         provider_key: std::sync::Arc::new(
             brolly_solid::oidc::store::load_or_create_key(&db.pool)

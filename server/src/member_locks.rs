@@ -35,6 +35,17 @@ impl MemberLocks {
         };
         lock.lock_owned().await
     }
+
+    /// `member`'s lock if nobody holds it now, else `None`: for work that
+    /// can wait for a later turn rather than queue behind a write (the
+    /// recovery pass's relocations, stage 4c, H10).
+    pub fn try_lock(&self, member: Uuid) -> Option<OwnedMutexGuard<()>> {
+        let lock = {
+            let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(locks.entry(member).or_default())
+        };
+        lock.try_lock_owned().ok()
+    }
 }
 
 /// Run `work` to the end in its own task, holding `serial` until it is done,
@@ -106,6 +117,23 @@ mod tests {
                 .is_ok(),
             "then the member writes again"
         );
+    }
+
+    #[tokio::test]
+    async fn try_lock_takes_a_free_lock_and_never_waits_for_a_held_one() {
+        let locks = MemberLocks::default();
+        let (alice, bob) = (Uuid::new_v4(), Uuid::new_v4());
+        let held = locks.lock(alice).await;
+        assert!(locks.try_lock(alice).is_none(), "held: not taken");
+        let bobs = locks.try_lock(bob).expect("free: taken");
+        assert!(
+            tokio::time::timeout(BRIEFLY, locks.lock(bob))
+                .await
+                .is_err(),
+            "and held like any other"
+        );
+        drop((held, bobs));
+        assert!(locks.try_lock(alice).is_some(), "released: taken");
     }
 
     #[tokio::test]

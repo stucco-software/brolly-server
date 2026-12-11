@@ -12,6 +12,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use brolly_atproto::record::Validate;
+use brolly_atproto::repo::PlannedWrite;
 use brolly_domain::syntax::{self, ReadFormat};
 use brolly_identity::db;
 use brolly_server::recovery::{self, PassReport};
@@ -53,10 +55,32 @@ async fn harness() -> Harness {
 
 /// The harness with an AppView configured (stage 3, D).
 async fn harness_with(appview: Option<std::sync::Arc<brolly_server::appview::AppView>>) -> Harness {
+    harness_built(appview, None).await
+}
+
+/// A harness whose instance moved records under `/~/at/` at `cutover_ms`
+/// (stage 4c, H10), for relocation tests that put old copies either side of
+/// it.
+async fn harness_with_cutover(cutover_ms: i64) -> Harness {
+    harness_built(None, Some(cutover_ms)).await
+}
+
+async fn harness_built(
+    appview: Option<std::sync::Arc<brolly_server::appview::AppView>>,
+    cutover_ms: Option<i64>,
+) -> Harness {
     let db = brolly_test_support::postgres().await;
     db::MIGRATOR.run(&db.pool).await.expect("migrations");
     let dir = tempfile::tempdir().unwrap();
-    let stores = std::sync::Arc::new(brolly_store::StoreManager::open(dir.path(), 8, 60).unwrap());
+    // The guard installed, as `main` installs it (stage 4c, H0).
+    let stores = std::sync::Arc::new(brolly_server::open_stores(dir.path(), 8, 60).unwrap());
+    // The cutover recorded, as `main` records it before serving (H10).
+    let layout_cutover_ms = brolly_atproto::layout::cutover(
+        &db.pool,
+        cutover_ms.unwrap_or_else(brolly_atproto::layout::now_ms),
+    )
+    .await
+    .unwrap();
     // The channel and the listener, composed exactly as `main` composes them
     // (1, G): the writers' sends are the fast path, the listener is what makes
     // delivery correct, and a harness that omits either is testing a topology
@@ -88,6 +112,7 @@ async fn harness_with(appview: Option<std::sync::Arc<brolly_server::appview::App
         max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
         member_locks: Default::default(),
+        layout_cutover_ms,
         stores: std::sync::Arc::clone(&stores),
         provider_key: std::sync::Arc::new(
             brolly_solid::oidc::store::load_or_create_key(&db.pool)
@@ -240,7 +265,19 @@ async fn commits(pool: &sqlx::PgPool) -> Vec<brolly_atproto::firehose::CommitEve
         .collect()
 }
 
+/// A member with a pod, a repo, a signing key and a session, their pod laid
+/// out as genesis lays it out (stage 4c, H10).
 async fn a_member(h: &Harness, username: &str) -> (uuid::Uuid, String) {
+    a_member_in(h, username, true).await
+}
+
+/// A member whose pod is in 4b's layout: no `/~/at/`, no layout mark,
+/// `relocated_at` unset. Every pod deployed before Rollout 3.
+async fn an_unrelocated_member(h: &Harness, username: &str) -> (uuid::Uuid, String) {
+    a_member_in(h, username, false).await
+}
+
+async fn a_member_in(h: &Harness, username: &str, relocated: bool) -> (uuid::Uuid, String) {
     let user = db::create_user(
         &h.db.pool,
         username,
@@ -278,6 +315,20 @@ async fn a_member(h: &Harness, username: &str) -> (uuid::Uuid, String) {
     // (stage 4c, H1).
     pod.write(|w| brolly_atproto::head::write(w, &root.to_string(), &genesis_rev))
         .unwrap();
+    if relocated {
+        // And the layout, as genesis lays a new pod out from Rollout 3
+        // (stage 4c, H10): /~/at/ and its ACL, the mark, relocated_at.
+        let storage = brolly_identity::routing::storage_root(username, BASE);
+        let owner = brolly_identity::webid::webid(username, BASE);
+        pod.write(|w| {
+            brolly_atproto::layout::ensure_namespace(w, &storage, &owner)?;
+            brolly_atproto::head::mark_relocated(w)
+        })
+        .unwrap();
+        brolly_atproto::relocate::record_relocated(&h.db.pool, user.id)
+            .await
+            .unwrap();
+    }
 
     let session = db::create_session(&h.db.pool, user.id, time::Duration::hours(1), None)
         .await
@@ -1258,7 +1309,7 @@ fn resource(collection: &str, rkey: &str) -> String {
 
 /// That resource's path on alice's host.
 fn path_of(collection: &str, rkey: &str) -> String {
-    format!("/~/{collection}/{rkey}")
+    format!("/~/at/{collection}/{rkey}")
 }
 
 /// `createRecord` as alice, asserting it landed.
@@ -3385,13 +3436,17 @@ async fn allow_inserts_into(h: &Harness, table: &str) {
         .unwrap();
 }
 
-/// The pod head gone, as on a pod that predates it or whose old-path copy
-/// failed (stage 4c, H1).
+/// The pod head gone, as an old-path copy that failed leaves it, on a pod
+/// already relocated (stage 4c, H1, H10): the layout mark stays, so the next
+/// write doesn't relocate first, and catch-up happens at `/~/at/`.
 fn lose_the_pod_head(h: &Harness, user: uuid::Uuid) {
     h.stores
         .pod(user)
         .unwrap()
-        .write(|w| w.replace_graph(brolly_atproto::head::GRAPH, &[]))
+        .write(|w| {
+            w.replace_graph(brolly_atproto::head::GRAPH, &[])?;
+            brolly_atproto::head::mark_relocated(w)
+        })
         .unwrap();
 }
 
@@ -4141,12 +4196,16 @@ async fn a_member_without_a_pod(
     brolly_atproto::state::create(&h.db.pool, id, "bafyreinotread", &head)
         .await
         .unwrap();
-    sqlx::query("UPDATE atproto_repos SET announced_rev = $2 WHERE user_id = $1")
-        .bind(id)
-        .bind(tid(announced))
-        .execute(&h.db.pool)
-        .await
-        .unwrap();
+    // relocated_at set too, so the pass's relocation half (stage 4c, H10)
+    // leaves them to the dirty half these tests are about.
+    sqlx::query(
+        "UPDATE atproto_repos SET announced_rev = $2, relocated_at = now() WHERE user_id = $1",
+    )
+    .bind(id)
+    .bind(tid(announced))
+    .execute(&h.db.pool)
+    .await
+    .unwrap();
     std::fs::write(
         h._dir.path().join("users").join(id.to_string()),
         b"not a pod",
@@ -7510,7 +7569,7 @@ async fn a_post_is_a_public_resource_in_a_public_collection() {
     let listing = pod_request(
         &h,
         "GET",
-        "/~/app.bsky.feed.post/",
+        "/~/at/app.bsky.feed.post/",
         None,
         &[("accept", "text/turtle")],
         None,
@@ -7530,8 +7589,8 @@ async fn a_post_is_a_public_resource_in_a_public_collection() {
     for (method, target, body) in [
         ("PUT", path.as_str(), doc),
         ("DELETE", path.as_str(), None),
-        ("POST", "/~/app.bsky.feed.post/", doc),
-        ("PUT", "/~/app.bsky.feed.post/.acl", doc),
+        ("POST", "/~/at/app.bsky.feed.post/", doc),
+        ("PUT", "/~/at/app.bsky.feed.post/.acl", doc),
     ] {
         let r = pod_request(&h, method, target, None, &[], body).await;
         assert_eq!(
@@ -7575,7 +7634,7 @@ async fn put_record_over_an_existing_rkey_replaces_the_resource() {
 #[tokio::test]
 async fn deleting_a_record_deletes_its_resource() {
     let h = harness().await;
-    let (_, cookie) = a_member(&h, "alice").await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
     for n in 1..=3 {
         create(&h, &cookie, "app.bsky.feed.post", &tid(n), post("doomed")).await;
     }
@@ -7614,7 +7673,8 @@ async fn deleting_a_record_deletes_its_resource() {
     .await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
 
-    // Already deleted over Solid: the repo delete still succeeds (H2).
+    // A Solid DELETE of a record is refused (stage 4c, H0): the record
+    // stays until the repo deletes it.
     let r = pod_request(
         &h,
         "DELETE",
@@ -7624,7 +7684,10 @@ async fn deleting_a_record_deletes_its_resource() {
         None,
     )
     .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    // Already gone from the pod (a lost copy): the repo delete still
+    // succeeds (H2).
+    lose_a_record(&h, user_id, "app.bsky.feed.post", &tid(3));
     let r = post_json(
         &h,
         "/xrpc/com.atproto.repo.deleteRecord",
@@ -7638,7 +7701,7 @@ async fn deleting_a_record_deletes_its_resource() {
     let container = pod_request(
         &h,
         "GET",
-        "/~/app.bsky.feed.post/",
+        "/~/at/app.bsky.feed.post/",
         Some(&cookie),
         &[],
         None,
@@ -7651,21 +7714,22 @@ async fn deleting_a_record_deletes_its_resource() {
 async fn a_container_the_member_made_first_keeps_their_acl() {
     let h = harness().await;
     let (_, cookie) = a_member(&h, "alice").await;
-    let doc = Some(("text/turtle", "<> <https://example.org/p> \"mine\" ."));
+    // The member makes the collection itself, the one thing they may make
+    // there (stage 4c, H0).
     let r = pod_request(
         &h,
         "PUT",
-        "/~/com.example.thing/mine",
+        "/~/at/com.example.thing/",
         Some(&cookie),
         &[],
-        doc,
+        Some(("text/turtle", "")),
     )
     .await;
     assert!(r.status.is_success(), "{}", r.text());
     let r = pod_request(
         &h,
         "PUT",
-        "/~/com.example.thing/.acl",
+        "/~/at/com.example.thing/.acl",
         Some(&cookie),
         &[],
         Some(("text/turtle", OWNER_ONLY_ACL)),
@@ -7698,7 +7762,7 @@ async fn a_container_the_member_made_first_keeps_their_acl() {
     let acl = pod_request(
         &h,
         "GET",
-        "/~/com.example.thing/.acl",
+        "/~/at/com.example.thing/.acl",
         Some(&cookie),
         &[],
         None,
@@ -7716,7 +7780,7 @@ async fn an_acl_the_member_made_before_the_container_is_kept() {
     let r = pod_request(
         &h,
         "PUT",
-        "/~/com.example.thing/.acl",
+        "/~/at/com.example.thing/.acl",
         Some(&cookie),
         &[],
         Some(("text/turtle", OWNER_ONLY_ACL)),
@@ -7727,7 +7791,7 @@ async fn an_acl_the_member_made_before_the_container_is_kept() {
     let before = pod_request(
         &h,
         "GET",
-        "/~/com.example.thing/.acl",
+        "/~/at/com.example.thing/.acl",
         Some(&cookie),
         &[],
         None,
@@ -7760,7 +7824,7 @@ async fn an_acl_the_member_made_before_the_container_is_kept() {
     let after = pod_request(
         &h,
         "GET",
-        "/~/com.example.thing/.acl",
+        "/~/at/com.example.thing/.acl",
         Some(&cookie),
         &[],
         None,
@@ -7795,7 +7859,7 @@ async fn a_members_edit_to_brollys_acl_survives_the_next_write() {
     let r = pod_request(
         &h,
         "PUT",
-        "/~/app.bsky.feed.post/.acl",
+        "/~/at/app.bsky.feed.post/.acl",
         Some(&cookie),
         &[],
         Some(("text/turtle", OWNER_ONLY_ACL)),
@@ -7850,7 +7914,7 @@ async fn an_emptied_and_deleted_collection_comes_back_public() {
     let r = pod_request(
         &h,
         "DELETE",
-        "/~/com.example.gone/",
+        "/~/at/com.example.gone/",
         Some(&cookie),
         &[],
         None,
@@ -7898,7 +7962,7 @@ async fn an_rkey_with_a_colon_and_a_tilde_is_one_resource_however_it_is_spelled(
     let raw = pod_request(
         &h,
         "GET",
-        "/~/com.example.thing/a:b~c",
+        "/~/at/com.example.thing/a:b~c",
         None,
         &[("accept", "text/turtle")],
         None,
@@ -7907,7 +7971,7 @@ async fn an_rkey_with_a_colon_and_a_tilde_is_one_resource_however_it_is_spelled(
     let encoded = pod_request(
         &h,
         "GET",
-        "/~/com.example.thing/a%3Ab%7Ec",
+        "/~/at/com.example.thing/a%3Ab%7Ec",
         None,
         &[("accept", "text/turtle")],
         None,
@@ -7917,7 +7981,7 @@ async fn an_rkey_with_a_colon_and_a_tilde_is_one_resource_however_it_is_spelled(
     assert_eq!(encoded.status, StatusCode::OK, "{}", encoded.text());
     assert_eq!(raw.body, encoded.body);
     assert_eq!(
-        served_record(&h, "/~/com.example.thing/a:b~c").await,
+        served_record(&h, "/~/at/com.example.thing/a:b~c").await,
         record_value(&h, "com.example.thing", "a:b~c").await
     );
 }
@@ -7938,7 +8002,7 @@ async fn a_collection_named_like_an_auxiliary_suffix_is_an_ordinary_container() 
     let listing = pod_request(
         &h,
         "GET",
-        "/~/com.example.meta/",
+        "/~/at/com.example.meta/",
         None,
         &[("accept", "text/turtle")],
         None,
@@ -8076,6 +8140,19 @@ async fn no_graph_is_named_at_after_xrpc_writes() {
 
 // --- stage 4b, H7: resync ---------------------------------------------------
 
+/// A record's resource gone from the pod, as a lost pod copy leaves it. A
+/// Solid DELETE can't do this any more (stage 4c, H0).
+fn lose_a_record(h: &Harness, user_id: uuid::Uuid, collection: &str, rkey: &str) {
+    let pod = h.stores.pod(user_id).unwrap();
+    let root = brolly_identity::routing::storage_root("alice", BASE);
+    assert!(
+        brolly_atproto::ingest::in_one_write(&pod, |w| {
+            brolly_atproto::ingest::remove_resource(w, &root, &resource(collection, rkey))
+        })
+        .unwrap()
+    );
+}
+
 /// Resync alice, as `brolly-admin atproto resync alice` does.
 async fn resync_alice(h: &Harness) -> brolly_atproto::resync::Report {
     let user = db::find_by_username(&h.db.pool, "alice")
@@ -8138,14 +8215,13 @@ async fn post_etags(h: &Harness, n: u64) -> Vec<Option<String>> {
 }
 
 #[tokio::test]
-async fn a_resync_restores_a_record_resource_deleted_over_solid_and_a_second_changes_nothing() {
+async fn a_resync_restores_a_lost_record_resource_and_a_second_changes_nothing() {
     let h = harness().await;
-    let (_, cookie) = a_member(&h, "alice").await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
     create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("one")).await;
     create(&h, &cookie, "app.bsky.feed.post", &tid(2), post("two")).await;
     let path = path_of("app.bsky.feed.post", &tid(1));
-    let r = pod_request(&h, "DELETE", &path, Some(&cookie), &[], None).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    lose_a_record(&h, user_id, "app.bsky.feed.post", &tid(1));
 
     let first = resync_alice(&h).await;
     assert_eq!(
@@ -8226,10 +8302,11 @@ async fn a_resync_removes_a_record_resource_the_repo_no_longer_holds() {
 }
 
 #[tokio::test]
-async fn a_resync_never_touches_a_members_own_files_in_an_nsid_folder() {
-    // Only a direct member carrying *this* collection's faithful marker is a
-    // record resource; a plain file, a subfolder, and a faithful resource of
-    // another lexicon are the member's.
+async fn a_resync_never_touches_a_members_own_files_or_another_lexicons_record() {
+    // Only a member of a collection under /~/at/ carrying *this*
+    // collection's faithful marker is a record resource. A faithful resource
+    // of another lexicon is not, and nothing outside /~/at/ is, NSID-named
+    // folders included (stage 4c, H0).
     let h = harness().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     let doc = Some(("text/turtle", "<> <https://example.org/p> \"mine\" ."));
@@ -8251,7 +8328,7 @@ async fn a_resync_never_touches_a_members_own_files_in_an_nsid_folder() {
     for path in [
         "/~/com.example.notes/mine",
         "/~/com.example.notes/sub/deep",
-        "/~/com.example.notes/foreign",
+        "/~/at/com.example.notes/foreign",
     ] {
         let r = pod_request(&h, "GET", path, Some(&cookie), &[], None).await;
         assert_eq!(r.status, StatusCode::OK, "{path}");
@@ -8285,16 +8362,7 @@ async fn a_resync_leaves_the_webid_name_as_the_member_last_set_it() {
         )
     })
     .unwrap();
-    let r = pod_request(
-        &h,
-        "DELETE",
-        "/~/app.bsky.actor.profile/self",
-        Some(&cookie),
-        &[],
-        None,
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    lose_a_record(&h, user_id, "app.bsky.actor.profile", "self");
 
     let report = resync_alice(&h).await;
     assert_eq!(report.written, 1, "{report:?}");
@@ -8367,7 +8435,7 @@ async fn the_admin_cli_resyncs_a_member_and_all_of_them() {
     let dir = tempfile::tempdir().unwrap();
     let rkey = tid(1);
     let user_id = {
-        let stores = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+        let stores = brolly_server::open_stores(dir.path(), 4, 60).unwrap();
         let user = db::create_user(&h.db.pool, "alice", None, "correct-horse-battery", "member")
             .await
             .unwrap();
@@ -8434,12 +8502,110 @@ async fn the_admin_cli_resyncs_a_member_and_all_of_them() {
         assert!(!ok && stderr.contains(says), "{args:?}: {stderr}");
     }
 
-    let stores = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+    let stores = brolly_server::open_stores(dir.path(), 4, 60).unwrap();
     let stored = brolly_atproto::ingest::read(
         &stores.pod(user_id).unwrap().read_store(),
         &resource("app.bsky.feed.post", &rkey),
     );
     assert_eq!(stored.unwrap()["text"], "from the repo");
+}
+
+#[tokio::test]
+async fn the_admin_cli_relocates_a_wrongly_marked_pod_again_only_when_forced() {
+    // Stage 4c, H10: a pod carrying the layout mark with its record still at
+    // 4b's place. Nothing relocates a marked pod but `relocate --force`.
+    let h = harness_with_cutover(brolly_atproto::layout::now_ms() + 600_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let rkey = tid(1);
+    let old = format!(
+        "{}{POST}/{rkey}",
+        brolly_identity::routing::storage_root("alice", BASE)
+    );
+    let user_id = {
+        let stores = brolly_server::open_stores(dir.path(), 4, 60).unwrap();
+        let user = db::create_user(&h.db.pool, "alice", None, "correct-horse-battery", "member")
+            .await
+            .unwrap();
+        let pod = stores.pod(user.id).unwrap();
+        brolly_server::provision::pod(&pod, "alice", BASE).unwrap();
+        let (private, public) = brolly_atproto::keys::generate_pair().unwrap();
+        db::store_key(
+            &h.db.pool,
+            user.id,
+            brolly_atproto::keys::ATPROTO_SIGNING,
+            &private,
+            &public,
+        )
+        .await
+        .unwrap();
+        let key = brolly_atproto::keys::SigningKey::from_bytes(&private).unwrap();
+        let blocks =
+            || brolly_atproto::blocks::PodBlocks::new(stores.repo_blocks(user.id).unwrap());
+        let (genesis, rev) =
+            brolly_atproto::repo::create(blocks(), &format!("did:web:alice.{BASE}"), &key)
+                .await
+                .unwrap();
+        let record = post("at the old place");
+        let write = PlannedWrite::create(POST, Some(&rkey), &record, Validate::Optimistic).unwrap();
+        let applied = brolly_atproto::repo::apply(blocks(), genesis, &key, vec![write], &rev)
+            .await
+            .unwrap();
+        brolly_atproto::state::create(
+            &h.db.pool,
+            user.id,
+            &applied.commit.to_string(),
+            &applied.rev,
+        )
+        .await
+        .unwrap();
+        let quads = brolly_atproto::ingest::record_quads(&record, &old).unwrap();
+        pod.write(|w| {
+            w.put(&old, brolly_store::Content::Rdf(&quads))?;
+            // Marked, wrongly: the record never moved.
+            brolly_atproto::head::mark_relocated(w)
+        })
+        .unwrap();
+        user.id
+    }; // closed: the CLI must be the only process holding the stores
+
+    let (ok, _, stderr) = run_admin(&h, dir.path(), &["atproto", "relocate", "alice"]).await;
+    assert!(!ok && stderr.contains("--force"), "{stderr}");
+    let (ok, _, stderr) = run_admin(
+        &h,
+        dir.path(),
+        &["atproto", "relocate", "nobody", "--force"],
+    )
+    .await;
+    assert!(!ok && stderr.contains("no such member: nobody"), "{stderr}");
+
+    let (ok, stdout, stderr) =
+        run_admin(&h, dir.path(), &["atproto", "relocate", "alice", "--force"]).await;
+    assert!(ok, "relocate alice --force failed: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "alice\t1 written\t0 unchanged\t2 removed",
+        "the record, then its old copy and container"
+    );
+
+    let stores = brolly_server::open_stores(dir.path(), 4, 60).unwrap();
+    let pod = stores.pod(user_id).unwrap();
+    let read = pod.read_store();
+    assert_eq!(
+        brolly_atproto::ingest::read(&read, &resource(POST, &rkey)).unwrap()["text"],
+        "at the old place"
+    );
+    assert!(read.meta(&old).unwrap().is_none());
+    assert!(brolly_atproto::head::relocated(&read).unwrap());
+    assert_eq!(
+        pod_head_in(&pod).map(|head| head.rev),
+        Some(mirror(&h, user_id).await.rev)
+    );
+    assert!(relocated_at_is_set(&h, user_id).await);
+}
+
+/// A pod's head, in one snapshot.
+fn pod_head_in(pod: &brolly_store::resources::Pod) -> Option<brolly_atproto::head::PodHead> {
+    pod.read(|r| brolly_atproto::head::read(r)).unwrap()
 }
 
 // --- stage 4b, H4: the JSON form ---------------------------------------------
@@ -8555,7 +8721,7 @@ async fn json_on_what_has_no_json_form_answers_as_before() {
     assert!(r.status.is_success(), "{}", r.text());
     for (path, as_owner) in [
         ("/~/doc", true),
-        ("/~/app.bsky.feed.post/", false),
+        ("/~/at/app.bsky.feed.post/", false),
         ("/profile", false),
         ("/.well-known/solid", false),
     ] {
@@ -8796,7 +8962,11 @@ async fn an_unreadable_pod_head_falls_back_to_the_mirror_for_readers_and_refuses
     h.stores
         .pod(user_id)
         .unwrap()
-        .write(|w| w.replace_graph(brolly_atproto::head::GRAPH, &[root_only]))
+        .write(|w| {
+            w.replace_graph(brolly_atproto::head::GRAPH, &[root_only])?;
+            // Relocated (stage 4c, H10), so the write doesn't relocate first.
+            brolly_atproto::head::mark_relocated(w)
+        })
         .unwrap();
     assert!(
         h.stores
@@ -8848,8 +9018,8 @@ async fn an_unreadable_pod_head_falls_back_to_the_mirror_for_readers_and_refuses
     assert_eq!(r.json()["rev"], behind.rev.as_str());
 }
 
-/// The pod head names exactly the mirror's commit, and carries no layout
-/// mark (stage 4c, Rollout 1: none is written before Rollout 3).
+/// The pod head names exactly the mirror's commit, and carries the layout
+/// mark (stage 4c, Rollout 3: genesis and relocation write it).
 async fn assert_pod_head_at_the_mirror(h: &Harness, user_id: uuid::Uuid, after: &str) {
     let mirror = mirror(h, user_id).await;
     let head = pod_head(h, user_id).unwrap_or_else(|| panic!("{after}: no pod head"));
@@ -8858,7 +9028,10 @@ async fn assert_pod_head_at_the_mirror(h: &Harness, user_id: uuid::Uuid, after: 
         (mirror.root_cid.as_str(), mirror.rev.as_str()),
         "{after}"
     );
-    assert!(!head.relocated, "{after}: no layout mark before Rollout 3");
+    assert!(
+        head.relocated,
+        "{after}: genesis and relocation lay the pod out (Rollout 3)"
+    );
 }
 
 #[tokio::test]
@@ -8928,8 +9101,7 @@ async fn a_pod_head_not_at_the_commits_base_stays_put_and_the_records_still_land
     let pod = h.stores.pod(user_id).unwrap();
 
     // Absent.
-    pod.write(|w| w.clear_graph(brolly_atproto::head::GRAPH))
-        .unwrap();
+    lose_the_pod_head(&h, user_id);
     create(&h, &cookie, POST, FIVE[0], post("no head")).await;
     assert_eq!(
         brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, FIVE[0])).unwrap()["text"],
@@ -8969,4 +9141,714 @@ async fn a_new_member_starts_with_a_pod_head_at_genesis() {
         .unwrap()
         .unwrap();
     assert_pod_head_at_the_mirror(&h, user.id, "registration").await;
+}
+
+// --- stage 4c, H0 and H10: /~/at/, the guard, relocation -----------------------
+
+/// Whether the mirror row says the pod is relocated (stage 4c, H10).
+async fn relocated_at_is_set(h: &Harness, user_id: uuid::Uuid) -> bool {
+    let (set,): (bool,) =
+        sqlx::query_as("SELECT relocated_at IS NOT NULL FROM atproto_repos WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&h.db.pool)
+            .await
+            .unwrap();
+    set
+}
+
+/// Commit `writes` to the repo and the mirror only: the pod never hears of
+/// them, as a lost pod copy leaves things. A test that wants 4b's copies
+/// puts them itself ([`an_old_copy`]).
+async fn a_commit_the_pod_never_saw(h: &Harness, user_id: uuid::Uuid, writes: Vec<PlannedWrite>) {
+    let head = mirror(h, user_id).await;
+    let (private, _) = db::load_key(&h.db.pool, user_id, brolly_atproto::keys::ATPROTO_SIGNING)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = brolly_atproto::keys::SigningKey::from_bytes(&private).unwrap();
+    let blocks = brolly_atproto::blocks::PodBlocks::new(h.stores.repo_blocks(user_id).unwrap());
+    let applied = brolly_atproto::repo::apply(
+        blocks,
+        head.root_cid.parse().unwrap(),
+        &key,
+        writes,
+        &head.rev,
+    )
+    .await
+    .unwrap();
+    brolly_atproto::state::advance(
+        &h.db.pool,
+        user_id,
+        &head.root_cid,
+        &applied.commit.to_string(),
+        &applied.rev,
+    )
+    .await
+    .unwrap();
+}
+
+fn creates(records: &[(String, serde_json::Value)]) -> Vec<PlannedWrite> {
+    records
+        .iter()
+        .map(|(rkey, value)| {
+            PlannedWrite::create(POST, Some(rkey), value, Validate::Optimistic).unwrap()
+        })
+        .collect()
+}
+
+/// `record` at 4b's location, as the old path's pod copy put it there.
+fn an_old_copy(h: &Harness, user_id: uuid::Uuid, rkey: &str, record: &serde_json::Value) {
+    let old = format!(
+        "{}{POST}/{rkey}",
+        brolly_identity::routing::storage_root("alice", BASE)
+    );
+    let quads = brolly_atproto::ingest::record_quads(record, &old).unwrap();
+    h.stores
+        .pod(user_id)
+        .unwrap()
+        .write(|w| w.put(&old, brolly_store::Content::Rdf(&quads)).map(|_| ()))
+        .unwrap();
+}
+
+/// 4b's path for a post.
+fn old_path(rkey: &str) -> String {
+    format!("/~/{POST}/{rkey}")
+}
+
+#[tokio::test]
+async fn a_website_folder_round_trips_as_an_ordinary_document() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let page = "<!doctype html><title>hi</title>";
+    let r = pod_request(
+        &h,
+        "PUT",
+        "/~/www.example.com/index.html",
+        Some(&cookie),
+        &[],
+        Some(("text/html", page)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let r = pod_request(
+        &h,
+        "GET",
+        "/~/www.example.com/index.html",
+        Some(&cookie),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.text(), page);
+    assert!(
+        r.content_type
+            .as_deref()
+            .is_some_and(|t| t.starts_with("text/html"))
+    );
+}
+
+#[tokio::test]
+async fn a_solid_write_to_a_record_is_a_409_and_changes_nothing() {
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, POST, &tid(1), post("as committed")).await;
+    let path = path_of(POST, &tid(1));
+    let fresh = path_of(POST, &tid(2));
+    let collection = format!("/~/at/{POST}/");
+    let doc = Some(("text/turtle", "<> <https://example.org/p> \"x\" ."));
+    let insert = Some((
+        "application/sparql-update",
+        "INSERT DATA { <> <https://example.org/p> \"x\" . }",
+    ));
+    for (method, target, body) in [
+        ("PUT", path.as_str(), doc),
+        ("PATCH", path.as_str(), insert),
+        ("DELETE", path.as_str(), None),
+        ("POST", collection.as_str(), doc),
+        ("PUT", fresh.as_str(), doc),
+        (
+            "PUT",
+            fresh.as_str(),
+            Some(("image/png", "not really a png")),
+        ),
+    ] {
+        let r = pod_request(&h, method, target, Some(&cookie), &[], body).await;
+        assert_eq!(
+            r.status,
+            StatusCode::CONFLICT,
+            "{method} {target}: {}",
+            r.text()
+        );
+        assert_eq!(
+            r.text(),
+            "records under /~/at/ are written over XRPC for now"
+        );
+    }
+    assert_eq!(
+        served_record(&h, &path).await,
+        record_value(&h, POST, &tid(1)).await
+    );
+    assert_eq!(
+        pod_request(&h, "GET", &fresh, Some(&cookie), &[], None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        h.stores
+            .blobs(user_id)
+            .unwrap()
+            .orphans(&[])
+            .unwrap()
+            .is_empty(),
+        "the refused upload left no bytes"
+    );
+    let r = pod_request(&h, "PUT", &path, None, &[], doc).await;
+    assert_eq!(
+        r.status,
+        StatusCode::UNAUTHORIZED,
+        "WAC first: an anonymous caller learns nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_path_under_at_that_is_no_place_in_the_namespace_is_a_422() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, POST, &tid(1), post("so the collection exists")).await;
+    let doc = Some(("text/turtle", "<> <https://example.org/p> \"x\" ."));
+    let says = |path: &str| {
+        format!(
+            "{path} is not a place in the ATProto namespace: /~/at/ holds collections \
+             named by NSIDs, and records named by record keys"
+        )
+    };
+    for path in [
+        "/~/at/readme",
+        "/~/at/app.bsky.feed.post",
+        "/~/at/foo/",
+        "/~/at/com.example.thing/a/b",
+        "/~/at/com.example.meta",
+        "/~/at/com.example.acl",
+    ] {
+        let r = pod_request(&h, "PUT", path, Some(&cookie), &[], doc).await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path}: {}",
+            r.text()
+        );
+        assert_eq!(r.text(), says(path));
+    }
+    let r = pod_request(
+        &h,
+        "POST",
+        "/~/at/",
+        Some(&cookie),
+        &[("slug", "notes")],
+        doc,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    assert_eq!(r.text(), says("/~/at/notes"));
+}
+
+#[tokio::test]
+async fn a_collection_made_over_solid_gets_the_collection_acl_and_its_records_list_publicly() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let link = (
+        "link",
+        "<http://www.w3.org/ns/ldp#BasicContainer>; rel=\"type\"",
+    );
+    let empty = Some(("text/turtle", ""));
+    let r = pod_request(
+        &h,
+        "POST",
+        "/~/at/",
+        Some(&cookie),
+        &[("slug", "com.example.posted"), link],
+        empty,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert_eq!(
+        r.header("location"),
+        Some(format!("https://alice.{BASE}/~/at/com.example.posted/").as_str())
+    );
+    let r = pod_request(
+        &h,
+        "PUT",
+        "/~/at/com.example.put/",
+        Some(&cookie),
+        &[],
+        empty,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+
+    for collection in ["com.example.posted", "com.example.put"] {
+        create(
+            &h,
+            &cookie,
+            collection,
+            &tid(1),
+            json!({"$type": collection, "x": 1}),
+        )
+        .await;
+        let listing = pod_request(
+            &h,
+            "GET",
+            &format!("/~/at/{collection}/"),
+            None,
+            &[("accept", "text/turtle")],
+            None,
+        )
+        .await;
+        assert_eq!(
+            listing.status,
+            StatusCode::OK,
+            "{collection}: {}",
+            listing.text()
+        );
+        assert!(
+            listing.text().contains(&resource(collection, &tid(1))),
+            "{}",
+            listing.text()
+        );
+        let r = pod_request(&h, "GET", &path_of(collection, &tid(1)), None, &[], None).await;
+        assert_eq!(r.status, StatusCode::OK, "{collection}");
+    }
+    let r = pod_request(
+        &h,
+        "GET",
+        "/~/at/",
+        None,
+        &[("accept", "text/turtle")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "/~/at/ lists publicly: {}",
+        r.text()
+    );
+}
+
+#[tokio::test]
+async fn genesis_lays_a_new_pod_out_and_the_pass_has_nothing_to_move() {
+    let h = harness().await;
+    a_registered_member(&h, "alice").await;
+    let user = db::find_by_username(&h.db.pool, "alice")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pod_head(&h, user.id).unwrap().relocated);
+    assert!(relocated_at_is_set(&h, user.id).await);
+    let r = pod_request(
+        &h,
+        "GET",
+        "/~/at/",
+        None,
+        &[("accept", "text/turtle")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(recovery::pass(&h.state).await, PassReport::default());
+}
+
+#[tokio::test]
+async fn the_pass_relocates_a_pod_from_4bs_layout() {
+    // The spec's relocation test: records at 4b's location, a drifted
+    // Solid-only edit, a record the repo deleted, and a dotted folder that
+    // holds no records. The pass moves it with no write to prompt it (H10).
+    let h = harness_with_cutover(brolly_atproto::layout::now_ms() + 600_000).await;
+    let (user_id, cookie) = an_unrelocated_member(&h, "alice").await;
+    let root = brolly_identity::routing::storage_root("alice", BASE);
+    let records = [
+        (tid(1), post("kept")),
+        (tid(2), post("deleted")),
+        (tid(3), post("drifted")),
+    ];
+    a_commit_the_pod_never_saw(&h, user_id, creates(&records)).await;
+    for (rkey, value) in &records {
+        an_old_copy(&h, user_id, rkey, value);
+    }
+    an_old_copy(
+        &h,
+        user_id,
+        &tid(3),
+        &post("edited over Solid before Rollout 3"),
+    );
+    let old_container = format!("{root}{POST}/");
+    let webid = brolly_identity::webid::webid("alice", BASE);
+    let grants = brolly_atproto::ingest::collection_acl(&old_container, &webid);
+    h.stores
+        .pod(user_id)
+        .unwrap()
+        .write(|w| {
+            w.put(
+                &format!("{old_container}.acl"),
+                brolly_store::Content::Auxiliary(&grants),
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+    delete_from_the_repo_only(&h, user_id, POST, &tid(2)).await;
+    let page = "<!doctype html><title>mine</title>";
+    let r = pod_request(
+        &h,
+        "PUT",
+        "/~/www.example.com/index.html",
+        Some(&cookie),
+        &[],
+        Some(("text/html", page)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(report.relocated, 1, "{report:?}");
+
+    for (rkey, text) in [(tid(1), "kept"), (tid(3), "drifted")] {
+        assert_eq!(served_record(&h, &path_of(POST, &rkey)).await["text"], text);
+    }
+    for path in [
+        path_of(POST, &tid(2)),
+        old_path(&tid(1)),
+        old_path(&tid(2)),
+        old_path(&tid(3)),
+        format!("/~/{POST}/"),
+    ] {
+        let r = pod_request(&h, "GET", &path, Some(&cookie), &[], None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let r = pod_request(
+        &h,
+        "GET",
+        "/~/www.example.com/index.html",
+        Some(&cookie),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!((r.status, r.text()), (StatusCode::OK, page.to_string()));
+    let listing = pod_request(
+        &h,
+        "GET",
+        "/~/at/",
+        None,
+        &[("accept", "text/turtle")],
+        None,
+    )
+    .await;
+    assert_eq!(listing.status, StatusCode::OK, "{}", listing.text());
+    assert!(
+        listing.text().contains(&format!("{root}at/{POST}/")),
+        "{}",
+        listing.text()
+    );
+
+    let head = pod_head(&h, user_id).unwrap();
+    let at = mirror(&h, user_id).await;
+    assert!(head.relocated);
+    assert_eq!((head.root, head.rev), (at.root_cid, at.rev));
+    assert!(relocated_at_is_set(&h, user_id).await);
+    assert_eq!(
+        recovery::pass(&h.state).await,
+        PassReport::default(),
+        "once"
+    );
+}
+
+#[tokio::test]
+async fn after_the_cutover_the_pass_relocates_a_pod_behind_and_keeps_what_solid_wrote_since() {
+    let h = harness_with_cutover(brolly_atproto::layout::now_ms() - 600_000).await;
+    let (user_id, cookie) = an_unrelocated_member(&h, "alice").await;
+    a_commit_the_pod_never_saw(&h, user_id, creates(&[(tid(1), post("in the repo"))])).await;
+    an_old_copy(&h, user_id, &tid(1), &post("in the repo"));
+    an_old_copy(&h, user_id, &tid(2), &post("a Solid app wrote this since"));
+    brolly_atproto::books::mark_dirty(&h.db.pool, user_id)
+        .await
+        .unwrap();
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        (report.relocated, report.caught_up),
+        (1, 0),
+        "relocated, never caught up at the old location: {report:?}"
+    );
+    assert_eq!(
+        served_record(&h, &path_of(POST, &tid(1))).await["text"],
+        "in the repo"
+    );
+    for (path, status) in [
+        (old_path(&tid(1)), StatusCode::NOT_FOUND),
+        (old_path(&tid(2)), StatusCode::OK),
+    ] {
+        let r = pod_request(&h, "GET", &path, Some(&cookie), &[], None).await;
+        assert_eq!(r.status, status, "{path}");
+    }
+    assert!(pod_head(&h, user_id).unwrap().relocated);
+}
+
+#[tokio::test]
+async fn an_old_path_write_relocates_first_and_a_private_collection_stays_private() {
+    let h = harness_with_cutover(brolly_atproto::layout::now_ms() + 600_000).await;
+    let (user_id, cookie) = an_unrelocated_member(&h, "alice").await;
+    let root = brolly_identity::routing::storage_root("alice", BASE);
+    a_commit_the_pod_never_saw(&h, user_id, creates(&[(tid(1), post("private"))])).await;
+    an_old_copy(&h, user_id, &tid(1), &post("private"));
+    let r = pod_request(
+        &h,
+        "PUT",
+        &format!("/~/{POST}/.acl"),
+        Some(&cookie),
+        &[],
+        Some(("text/turtle", OWNER_ONLY_ACL)),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.text());
+
+    create(&h, &cookie, POST, &tid(2), post("after")).await;
+
+    for rkey in [tid(1), tid(2)] {
+        let path = path_of(POST, &rkey);
+        let anonymous = pod_request(&h, "GET", &path, None, &[], None).await;
+        assert_eq!(
+            anonymous.status,
+            StatusCode::UNAUTHORIZED,
+            "{path}: the member's ACL moved with it"
+        );
+        let owner = pod_request(&h, "GET", &path, Some(&cookie), &[], None).await;
+        assert_eq!(owner.status, StatusCode::OK, "{path}");
+    }
+    let new_container = format!("{root}at/{POST}/");
+    let acl = format!("{new_container}.acl");
+    let pod = h.stores.pod(user_id).unwrap();
+    let access_to = "http://www.w3.org/ns/auth/acl#accessTo";
+    assert!(
+        pod.read_store()
+            .quads_for_pattern(
+                None,
+                Some(NamedNodeRef::new_unchecked(access_to)),
+                Some(oxigraph::model::TermRef::NamedNode(
+                    NamedNodeRef::new_unchecked(&new_container)
+                )),
+                Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(&acl))),
+            )
+            .next()
+            .is_some(),
+        "rebased onto the new collection"
+    );
+    assert!(relocated_at_is_set(&h, user_id).await);
+}
+
+#[tokio::test]
+async fn a_write_whose_relocation_fails_is_a_503_and_commits_nothing() {
+    let h = harness().await;
+    let (user_id, cookie) = an_unrelocated_member(&h, "alice").await;
+    // A repo this server can't walk: relocation can't end at its head.
+    sqlx::query("UPDATE atproto_repos SET root_cid = 'not-a-cid' WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let before = mirror(&h, user_id).await;
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": POST, "rkey": tid(1), "record": post("refused")}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert_eq!(
+        r.json()["message"],
+        "this repository is being moved; try again shortly"
+    );
+    assert_eq!(mirror(&h, user_id).await, before, "nothing committed");
+    assert!(!pod_head(&h, user_id).unwrap().relocated);
+    assert!(!is_dirty(&h, user_id).await, "refused before the books");
+    let (attempted,): (bool,) = sqlx::query_as(
+        "SELECT relocation_attempted_at IS NOT NULL FROM atproto_repos WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(&h.db.pool)
+    .await
+    .unwrap();
+    assert!(attempted);
+}
+
+#[tokio::test]
+async fn twenty_pods_that_fail_relocation_do_not_starve_an_inactive_twenty_first() {
+    let h = harness().await;
+    let genesis = brolly_atproto::tid::Tid::new(tid(1)).unwrap();
+    for n in 0..20 {
+        let user = db::create_user(
+            &h.db.pool,
+            &format!("member{n}"),
+            None,
+            "correct-horse-battery",
+            "member",
+        )
+        .await
+        .unwrap();
+        brolly_atproto::state::create(&h.db.pool, user.id, "not-a-cid", &genesis)
+            .await
+            .unwrap();
+    }
+    let (user_id, _) = an_unrelocated_member(&h, "alice").await;
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(user_id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+
+    let first = recovery::pass(&h.state).await;
+    let second = recovery::pass(&h.state).await;
+    for report in [&first, &second] {
+        assert_eq!(
+            report.relocated + report.relocations_failed,
+            20,
+            "{report:?}"
+        );
+    }
+    assert_eq!(
+        first.relocated + second.relocated,
+        1,
+        "{first:?} {second:?}"
+    );
+    assert!(pod_head(&h, user_id).unwrap().relocated);
+    assert!(relocated_at_is_set(&h, user_id).await);
+}
+
+#[tokio::test]
+async fn the_relocation_half_skips_a_member_whose_lock_is_held() {
+    // Stage 4c, H10: a relocation still running from an earlier tick holds
+    // the member's lock; the next tick moves on rather than wait for it.
+    let h = harness().await;
+    let (user_id, _) = an_unrelocated_member(&h, "alice").await;
+    let held = h.state.member_locks.lock(user_id).await;
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        (report.relocated, report.relocations_busy),
+        (0, 1),
+        "{report:?}"
+    );
+    drop(held);
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(report.relocated, 1, "{report:?}");
+    assert!(pod_head(&h, user_id).unwrap().relocated);
+}
+
+#[tokio::test]
+async fn an_at_that_predates_this_part_is_adopted_by_relocation() {
+    // A member made /~/at/ before Rollout 3: their own ACL on it, a file at
+    // no place in the namespace, and one at a record's place. The admin
+    // resync relocates around them (H0, H10).
+    let h = harness().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = brolly_identity::routing::storage_root("alice", BASE);
+    let acl = format!("{root}at/.acl");
+    let readme = format!("{root}at/readme");
+    let mine = format!("{root}at/com.example.notes/mine");
+    let rkey = tid(1);
+    let (user_id, version) = {
+        // No guard: a pod from before Rollout 3.
+        let stores = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+        let user = db::create_user(&h.db.pool, "alice", None, "correct-horse-battery", "member")
+            .await
+            .unwrap();
+        let pod = stores.pod(user.id).unwrap();
+        brolly_server::provision::pod(&pod, "alice", BASE).unwrap();
+        let version = pod
+            .write(|w| {
+                w.put(&readme, brolly_store::Content::Rdf(&[]))?;
+                w.put(&mine, brolly_store::Content::Rdf(&[]))?;
+                w.put(&acl, brolly_store::Content::Auxiliary(&[]))
+                    .map(|meta| meta.version)
+            })
+            .unwrap();
+        let (private, public) = brolly_atproto::keys::generate_pair().unwrap();
+        db::store_key(
+            &h.db.pool,
+            user.id,
+            brolly_atproto::keys::ATPROTO_SIGNING,
+            &private,
+            &public,
+        )
+        .await
+        .unwrap();
+        let key = brolly_atproto::keys::SigningKey::from_bytes(&private).unwrap();
+        let blocks =
+            || brolly_atproto::blocks::PodBlocks::new(stores.repo_blocks(user.id).unwrap());
+        let (genesis, rev) =
+            brolly_atproto::repo::create(blocks(), &format!("did:web:alice.{BASE}"), &key)
+                .await
+                .unwrap();
+        let write = PlannedWrite::create(
+            POST,
+            Some(&rkey),
+            &post("from the repo"),
+            Validate::Optimistic,
+        )
+        .unwrap();
+        let applied = brolly_atproto::repo::apply(blocks(), genesis, &key, vec![write], &rev)
+            .await
+            .unwrap();
+        brolly_atproto::state::create(
+            &h.db.pool,
+            user.id,
+            &applied.commit.to_string(),
+            &applied.rev,
+        )
+        .await
+        .unwrap();
+        (user.id, version)
+    }; // closed: the CLI must be the only process holding the stores
+
+    let (ok, stdout, stderr) = run_admin(&h, dir.path(), &["atproto", "resync", "alice"]).await;
+    assert!(ok, "resync alice failed: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "alice\t1 written\t0 unchanged\t0 removed\t2 kept\t0 skipped"
+    );
+    for kept in [&readme, &mine] {
+        assert!(stderr.contains(kept.as_str()), "named: {stderr}");
+    }
+
+    let stores = brolly_server::open_stores(dir.path(), 4, 60).unwrap();
+    let pod = stores.pod(user_id).unwrap();
+    let read = pod.read_store();
+    assert_eq!(
+        read.meta(&acl).unwrap().unwrap().version,
+        version,
+        "their /~/at/.acl, untouched"
+    );
+    assert!(read.meta(&readme).unwrap().is_some() && read.meta(&mine).unwrap().is_some());
+    assert_eq!(
+        brolly_atproto::ingest::read(&read, &resource(POST, &rkey)).unwrap()["text"],
+        "from the repo"
+    );
+    assert!(brolly_atproto::head::relocated(&read).unwrap());
+    assert!(relocated_at_is_set(&h, user_id).await);
+    assert!(
+        matches!(
+            pod.write(|w| w.put(&readme, brolly_store::Content::Rdf(&[])).map(|_| ())),
+            Err(brolly_store::StoreError::Malformed(_))
+        ),
+        "can't be overwritten"
+    );
+    assert!(pod.write(|w| w.remove(&readme)).unwrap(), "can be deleted");
+    assert!(
+        matches!(
+            pod.write(|w| w.remove(&mine)),
+            Err(brolly_store::StoreError::Reserved(_))
+        ),
+        "at a record's place, it waits for plan (b)'s DELETE"
+    );
 }

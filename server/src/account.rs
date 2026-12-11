@@ -237,16 +237,15 @@ pub async fn developers(State(state): State<AppState>, headers: HeaderMap) -> Re
                 Detail {
                     label: "Records",
                     value: format!(
-                        "{}app.bsky.feed.post/",
+                        "{}at/app.bsky.feed.post/",
                         routing::storage_root(username, base)
                     ),
                     hint: "What you write through ATProto — your posts are here — is public in \
-                           your pod, one resource per record at /~/{collection}/{rkey}. Changing \
-                           or deleting one with a Solid app does not reach Bluesky yet. Anything \
-                           a Solid app creates in a collection folder inherits its public read, \
-                           and a document named like a collection (no trailing slash) can sit \
-                           beside the folder. A collection folder you empty and delete comes \
-                           back, public again, with your next record there.",
+                           your pod, one resource per record at /~/at/{collection}/{rkey}. \
+                           Records change only through ATProto for now: a Solid app can read \
+                           them, and its changes there are refused. A collection folder you \
+                           empty and delete comes back, public again, with your next record \
+                           there. The rest of your pod is your own.",
                 },
             ],
             docs: ("https://atproto.com/guides/overview", "ATProto docs"),

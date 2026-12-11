@@ -258,7 +258,9 @@ pub async fn atproto_identity(
     base_domain: &str,
     plc_client: Option<&reqwest::Client>,
 ) -> Result<AtprotoIdentity, DbError> {
-    use brolly_atproto::{blocks::PodBlocks, head, identity, keys, plc, repo, state};
+    use brolly_atproto::{
+        blocks::PodBlocks, head, identity, keys, layout, plc, relocate, repo, state,
+    };
 
     // Two keys, two purposes, and they must differ — see `keys::ATPROTO_ROTATION`.
     let (signing_bytes, signing_public) = keys::generate_pair()?;
@@ -315,18 +317,36 @@ pub async fn atproto_identity(
         .map_err(|e| DbError::Hash(format!("genesis commit: {e}")))?;
     state::create(pool, user_id, &root.to_string(), &genesis_rev).await?;
 
-    // The pod head at genesis (stage 4c, H1). Never fatal: an absent pod
-    // head counts as behind its mirror, so every reader and writer uses the
-    // mirror until catch-up writes it. No layout mark before Rollout 3 (H10).
-    let pod_head = stores
-        .pod(user_id)
-        .and_then(|pod| pod.write(|w| head::write(w, &root.to_string(), &genesis_rev)));
-    if let Err(e) = pod_head {
-        tracing::error!(
+    // The pod head and the layout at genesis (stage 4c, H1, H10): a new
+    // pod's empty /~/at/ is already the layout, so it is marked here, and
+    // relocated_at is set only after the mark lands. No member lock: nothing
+    // else can write a member who doesn't exist yet. Never fatal: an
+    // unmarked pod is relocated by the pass, or before its first write, and
+    // an absent pod head counts as behind its mirror.
+    let storage = routing::storage_root(username, base_domain);
+    let owner = webid::webid(username, base_domain);
+    let laid_out = stores.pod(user_id).and_then(|pod| {
+        pod.write(|w| {
+            head::write(w, &root.to_string(), &genesis_rev)?;
+            layout::ensure_namespace(w, &storage, &owner)?;
+            head::mark_relocated(w)
+        })
+    });
+    match laid_out {
+        Ok(()) => {
+            if let Err(e) = relocate::record_relocated(pool, user_id).await {
+                tracing::error!(
+                    error = %e,
+                    user = %user_id,
+                    "the genesis layout landed and relocated_at did not; the pass sets it"
+                );
+            }
+        }
+        Err(e) => tracing::error!(
             error = %e,
             user = %user_id,
-            "the genesis pod head was not written; it stays behind its mirror until caught up"
-        );
+            "the genesis pod head and layout were not written; the pass relocates this pod"
+        ),
     }
 
     // Best effort, and explicitly so.

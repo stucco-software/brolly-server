@@ -1269,3 +1269,82 @@ fn a_root_that_is_not_the_pods_is_refused_before_the_guard_is_asked() {
     }
     assert!(!marked(&pod) && !exists(&pod, AT));
 }
+
+/// `f` on `id`'s pod as a store with no guard sees it: a pod before
+/// Rollout 3, or an operator's hand. The stores close after.
+fn unguarded(dir: &std::path::Path, id: Uuid, f: impl FnOnce(&Pod)) {
+    let stores = StoreManager::open(dir, 4, 60).unwrap();
+    f(&stores.pod(id).unwrap());
+}
+
+#[test]
+fn relocating_again_repairs_a_wrongly_marked_pod_and_places_a_record_whose_place_was_freed() {
+    // brolly-admin atproto relocate --force (stage 4c, H10): a pod marked
+    // with its records still at 4b's place, one record's place under /~/at/
+    // held by something else, which then goes.
+    let dir = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let records = [record("3kaaa", post("one")), record("3kbbb", post("two"))];
+    let squatter = new("3kbbb");
+    unguarded(dir.path(), id, |pod| {
+        pod.write(|w| w.create_root(ROOT)).unwrap();
+        for r in &records {
+            old_copy(pod, &old(&r.rkey), r.value.as_ref().unwrap());
+        }
+        pod.write(|w| {
+            w.put(&squatter, Content::Rdf(&[]))?;
+            head::mark_relocated(w)
+        })
+        .unwrap();
+    });
+
+    {
+        let stores = guarded(dir.path());
+        let pod = stores.pod(id).unwrap();
+        assert_eq!(
+            relocate::relocate(&pod, ROOT, WEBID, &records, &head(), later()).unwrap(),
+            Relocated::AlreadyMarked,
+            "every relocation but the forced one leaves a marked pod alone"
+        );
+        let moved =
+            relocate::relocate_again(&pod, ROOT, WEBID, &records, &head(), later()).unwrap();
+        assert_eq!(moved.written, 1, "{moved:?}");
+        assert_eq!(moved.skipped, vec![squatter.clone()]);
+        assert!(exists(&pod, &new("3kaaa")) && !exists(&pod, &old("3kaaa")));
+        assert!(
+            exists(&pod, &old("3kbbb")),
+            "a skipped record keeps its copy"
+        );
+        assert_eq!(
+            head::read(&pod.read_store()).unwrap().unwrap().rev,
+            head().rev
+        );
+        assert!(marked(&pod));
+    }
+
+    // The place is cleared (plan (b)'s DELETE, or an operator).
+    unguarded(dir.path(), id, |pod| {
+        assert!(pod.write(|w| w.remove(&squatter)).unwrap());
+    });
+
+    let stores = guarded(dir.path());
+    let pod = stores.pod(id).unwrap();
+    let moved = relocate::relocate_again(&pod, ROOT, WEBID, &records, &head(), later()).unwrap();
+    assert_eq!((moved.written, moved.unchanged), (1, 1), "{moved:?}");
+    assert!(
+        moved.skipped.is_empty() && moved.kept.is_empty(),
+        "{moved:?}"
+    );
+    for r in &records {
+        assert_eq!(
+            ingest::read(&pod.read_store(), &new(&r.rkey)).as_ref(),
+            r.value.as_ref().ok()
+        );
+        assert!(!exists(&pod, &old(&r.rkey)), "{}", r.rkey);
+    }
+    assert!(
+        !exists(&pod, &format!("{ROOT}{POST}/")),
+        "the emptied old container goes"
+    );
+    assert!(marked(&pod));
+}

@@ -397,7 +397,7 @@ fn parse_nsid(collection: &str) -> Result<Nsid, RepoError> {
 /// The rkey, under the lexicon's own grammar — `^[a-zA-Z0-9.\-_:~]{1,512}$`
 /// minus `.` and `..` (1, B) — and never one that would name a Solid
 /// auxiliary resource (stage 4b, H5): the record *is* the resource
-/// `/~/{collection}/{rkey}` (ADR 0022), and a path ending `.acl` or `.meta`
+/// `/~/at/{collection}/{rkey}` (ADR 0022), and a path ending `.acl` or `.meta`
 /// is an ACL or a description to the core (`store/src/resources.rs`,
 /// `check_kind`). Every `PlannedWrite` constructor and the mint go through
 /// here, so no verb can commit one. Minted TIDs never end that way.
@@ -422,7 +422,7 @@ fn parse_key_grammar(rkey: Option<&str>) -> Result<Option<RecordKey>, RepoError>
         .transpose()
 }
 
-/// Would `/~/{collection}/{rkey}` be an auxiliary resource's path?
+/// Would `/~/at/{collection}/{rkey}` be an auxiliary resource's path?
 fn names_an_auxiliary(rkey: &str) -> bool {
     rkey.ends_with(".acl") || rkey.ends_with(".meta")
 }
@@ -2426,7 +2426,7 @@ mod tests {
 
     #[test]
     fn an_rkey_that_would_name_a_solid_auxiliary_is_refused_by_every_constructor() {
-        // Stage 4b, H5: `/~/{collection}/{rkey}` is the record's resource,
+        // Stage 4b, H5: `/~/at/{collection}/{rkey}` is the record's resource,
         // and a path ending `.acl` or `.meta` is an auxiliary to the core.
         // Refused before any repo work, whichever verb carries it.
         let record = json!({"$type": "com.example.thing", "x": 1});
