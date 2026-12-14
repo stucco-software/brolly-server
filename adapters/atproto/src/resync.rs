@@ -70,6 +70,12 @@ pub struct Report {
     pub kept: usize,
     pub skipped: usize,
     pub named: Vec<String>,
+    /// A partly failed rebuild left the pod headless (stage 4c, H10): its
+    /// head was older than the head rebuilt to (or already gone), so the
+    /// recovery pass's next catch-up is the whole rebuild and prune. False
+    /// when the head was kept (at or past the target, or an unrelocated
+    /// pod's), and after a clean rebuild.
+    pub headless: bool,
 }
 
 /// Why a member was not resynced: taken down, no repo, or a fault.
@@ -406,11 +412,12 @@ pub fn reconcile_at(
                 head::forget(w)
             }
         });
-        if let Err(e) = forgotten {
-            report.failed.push((
+        match forgotten {
+            Ok(dropped) => report.headless = dropped,
+            Err(e) => report.failed.push((
                 head::GRAPH.to_string(),
                 format!("a partly rebuilt pod's head could not be dropped: {e}"),
-            ));
+            )),
         }
         return report;
     }
@@ -680,6 +687,7 @@ mod tests {
         let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
         assert_eq!((report.written, report.failed.len()), (1, 1), "{report:?}");
         assert_eq!(pod.read(|r| head::read(r)).unwrap(), None, "headless");
+        assert!(report.headless, "and the report says so");
         assert!(
             pod.read(|r| head::relocated(r)).unwrap(),
             "the mark is kept"
@@ -701,7 +709,8 @@ mod tests {
         unrelocated
             .write(|w| head::write(w, "bafyrootold", &old))
             .unwrap();
-        reconcile_at(&unrelocated, ROOT, WEBID, &failing, &at("3kbbbbbbbbbbb"));
+        let report = reconcile_at(&unrelocated, ROOT, WEBID, &failing, &at("3kbbbbbbbbbbb"));
+        assert!(!report.headless, "{report:?}");
         assert_eq!(
             unrelocated.read(|r| head::read(r)).unwrap().map(|h| h.root),
             Some("bafyrootold".to_string()),
@@ -715,7 +724,8 @@ mod tests {
             head::mark_relocated(w)
         })
         .unwrap();
-        reconcile_at(&pod, ROOT, WEBID, &failing, &at("3kbbbbbbbbbbb"));
+        let report = reconcile_at(&pod, ROOT, WEBID, &failing, &at("3kbbbbbbbbbbb"));
+        assert!(!report.headless, "{report:?}");
         assert_eq!(
             pod.read(|r| head::read(r)).unwrap().map(|h| h.root),
             Some("bafyrootahead".to_string()),
@@ -759,6 +769,7 @@ mod tests {
             Some((target.root.clone(), target.rev.as_str().to_string())),
             "a head equal to the rebuild's is kept"
         );
+        assert!(!report.headless, "and the report says so");
         assert!(pod.read(|r| head::relocated(r)).unwrap());
     }
 

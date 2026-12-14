@@ -11780,6 +11780,7 @@ async fn a_partly_failed_admin_resync_leaves_the_member_dirty_for_the_pass() {
     assert_eq!(report.failed.len(), 1, "{report:?}");
     assert!(is_dirty(&h, user_id).await, "left dirty");
     assert_eq!(pod_head(&h, user_id), None, "headless");
+    assert!(report.headless, "and the report says so, for brolly-admin");
     hidden.restore();
     let repaired = recovery::pass(&h.state).await;
     assert_eq!(
@@ -11815,6 +11816,7 @@ async fn a_partly_failed_admin_resync_keeps_a_pod_head_ahead_of_the_mirror() {
 
     let report = resync_alice(&h).await;
     assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(!report.headless, "kept, and the report says so");
     assert_eq!(
         pod_head(&h, user_id),
         Some(ahead.clone()),

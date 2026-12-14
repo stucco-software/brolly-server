@@ -55,8 +55,11 @@ COMMANDS:
                  left in place, by a move or a rebuild, is counted and
                  named: kept when its place holds something else, skipped
                  when it has no place under /~/at/. A rebuild marks the
-                 member dirty first; one that fails part way leaves them
-                 dirty, and the server's recovery pass finishes it.
+                 member dirty first. One that fails part way and drops an
+                 older pod head leaves them dirty, and the server's
+                 recovery pass finishes it; one that keeps the pod head
+                 (already at the head rebuilt to) needs the failures fixed
+                 and another resync.
     atproto relocate
                  Run the move to /~/at/ again on a pod already marked as
                  moved: the repair for a pod marked wrongly (records still
@@ -648,9 +651,15 @@ async fn atproto(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> Exi
                     eprintln!("{username}: {resource}: {error}");
                     failed += 1;
                 }
-                if !report.failed.is_empty() {
+                if report.headless {
                     eprintln!(
                         "{username}: left dirty; the recovery pass will finish it once the server runs"
+                    );
+                } else if !report.failed.is_empty() {
+                    // The head was at the rebuild's own: the pass finds the
+                    // pod level and clears the row without rebuilding.
+                    eprintln!(
+                        "{username}: the pod head was kept; fix the failures above and resync again"
                     );
                 }
             }
@@ -658,10 +667,13 @@ async fn atproto(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> Exi
             Err(e) => {
                 eprintln!("{username}: {e}");
                 // Only a rebuild that failed after its dirty mark: anything
-                // earlier touched neither the pod nor the books.
+                // earlier touched neither the pod nor the books. Almost
+                // always before reconciling (the repo couldn't be read), so
+                // no head was dropped. A pod task that didn't finish is the
+                // exception; its dirty row stays, so the pass still judges.
                 if matches!(e, brolly_atproto::resync::ResyncError::Rebuild(_)) {
                     eprintln!(
-                        "{username}: left dirty; the recovery pass will finish it once the server runs"
+                        "{username}: the pod head was kept; fix the failures above and resync again"
                     );
                 }
                 failed += 1;

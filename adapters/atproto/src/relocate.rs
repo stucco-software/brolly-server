@@ -131,6 +131,7 @@ impl Moved {
                 .take(NAMED)
                 .cloned()
                 .collect(),
+            headless: false,
         }
     }
 
