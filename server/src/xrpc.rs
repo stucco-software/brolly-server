@@ -1755,14 +1755,6 @@ async fn announce(state: &AppState, user: &User, landed: &Landed) -> bool {
     }
 }
 
-/// What the old path's pod copy did (stage 4c, H4): whether the commit's
-/// records landed, and whether the pod head moved with them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CopyOutcome {
-    pub records: bool,
-    pub head: bool,
-}
-
 /// And into the pod: each op is its resource, `/~/at/{collection}/{rkey}`
 /// (stage 4b, H1–H3; stage 4c, H0), written and removed through the store
 /// guard's record writers, all of them in **one** `Pod::write` (stage 4c,
@@ -1774,18 +1766,21 @@ pub(crate) struct CopyOutcome {
 /// resource, its own `.acl`/`.meta` and its containment. A resource the
 /// pod no longer holds (a lost copy) is no error.
 ///
-/// The pod head moves to the commit only when it is at the commit's base
-/// (`landed.prev_cid`, `landed.prev_rev`) (H4), read inside the same write.
-/// An absent or older head means the pod is already behind: the records
-/// still land, the head stays, and catch-up brings it up (H10). Best effort
-/// until the one write path: the repo is what the network syncs, so a
-/// failure is logged and leaves the pod behind, which the recovery pass
-/// repairs (stage 4c, H4).
-async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> CopyOutcome {
-    let lost = CopyOutcome {
-        records: false,
-        head: false,
-    };
+/// The copy lands only on a pod head at the commit's base
+/// (`landed.prev_cid`, `landed.prev_rev`) (H4), read first inside the same
+/// write. An absent or older head means the pod is already behind: the
+/// copy lands **nothing**, records or head, and the dirty row stays for the
+/// recovery pass, whose resync rewrites the pod whole (H10). Landing the
+/// records anyway would leave the pod holding something neither its head
+/// nor the mirror names (a record created while behind, then deleted by a
+/// copy that failed), which the one write path's catch-up, a diff of the
+/// two heads, could never see. Best effort until the one write path: the
+/// repo is what the network syncs, so a failure is logged and leaves the
+/// pod behind, which the recovery pass repairs (stage 4c, H4).
+///
+/// Answers whether the copy landed: the commit's records and the pod head
+/// together, which is all or nothing.
+async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> bool {
     let pod = match state.stores.pod(user.id) {
         Ok(pod) => pod,
         Err(e) => {
@@ -1794,7 +1789,7 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> CopyO
                 user = %user.id,
                 "the pod is unavailable after a repo write"
             );
-            return lost;
+            return false;
         }
     };
     let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
@@ -1806,6 +1801,16 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> CopyO
     // past the loop: the head, or the commit itself.
     let mut at_op: Option<&str> = None;
     let copied = ingest::in_one_write(&pod, |w| {
+        // An unreadable pod head is an error here, which aborts the copy.
+        // Under the member lock it can't happen: `open_repo` read this same
+        // head moments earlier with `HeadSource::Current`, and a head it
+        // couldn't read would have refused the write.
+        let at_base = head::read(&*w)?.is_some_and(|pod_head| {
+            pod_head.root == landed.prev_cid && pod_head.rev == landed.prev_rev
+        });
+        if !at_base {
+            return Ok(false);
+        }
         for op in &applied.ops {
             at_op = Some(op.path.as_str());
             let Some((collection, rkey)) = op.path.split_once('/') else {
@@ -1832,23 +1837,19 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> CopyO
             }
         }
         at_op = None;
-        // An unreadable pod head is an error here, which aborts the copy.
-        // Under the member lock it can't happen: `open_repo` read this same
-        // head moments earlier with `HeadSource::Current`, and a head it
-        // couldn't read would have refused the write.
-        let at_base = head::read(&*w)?.is_some_and(|pod_head| {
-            pod_head.root == landed.prev_cid && pod_head.rev == landed.prev_rev
-        });
-        if at_base {
-            head::write(w, &commit, &applied.rev)?;
-        }
-        Ok(at_base)
+        head::write(w, &commit, &applied.rev)?;
+        Ok(true)
     });
     match copied {
-        Ok(head) => CopyOutcome {
-            records: true,
-            head,
-        },
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::info!(
+                user = %user.id,
+                rev = applied.rev.as_str(),
+                "the pod head was not at this commit's base: the pod is behind, so the copy lands nothing and the recovery pass catches it up"
+            );
+            false
+        }
         Err(e) => {
             tracing::error!(
                 error = %e,
@@ -1858,7 +1859,7 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> CopyO
                 ops = applied.ops.len(),
                 "the pod copy did not follow a repo write: its records and head are behind the repo"
             );
-            lost
+            false
         }
     }
 }
@@ -1924,12 +1925,6 @@ async fn commit_write(
         let _ = tell.send(landed.clone());
         let in_order = announce(&state, &user, &landed).await;
         let copied = ingest_written(&state, &user, &landed).await;
-        if copied.records && !copied.head {
-            tracing::debug!(
-                user = %user.id,
-                "the pod head was not at this commit's base; it stays behind its mirror until catch-up"
-            );
-        }
         // The old path announces before its pod copy, so its row comes off
         // only after both, in its own statement, and only when the
         // announcement was the commit's own #commit and the copy moved the
@@ -1938,7 +1933,7 @@ async fn commit_write(
         // member's lock, so no later write of theirs can have marked the
         // row this clears.
         if in_order
-            && copied.head
+            && copied
             && let Err(e) = brolly_atproto::books::clear_dirty(&state.pool, user.id).await
         {
             tracing::warn!(

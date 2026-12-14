@@ -54,7 +54,9 @@ COMMANDS:
                  (the server's recovery pass relocates them). A record
                  left in place, by a move or a rebuild, is counted and
                  named: kept when its place holds something else, skipped
-                 when it has no place under /~/at/.
+                 when it has no place under /~/at/. A rebuild marks the
+                 member dirty first; one that fails part way leaves them
+                 dirty, and the server's recovery pass finishes it.
     atproto relocate
                  Run the move to /~/at/ again on a pod already marked as
                  moved: the repair for a pod marked wrongly (records still
@@ -646,10 +648,22 @@ async fn atproto(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> Exi
                     eprintln!("{username}: {resource}: {error}");
                     failed += 1;
                 }
+                if !report.failed.is_empty() {
+                    eprintln!(
+                        "{username}: left dirty; the recovery pass will finish it once the server runs"
+                    );
+                }
             }
             Err(brolly_atproto::resync::ResyncError::NoRepo(_)) if all => {}
             Err(e) => {
                 eprintln!("{username}: {e}");
+                // Only a rebuild that failed after its dirty mark: anything
+                // earlier touched neither the pod nor the books.
+                if matches!(e, brolly_atproto::resync::ResyncError::Rebuild(_)) {
+                    eprintln!(
+                        "{username}: left dirty; the recovery pass will finish it once the server runs"
+                    );
+                }
                 failed += 1;
             }
         }

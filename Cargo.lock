@@ -924,6 +924,7 @@ dependencies = [
  "brolly-domain",
  "brolly-identity",
  "brolly-mastodon",
+ "brolly-server",
  "brolly-solid",
  "brolly-store",
  "brolly-test-support",

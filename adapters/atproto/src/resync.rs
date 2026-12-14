@@ -34,6 +34,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 
 use crate::blocks::PodBlocks;
+use crate::books;
 use crate::head::{self, Current};
 use crate::ingest;
 use crate::layout;
@@ -83,6 +84,12 @@ pub enum ResyncError {
     /// relocate it instead.
     NotRelocated(String),
     Relocate(RelocateError),
+    /// The dirty mark a rebuild takes first could not be written, so the
+    /// pod was not touched (stage 4c, H4's order).
+    Unmarked(DbError),
+    /// [`resync`]'s rebuild failed after its dirty mark: the member is left
+    /// dirty, and the recovery pass finishes it.
+    Rebuild(Box<ResyncError>),
 }
 
 impl std::fmt::Display for ResyncError {
@@ -99,6 +106,11 @@ impl std::fmt::Display for ResyncError {
                 write!(f, "{username}'s pod has not been relocated to /~/at/ yet")
             }
             ResyncError::Relocate(e) => write!(f, "relocation: {e}"),
+            ResyncError::Unmarked(e) => write!(
+                f,
+                "the dirty mark could not be written, so the pod was not touched: {e}"
+            ),
+            ResyncError::Rebuild(e) => write!(f, "{e}"),
         }
     }
 }
@@ -279,6 +291,43 @@ pub fn reconcile(pod: &Pod, root: &str, webid: &str, records: &[RepoRecord]) -> 
     report
 }
 
+/// Every record resource under `/~/at/` (stage 4c, H0), as
+/// `(collection/rkey, resource)`: a direct member of a collection container
+/// named by an NSID, carrying that lexicon's faithful marker, as
+/// [`reconcile`] judges one. A member's own files there are not listed.
+/// The one write sequence's catch-up from no pod head removes the ones the
+/// base's MST lacks, inside its pod write.
+pub fn record_resources(
+    read: &impl PodRead,
+    root: &str,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let at = layout::at_container(root);
+    let mut found = Vec::new();
+    for container in read.members(&at)? {
+        let Some(nsid) = container
+            .strip_prefix(at.as_str())
+            .and_then(|rest| rest.strip_suffix('/'))
+        else {
+            continue;
+        };
+        if Nsid::new(nsid.to_string()).is_err() {
+            continue;
+        }
+        for member in read.members(&container)? {
+            let Some(rkey) = member.strip_prefix(container.as_str()) else {
+                continue;
+            };
+            if rkey.is_empty() || rkey.contains('/') {
+                continue;
+            }
+            if is_record_resource(read, &member, nsid)? {
+                found.push((format!("{nsid}/{rkey}"), member.clone()));
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Why [`reconcile`] leaves a record's resource as it is.
 enum Left {
     /// No place under `/~/at/` for it.
@@ -311,6 +360,18 @@ fn name(report: &mut Report, resource: &str) {
 /// failed (stage 4c, H10). `reconcile` carries on past a failed write, so a
 /// head written regardless could claim records that never landed.
 ///
+/// When something failed, a relocated pod's head is dropped and its layout
+/// mark kept ([`head::forget`]), unless the head is past `at`. `reconcile`
+/// writes one record per transaction, so a partly failed rebuild leaves
+/// some of `at`'s records in a pod whose head still names an older commit,
+/// and the pod then holds what that head's MST doesn't: the one write
+/// path's catch-up, which diffs the pod head against the mirror, would never
+/// see a key this rebuild wrote and a later commit removed. A headless pod
+/// claims nothing, and its next catch-up (the pass's or a write's) is the
+/// whole rebuild and prune. An unrelocated pod keeps its head: the pass
+/// relocates it rather than catching it up, and relocation ends at the
+/// current head whatever was there.
+///
 /// Never the layout mark: [`head::write`] keeps one it finds and adds none.
 /// Never backwards: a pod head already past `at` stays, and that is a
 /// failure in the report, not a clean catch-up, because the records were
@@ -327,6 +388,17 @@ pub fn reconcile_at(
 ) -> Report {
     let mut report = reconcile(pod, root, webid, records);
     if !report.failed.is_empty() {
+        let forgotten = pod.write(|w| {
+            let ahead =
+                head::read(&*w)?.is_some_and(|pod_head| pod_head.rev.as_str() > at.rev.as_str());
+            if ahead { Ok(false) } else { head::forget(w) }
+        });
+        if let Err(e) = forgotten {
+            report.failed.push((
+                head::GRAPH.to_string(),
+                format!("a partly rebuilt pod's head could not be dropped: {e}"),
+            ));
+        }
         return report;
     }
     let moved = pod.write(|w| {
@@ -352,7 +424,7 @@ pub fn reconcile_at(
 }
 
 /// Is `resource` an RDF document carrying the faithful marker for `nsid`?
-pub(crate) fn is_record_resource(
+pub fn is_record_resource(
     read: &impl PodRead,
     resource: &str,
     nsid: &str,
@@ -430,8 +502,22 @@ pub async fn rebuild(
 /// whose pod already answers 404 (`server/src/pod.rs`); the pass relocates
 /// those.
 ///
+/// A relocated pod's rebuild marks the member dirty first (H4's order: the
+/// mark before the pod is touched), so a rebuild that fails part way, which
+/// leaves the pod headless ([`reconcile_at`]), is the recovery pass's to
+/// finish: the pass reads dirty rows, and Rollout 7's gate ("a pod behind
+/// its mirror always has a dirty row") must see it. A mark that can't be
+/// written refuses the resync ([`ResyncError::Unmarked`]). A clean rebuild
+/// deletes the row itself when nothing is unannounced (the mirror's
+/// `announced_rev` is the head it rebuilt to), by H3 step 7's rule; a head
+/// past the last announcement leaves it for the pass's `#sync`. A
+/// relocation is relocation's: the pass's relocation half finds an
+/// unrelocated pod without a row.
+///
 /// No member lock: `brolly-admin` runs with the server stopped, so nothing
-/// else can write the pod (H10, *The lock*).
+/// else can write the pod (H10, *The lock*). That rests on the store: a
+/// running server holds its stores' locks, so `open_stores` fails in
+/// `brolly-admin` rather than opening them a second time.
 pub async fn resync(
     pool: &PgPool,
     stores: &StoreManager,
@@ -463,7 +549,21 @@ pub async fn resync(
         }
     }
     let current = head::current(pod_head.as_ref(), &mirror);
-    rebuild(pool, stores, user, base_domain, &current).await
+    books::mark_dirty(pool, user.id)
+        .await
+        .map_err(ResyncError::Unmarked)?;
+    let report = rebuild(pool, stores, user, base_domain, &current)
+        .await
+        .map_err(|e| ResyncError::Rebuild(Box::new(e)))?;
+    if report.failed.is_empty()
+        && mirror.announced_rev == current.rev
+        && let Err(e) = books::clear_dirty(pool, user.id).await
+    {
+        // Harmless: the pass finds the pod level and announced, and
+        // deletes the row.
+        tracing::warn!(error = %e, user = %user.id, "a clean resync's dirty row was not deleted; the recovery pass will");
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -534,6 +634,79 @@ mod tests {
             head::read(&pod.read_store()).unwrap(),
             None,
             "a head written after a failure would claim a record that never landed (H10)"
+        );
+    }
+
+    #[test]
+    fn a_partly_failed_rebuild_of_a_relocated_pod_drops_its_head_and_keeps_the_mark() {
+        // Stage 4c, H10 (Task 4.2's re-review): some of the records landed,
+        // so the old head would claim a pod it no longer describes. Headless,
+        // the next catch-up rebuilds it whole; marked, nothing relocates it.
+        let (_dir, pod) = pod();
+        pod.write(|w| {
+            head::write(
+                w,
+                "bafyrootold",
+                &Tid::new("3kaaaaaaaaaaa".to_string()).unwrap(),
+            )?;
+            head::mark_relocated(w)
+        })
+        .unwrap();
+        let records = [
+            RepoRecord {
+                collection: "app.bsky.feed.post".into(),
+                rkey: "3kaaa".into(),
+                value: Err("the block is missing".into()),
+            },
+            RepoRecord {
+                collection: "app.bsky.feed.post".into(),
+                rkey: "3kbbb".into(),
+                value: Ok(post("written")),
+            },
+        ];
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        assert_eq!((report.written, report.failed.len()), (1, 1), "{report:?}");
+        assert_eq!(pod.read(|r| head::read(r)).unwrap(), None, "headless");
+        assert!(
+            pod.read(|r| head::relocated(r)).unwrap(),
+            "the mark is kept"
+        );
+    }
+
+    #[test]
+    fn a_partly_failed_rebuild_keeps_an_unrelocated_pods_head_and_one_ahead() {
+        // An unrelocated pod is relocated, not caught up, so its head is not
+        // this rule's; and a head past the rebuild's is never dropped, which
+        // could fork the repo from the mirror behind it.
+        let failing = [RepoRecord {
+            collection: "app.bsky.feed.post".into(),
+            rkey: "3kaaa".into(),
+            value: Err("the block is missing".into()),
+        }];
+        let old = Tid::new("3kaaaaaaaaaaa".to_string()).unwrap();
+        let (_dir, unrelocated) = pod();
+        unrelocated
+            .write(|w| head::write(w, "bafyrootold", &old))
+            .unwrap();
+        reconcile_at(&unrelocated, ROOT, WEBID, &failing, &at("3kbbbbbbbbbbb"));
+        assert_eq!(
+            unrelocated.read(|r| head::read(r)).unwrap().map(|h| h.root),
+            Some("bafyrootold".to_string()),
+            "unrelocated: kept"
+        );
+
+        let (_other, pod) = pod();
+        let ahead = Tid::new("3kccccccccccc".to_string()).unwrap();
+        pod.write(|w| {
+            head::write(w, "bafyrootahead", &ahead)?;
+            head::mark_relocated(w)
+        })
+        .unwrap();
+        reconcile_at(&pod, ROOT, WEBID, &failing, &at("3kbbbbbbbbbbb"));
+        assert_eq!(
+            pod.read(|r| head::read(r)).unwrap().map(|h| h.root),
+            Some("bafyrootahead".to_string()),
+            "ahead: kept"
         );
     }
 

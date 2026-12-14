@@ -171,6 +171,21 @@ pub fn mark_relocated(w: &mut PodWrite<'_>) -> Result<(), StoreError> {
     w.insert(&[statement(LAYOUT, LAYOUT_AT)])
 }
 
+/// Drop the head's root and rev and keep the layout mark (stage 4c, H10),
+/// on a relocated pod only; one that isn't is left as it is. Returns whether
+/// it dropped them. What a partly failed rebuild does (`resync::reconcile_at`):
+/// a headless pod is behind every mirror, and every catch-up of a headless
+/// pod rebuilds it whole and prunes, while a head left in place would claim
+/// the pod holds exactly that commit's records. The mark stays, so nothing
+/// relocates the pod again.
+pub fn forget(w: &mut PodWrite<'_>) -> Result<bool, StoreError> {
+    if !relocated(&*w)? {
+        return Ok(false);
+    }
+    w.replace_graph(GRAPH, &[statement(LAYOUT, LAYOUT_AT)])?;
+    Ok(true)
+}
+
 /// The current-head rule (H1): the higher rev wins; an absent pod head is
 /// behind; equal revs are the same commit, so they take the mirror's root
 /// and are not behind. TIDs order as their text does (`crate::tid`).

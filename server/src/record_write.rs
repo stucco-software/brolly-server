@@ -13,22 +13,26 @@
 //! 2. the member lock, and one task that holds it to the end;
 //! 3. one snapshot: the pod head, the mirror, and the base (H1's current
 //!    head), relocating an unrelocated pod first (H10);
-//! 4. the commit, signed against the base (`repo::apply`);
+//! 4. the commit, signed against the base (`repo::apply`), and, when the
+//!    pod is behind its mirror, the catch-up's diff of the two heads (H10);
 //! 5. the dirty mark (H4);
 //! 6. one `Pod::write`. The pod head must be exactly what step 3 read,
-//!    otherwise `HeadMoved`. Then the records, their ACLs, the owner's
-//!    profile triples, and the new head;
-//! 7. on `HeadMoved`, back to step 3, up to `WRITE_ATTEMPTS` times in all;
+//!    otherwise `HeadMoved`. Then the catch-up, the records, their ACLs,
+//!    the owner's profile triples, and the new head;
+//! 7. on `HeadMoved`, back to step 3, up to `WRITE_ATTEMPTS` times in all
+//!    (never with `swapCommit`). A refused write deletes the dirty row only
+//!    when nothing is unannounced and the pod is not behind;
 //! 8. `clear_dirty_in` and `announce_in` in one transaction, then the
 //!    broadcast.
 //!
 //! ATProto contributes the gate, `repo::apply`, the record resources and
 //! the head; it never takes the member lock. This module does (H2).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use atrium_repo::Cid;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::Response;
 use brolly_atproto::blocks::PodBlocks;
 use brolly_atproto::books::{self, Announced};
@@ -37,12 +41,13 @@ use brolly_atproto::head::{self, Current, PodHead};
 use brolly_atproto::ingest::{self, IngestError};
 use brolly_atproto::keys::SigningKey;
 use brolly_atproto::relocate::{self, RelocateError};
-use brolly_atproto::repo::{self, Applied, PlannedWrite, RepoError};
+use brolly_atproto::repo::{self, Applied, Change, PlannedWrite, RepoError};
 use brolly_atproto::tid::Tid;
-use brolly_atproto::{data_model, state};
+use brolly_atproto::{data_model, resync, state};
 use brolly_identity::db::{self, User};
 use brolly_identity::{routing, webid};
 use brolly_store::StoreError;
+use brolly_store::reserved::Class;
 use brolly_store::resources::{Pod, PodRead, PodWrite};
 use serde_json::Value;
 
@@ -96,8 +101,13 @@ pub(crate) enum Refused {
     Unrecorded,
     /// The relocation did not finish (H10).
     Relocating,
-    /// The pod head is behind the mirror; Task 4.2's catch-up replaces this.
-    Behind,
+    /// What the catch-up needs could not be read (H10): a repo block the
+    /// pod head or the mirror names, or a record in it with no `$type`.
+    /// The block store answers a missing block and a failed read alike, so
+    /// this is corruption or a storage fault; either way no request's. The
+    /// recovery pass's resync, which rebuilds from the mirror alone, repairs
+    /// a pod head that names a lost block. Logged where it is found.
+    Unreadable,
     /// The pod refused a record's resource as no record's place: the guard
     /// does not reserve it (`NotARecord`), or it is no place in the
     /// namespace (`Malformed`). The gate refuses these first, so reaching
@@ -126,7 +136,7 @@ pub async fn write(
 }
 
 /// A refusal in XRPC's shape. What the old path answered, it still answers
-/// (H8: "XRPC (unchanged)"); the catching-up 503 is this part's own.
+/// (H8: "XRPC (unchanged)"); the unreadable-repo 503 is this part's own.
 fn answer(refused: Refused) -> Response {
     match refused {
         Refused::NoRepo => xrpc::not_found("this repository does not exist"),
@@ -138,18 +148,11 @@ fn answer(refused: Refused) -> Response {
         Refused::Concurrent => xrpc::write_conflict(),
         Refused::Unrecorded => xrpc::unrecorded(),
         Refused::Relocating => xrpc::being_moved(),
-        Refused::Behind => {
-            let mut response = xrpc::xrpc_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "InternalServerError",
-                "this repository is catching up; try again shortly",
-            );
-            response.headers_mut().insert(
-                header::RETRY_AFTER,
-                HeaderValue::from_static(BEHIND_RETRY_AFTER),
-            );
-            response
-        }
+        Refused::Unreadable => xrpc::xrpc_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "InternalServerError",
+            "this repository could not be read; try again later",
+        ),
         Refused::NotARecord(why) => xrpc::invalid_request(&why),
         Refused::Unfinished => xrpc::xrpc_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -167,11 +170,6 @@ fn answer(refused: Refused) -> Response {
     }
 }
 
-/// Seconds a client waits before resending a write refused because the pod
-/// is catching up: the recovery pass runs every minute, but nothing landed,
-/// so an early retry is safe, as for `xrpc::unrecorded`.
-const BEHIND_RETRY_AFTER: &str = "2";
-
 /// Steps 2 to 8 for one batch, whichever surface it came from.
 ///
 /// Step 2: the member's lock, then one task that holds it to the end
@@ -179,12 +177,22 @@ const BEHIND_RETRY_AFTER: &str = "2";
 /// way through. `committed` carries the write out once its pod write has
 /// landed, so a task that dies after that still answers what landed. Its
 /// dirty row stays for the recovery pass.
+///
+/// A refusal settles the dirty row before the lock goes (H3 step 7,
+/// [`after_refusal`]). Not an unfinished pod write: nobody knows what it
+/// left, so its row stays for the pass to judge.
 pub(crate) async fn run(state: &AppState, user: &User, batch: Batch) -> Result<Written, Refused> {
     let serial = state.member_locks.lock(user.id).await;
     let (tell, committed) = tokio::sync::oneshot::channel();
     let (state, user) = (state.clone(), user.clone());
     let joined = crate::member_locks::finish_holding(serial, async move {
-        attempts(&state, &user, batch, tell).await
+        let answer = attempts(&state, &user, batch, tell).await;
+        if let Err(refused) = &answer
+            && !matches!(refused, Refused::Unfinished)
+        {
+            after_refusal(&state, &user).await;
+        }
+        answer
     })
     .await;
     settled(joined, committed)
@@ -236,19 +244,22 @@ async fn attempts(
         {
             return Err(Refused::SwapCommit);
         }
-        if base.current.pod_behind {
-            return Err(Refused::Behind);
-        }
-        let Prepared { applied, ops } =
-            prepare(state, user, &base, batch.writes.clone(), batch.author).await?;
+        let Prepared {
+            applied,
+            catch_up,
+            ops,
+        } = prepare(state, user, &base, batch.writes.clone(), batch.author).await?;
         // 5. The dirty mark, before the pod is touched (H4).
         if let Err(e) = books::mark_dirty(&state.pool, user.id).await {
             tracing::error!(error = %e, user = %user.id, "marking a member dirty failed; the write is refused");
             return Err(Refused::Unrecorded);
         }
+        #[cfg(feature = "test-hooks")]
+        seam::run(user.id).await;
         // 6. One pod write.
         let plan = PodPlan {
             expected: base.pod_head.clone(),
+            catch_up,
             ops,
             root: applied.commit.to_string(),
             rev: applied.rev.clone(),
@@ -321,8 +332,8 @@ fn look(pod: &Pod) -> Result<PodSeen, Refused> {
 /// Step 3. A pod not yet relocated (no layout mark) is relocated here, under
 /// the lock step 2 holds (`MemberLocks` is not re-entrant, so
 /// `relocate::run` never takes it), and the head is read again. A marked pod
-/// with no head is relocated already; it is behind its mirror, and
-/// Task 4.2's catch-up rebuilds it.
+/// with no head is relocated already; it is behind its mirror, and step 4's
+/// catch-up rebuilds it from the empty repo.
 async fn snapshot(state: &AppState, user: &User, pod: &Pod) -> Result<Snapshot, Refused> {
     let mut found = look(pod)?;
     if !found.relocated {
@@ -374,9 +385,21 @@ fn relocation_refused(e: RelocateError) -> Refused {
     }
 }
 
-/// What step 4 made: the signed commit, and its resource changes.
+/// H10's catch-up, when the base came from the mirror.
+#[derive(Default)]
+struct CatchUp {
+    /// The keys whose record differs between the pod head and the base.
+    ops: Vec<PodOp>,
+    /// With no pod head to diff from: every path the base holds. Step 6
+    /// first removes each record resource under `/~/at/` not among them.
+    prune_except: Option<HashSet<String>>,
+}
+
+/// What step 4 made: the signed commit, and the pod's half of it.
 struct Prepared {
     applied: Applied,
+    /// Empty unless the pod is behind.
+    catch_up: CatchUp,
     /// The write's own resource changes, in op order.
     ops: Vec<PodOp>,
 }
@@ -384,7 +407,8 @@ struct Prepared {
 /// Step 4: load the key and run `repo::apply` against the base. Block files
 /// are written here; an orphan from a lost race is harmless. `apply` checks
 /// `swapRecord` and create-on-occupied against the base's MST, which step 6
-/// makes sound by refusing a head that moved.
+/// makes sound by refusing a head that moved. The catch-up's MST walk also
+/// runs here, outside the transaction (H10).
 async fn prepare(
     state: &AppState,
     user: &User,
@@ -408,7 +432,95 @@ async fn prepare(
     .await
     .map_err(Refused::Repo)?;
     let ops = own_ops(&applied, author)?;
-    Ok(Prepared { applied, ops })
+    let catch_up = if base.current.pod_behind {
+        catch_up(state, user, base, root).await?
+    } else {
+        CatchUp::default()
+    };
+    Ok(Prepared {
+        applied,
+        catch_up,
+        ops,
+    })
+}
+
+/// H10's catch-up as step 6's first ops: every key whose record differs
+/// between the pod head and the base (the mirror), read now. With no pod
+/// head (the mark without `brolly:root`), that is every key the base holds,
+/// and step 6 also prunes what the base lacks. Only the old path leaves a
+/// pod behind (a failed pod copy, or a copy onto a pod already behind),
+/// and after Rollout 7 this goes with it. No canonical triples: catch-up is
+/// resync's write, not the member's.
+///
+/// The diff is sound only because a pod behind its mirror either holds
+/// exactly what its pod head's MST holds, or has no pod head. Two things
+/// leave a pod behind, and each keeps that:
+/// - the old path's pod copy, which is one transaction and lands nothing,
+///   records or head, unless the pod head is at the commit's base
+///   (`xrpc::ingest_written`, H4): a failed or refused copy leaves the pod
+///   at its head's MST;
+/// - the recovery pass's rebuild, which writes one record per transaction:
+///   when any of them fails it drops the pod head and keeps the layout mark
+///   (`resync::reconcile_at`), so a partly rebuilt pod is headless, not
+///   described by a head it no longer matches.
+///
+/// So the keys between the two heads are all that can differ, and with no
+/// pod head nothing is assumed: every record is rewritten and the rest
+/// pruned.
+///
+/// Every changed record is loaded here and written in step 6's one
+/// transaction, so both are bounded only by the repo's size (a pod with no
+/// head rewrites all of it). That is accepted for a path this rare: one
+/// write after a failed old-path copy, before the pass gets there.
+async fn catch_up(
+    state: &AppState,
+    user: &User,
+    base: &Snapshot,
+    to: Cid,
+) -> Result<CatchUp, Refused> {
+    let corrupt = |why: String| {
+        tracing::error!(
+            user = %user.id,
+            %why,
+            "a block the catch-up needs could not be read (repo corruption or a storage fault); the write is refused, and the recovery pass's resync may repair the pod"
+        );
+        Refused::Unreadable
+    };
+    let from = match &base.pod_head.0 {
+        Some((root, _)) => Some(
+            root.parse::<Cid>()
+                .map_err(|e| corrupt(format!("the pod head's root is not a CID: {e}")))?,
+        ),
+        None => None,
+    };
+    let mut blocks = repo_blocks(state, user)?;
+    let changes = repo::changes_between(&mut blocks, from, to)
+        .await
+        .map_err(|e| corrupt(e.to_string()))?;
+    // From nothing, every change is a put: the base's whole key set.
+    let prune_except = from.is_none().then(|| {
+        changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Put { path, .. } => Some(path.clone()),
+                Change::Remove { .. } => None,
+            })
+            .collect::<HashSet<_>>()
+    });
+    let mut ops = Vec::with_capacity(changes.len());
+    for change in changes {
+        ops.push(match change {
+            Change::Put { path, cid } => PodOp::Put {
+                value: repo::record_at(&mut blocks, cid)
+                    .await
+                    .map_err(|e| corrupt(format!("{path}: {e}")))?,
+                path,
+                canonical: false,
+            },
+            Change::Remove { path } => PodOp::Remove { path },
+        });
+    }
+    Ok(CatchUp { ops, prune_except })
 }
 
 fn repo_blocks(state: &AppState, user: &User) -> Result<PodBlocks, Refused> {
@@ -494,7 +606,9 @@ impl Places {
 struct PodPlan {
     /// The pod head graph exactly as step 3 read it.
     expected: HeadSeen,
-    /// In order: catch-up first (Task 4.2), then the write's own ops.
+    /// Written first, as resync would write it (H10).
+    catch_up: CatchUp,
+    /// Then the write's own ops.
     ops: Vec<PodOp>,
     /// The new head.
     root: String,
@@ -523,6 +637,8 @@ async fn land(pod: Arc<Pod>, places: Places, plan: PodPlan) -> Result<PodOutcome
 /// Why step 6's closure aborted its transaction.
 enum Abort {
     HeadMoved,
+    /// The catch-up failed: never the request's fault ([`catch_up_refused`]).
+    CatchUp(IngestError),
     Refused(IngestError),
 }
 
@@ -537,18 +653,22 @@ fn land_in_pod(pod: &Pod, places: &Places, plan: &PodPlan) -> Result<PodOutcome,
                 "the pod head moved since the snapshot".into(),
             ));
         }
-        for op in &plan.ops {
-            if let Err(e) = apply_op(w, places, op) {
-                let reason = e.to_string();
-                aborted = Some(Abort::Refused(e));
-                return Err(StoreError::Invalid(reason));
-            }
+        if let Err(e) = catch_up_in(w, places, &plan.catch_up) {
+            let reason = e.to_string();
+            aborted = Some(Abort::CatchUp(e));
+            return Err(StoreError::Invalid(reason));
+        }
+        if let Err(e) = plan.ops.iter().try_for_each(|op| apply_op(w, places, op)) {
+            let reason = e.to_string();
+            aborted = Some(Abort::Refused(e));
+            return Err(StoreError::Invalid(reason));
         }
         head::write(w, &plan.root, &plan.rev)
     });
     match (written, aborted) {
         (Ok(()), _) => Ok(PodOutcome::Written),
         (Err(_), Some(Abort::HeadMoved)) => Ok(PodOutcome::HeadMoved),
+        (Err(_), Some(Abort::CatchUp(e))) => Err(catch_up_refused(e)),
         (Err(_), Some(Abort::Refused(e))) => Err(pod_refused(e)),
         // A failed commit has not landed (the store's commit is atomic), so
         // this is a refusal, not "may have landed".
@@ -572,6 +692,21 @@ fn pod_refused(e: IngestError) -> Refused {
             "a plain write reached the record position {resource}: a bug"
         )),
         other => Refused::Internal(format!("the pod refused a record: {other}")),
+    }
+}
+
+/// A catch-up the pod refused. Its records come from the mirror, not the
+/// request, so a 400 would blame the wrong party: a record with no `$type`
+/// is the repo's own data unreadable as a record ([`Refused::Unreadable`]);
+/// anything else is the server's 500. Places the guard would refuse never
+/// get here: [`catch_up_in`] skips them.
+fn catch_up_refused(e: IngestError) -> Refused {
+    match e {
+        IngestError::NoType => {
+            tracing::error!(error = %e, "a record the catch-up read from the repo has no $type");
+            Refused::Unreadable
+        }
+        other => Refused::Internal(format!("the catch-up did not land: {other}")),
     }
 }
 
@@ -599,6 +734,58 @@ fn apply_op(w: &mut PodWrite<'_>, places: &Places, op: &PodOp) -> Result<(), Ing
         PodOp::Remove { .. } => {
             ingest::remove_resource(w, &places.root, &resource)?;
         }
+    }
+    Ok(())
+}
+
+/// H10's catch-up inside step 6, as `resync::reconcile` would leave the
+/// pod, so a write and the recovery pass catch a pod up to the same place.
+/// From no pod head, first every record resource under `/~/at/` the base
+/// lacks is removed. A record with no place under `/~/at/` (a pre-4b rkey
+/// naming an auxiliary) is skipped, and a place holding something that
+/// isn't that collection's record is kept: either would otherwise refuse
+/// the member's own write, or overwrite a file of theirs, for a key the
+/// write never named. Both are logged, as reconcile logs them. A record the
+/// pod already holds as the base does is not rewritten, so a Solid client
+/// sees no ETag change where nothing changed.
+fn catch_up_in(
+    w: &mut PodWrite<'_>,
+    places: &Places,
+    catch_up: &CatchUp,
+) -> Result<(), IngestError> {
+    if let Some(keep) = &catch_up.prune_except {
+        for (path, resource) in resync::record_resources(&*w, &places.root)? {
+            // What `remove_resource` would refuse is no record's place.
+            if keep.contains(&path) || w.classify(&resource)? != Class::Reserved {
+                continue;
+            }
+            ingest::remove_resource(w, &places.root, &resource)?;
+        }
+    }
+    for op in &catch_up.ops {
+        let path = match op {
+            PodOp::Put { path, .. } | PodOp::Remove { path } => path,
+        };
+        let Some((collection, rkey)) = path.split_once('/') else {
+            tracing::warn!(%path, "catch-up skips a repo key that names no record");
+            continue;
+        };
+        let resource = ingest::resource_iri(&places.root, collection, rkey);
+        if w.classify(&resource)? != Class::Reserved {
+            tracing::warn!(%resource, "catch-up skips a record with no place under /~/at/; it stays in the repo");
+            continue;
+        }
+        if w.meta(&resource)?.is_some() && !resync::is_record_resource(&*w, &resource, collection)?
+        {
+            tracing::warn!(%resource, "catch-up keeps what holds a record's place under /~/at/, and skips the record");
+            continue;
+        }
+        if let PodOp::Put { value, .. } = op
+            && ingest::read(&*w, &resource).as_ref() == Some(value)
+        {
+            continue;
+        }
+        apply_op(w, places, op)?;
     }
     Ok(())
 }
@@ -678,6 +865,100 @@ async fn announced(
     Ok(announced)
 }
 
+/// H3 step 7's rule for the dirty row after a refusal: delete it only when
+/// nothing is unannounced (`announced_rev` is the current head's rev) and
+/// nothing is missing from the pod (the pod head is not behind the mirror).
+/// Otherwise the row stays for the recovery pass.
+///
+/// Read fresh, under the lock, not from the last snapshot: a refused step 6
+/// rolled back its catch-up, so a pod that was behind still is, and a head
+/// another writer moved is what counts. The rule holds whoever marked the
+/// row, this write or an earlier failure, by the same reasoning the pass
+/// uses.
+async fn after_refusal(state: &AppState, user: &User) {
+    let pod_head = match state
+        .stores
+        .pod(user.id)
+        .and_then(|pod| pod.read(|r| head::read(r)))
+    {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(error = %e, user = %user.id, "a refused write could not read its pod head; its dirty row stays");
+            return;
+        }
+    };
+    let mirror = match state::load(&state.pool, user.id).await {
+        Ok(Some(mirror)) => mirror,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(error = %e, user = %user.id, "a refused write could not read its mirror; its dirty row stays");
+            return;
+        }
+    };
+    let current = head::current(pod_head.as_ref(), &mirror);
+    if mirror.announced_rev == current.rev
+        && !current.pod_behind
+        && let Err(e) = books::clear_dirty(&state.pool, user.id).await
+    {
+        tracing::warn!(error = %e, user = %user.id, "a refused write's dirty row was not deleted; the pass will");
+    }
+}
+
+/// A seam for tests (the `test-hooks` feature, which only this crate's own
+/// dev-dependency on itself enables): something to run between step 5 and
+/// step 6 of one member's write, standing in for a writer outside the
+/// member lock. Nothing in production moves a pod head without that lock,
+/// so this is the only deterministic way to make step 6 meet `HeadMoved`.
+/// Keyed by member, so tests running in parallel never see each other's
+/// hooks.
+#[cfg(feature = "test-hooks")]
+pub mod seam {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Mutex, PoisonError};
+
+    use uuid::Uuid;
+
+    type Hook = Box<dyn FnMut() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+    static BEFORE_POD_WRITE: Mutex<BTreeMap<Uuid, (usize, Hook)>> = Mutex::new(BTreeMap::new());
+
+    /// Run `hook` before each of `member`'s next `times` step-6 pod writes.
+    pub fn before_pod_write<F, Fut>(member: Uuid, times: usize, mut hook: F)
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if times == 0 {
+            return;
+        }
+        let hook: Hook = Box::new(move || Box::pin(hook()));
+        BEFORE_POD_WRITE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(member, (times, hook));
+    }
+
+    /// The seam itself. The map's lock is never held across the hook.
+    pub(super) async fn run(member: Uuid) {
+        let taken = BEFORE_POD_WRITE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&member);
+        let Some((times, mut hook)) = taken else {
+            return;
+        };
+        hook().await;
+        if times > 1 {
+            BEFORE_POD_WRITE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(member, (times - 1, hook));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,6 +1008,7 @@ mod tests {
         let (_dir, _stores, pod, places) = alices_pod();
         let plan = PodPlan {
             expected: (None, false),
+            catch_up: CatchUp::default(),
             ops: vec![
                 a_put("com.example.thing/fine"),
                 a_put("com.example.thing/foo.acl"),
@@ -790,6 +1072,7 @@ mod tests {
             .unwrap();
         let plan = PodPlan {
             expected: (None, false),
+            catch_up: CatchUp::default(),
             ops: vec![a_put("com.example.thing/fine")],
             root: "bafyreinew".into(),
             rev: Tid::new("3kbbbbbbbbbbb".to_string()).unwrap(),
@@ -807,6 +1090,233 @@ mod tests {
             pod.read(|r| head::read(r)).unwrap().map(|h| h.root),
             Some("bafyreimoved".to_string())
         );
+    }
+
+    #[test]
+    fn a_catch_up_leaves_what_resync_would_leave_and_the_write_still_lands() {
+        // H10: a write's catch-up and the recovery pass's resync end in the
+        // same pod. From no pod head, a record resource the base lacks is
+        // pruned; a member's own resource at a record's place is kept, both
+        // from the prune and from the base's record for that place; a record
+        // with no place under /~/at/ is skipped. None of them refuses the
+        // member's own write.
+        let (_dir, _stores, pod, places) = alices_pod();
+        let at = |rkey: &str| ingest::resource_iri(&places.root, "com.example.thing", rkey);
+        let value = serde_json::json!({"$type": "com.example.thing", "x": 1});
+        // Not this collection's record: another lexicon's marker.
+        let theirs = serde_json::json!({"$type": "com.example.other", "y": 2});
+        ingest::in_one_write(&pod, |w| {
+            for rkey in ["stale", "rewritten"] {
+                ingest::write_resource(w, &value, &at(rkey), &places.webid)?;
+            }
+            for rkey in ["theirs", "also-theirs"] {
+                ingest::write_resource(w, &theirs, &at(rkey), &places.webid)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let keep = [
+            "com.example.thing/rewritten",
+            "com.example.thing/theirs",
+            "com.example.thing/old.acl",
+        ];
+        let plan = PodPlan {
+            expected: (None, false),
+            catch_up: CatchUp {
+                ops: vec![
+                    a_put("com.example.thing/rewritten"),
+                    a_put("com.example.thing/theirs"),
+                    a_put("com.example.thing/old.acl"),
+                    PodOp::Remove {
+                        path: "com.example.thing/also-theirs".into(),
+                    },
+                ],
+                prune_except: Some(keep.into_iter().map(str::to_string).collect()),
+            },
+            ops: vec![a_put("com.example.thing/mine")],
+            root: "bafyreinew".into(),
+            rev: rev(),
+        };
+
+        assert_eq!(
+            land_in_pod(&pod, &places, &plan).unwrap(),
+            PodOutcome::Written
+        );
+        let read = pod.read_store();
+        assert!(read.meta(&at("stale")).unwrap().is_none(), "pruned");
+        for rkey in ["rewritten", "mine"] {
+            assert_eq!(
+                ingest::read(&read, &at(rkey)),
+                Some(value.clone()),
+                "{rkey}"
+            );
+        }
+        for rkey in ["theirs", "also-theirs"] {
+            assert_eq!(
+                ingest::read(&read, &at(rkey)),
+                Some(theirs.clone()),
+                "{rkey} is kept, untouched"
+            );
+        }
+        assert!(read.meta(&at("old.acl")).unwrap().is_none(), "skipped");
+        assert_eq!(
+            head::read(&read).unwrap().map(|h| h.root),
+            Some("bafyreinew".to_string())
+        );
+    }
+
+    #[test]
+    fn a_refusal_after_the_catch_up_ran_rolls_the_catch_up_back_too() {
+        // H3 step 6, H10: the catch-up and the prune are part of the one pod
+        // write, so the write's own op refused after them leaves the pod as
+        // it was: the pruned record still there, the caught-up one unwritten,
+        // the head unmoved. A pod that was behind still is.
+        let (_dir, _stores, pod, places) = alices_pod();
+        let at = |rkey: &str| ingest::resource_iri(&places.root, "com.example.thing", rkey);
+        let value = serde_json::json!({"$type": "com.example.thing", "x": 1});
+        ingest::in_one_write(&pod, |w| {
+            ingest::write_resource(w, &value, &at("stale"), &places.webid)
+        })
+        .unwrap();
+        let plan = PodPlan {
+            expected: (None, false),
+            catch_up: CatchUp {
+                ops: vec![a_put("com.example.thing/caught-up")],
+                prune_except: Some(HashSet::from(["com.example.thing/caught-up".to_string()])),
+            },
+            ops: vec![a_put("com.example.thing/foo.acl")],
+            root: "bafyreinew".into(),
+            rev: rev(),
+        };
+
+        let refused = land_in_pod(&pod, &places, &plan).unwrap_err();
+        assert!(matches!(refused, Refused::NotARecord(_)), "{refused:?}");
+        let read = pod.read_store();
+        assert_eq!(
+            ingest::read(&read, &at("stale")),
+            Some(value),
+            "the prune rolled back"
+        );
+        assert!(
+            read.meta(&at("caught-up")).unwrap().is_none(),
+            "the catch-up rolled back"
+        );
+        assert_eq!(head::read(&read).unwrap(), None, "no head moved");
+    }
+
+    #[test]
+    fn a_prune_reaches_a_collection_the_base_never_held() {
+        // H10 from no pod head: the base's key set decides, so a record in
+        // a collection the base has no key in at all is removed too.
+        let (_dir, _stores, pod, places) = alices_pod();
+        let elsewhere = ingest::resource_iri(&places.root, "com.example.elsewhere", "gone");
+        let kept = ingest::resource_iri(&places.root, "com.example.thing", "kept");
+        ingest::in_one_write(&pod, |w| {
+            ingest::write_resource(
+                w,
+                &serde_json::json!({"$type": "com.example.elsewhere"}),
+                &elsewhere,
+                &places.webid,
+            )?;
+            ingest::write_resource(
+                w,
+                &serde_json::json!({"$type": "com.example.thing", "x": 1}),
+                &kept,
+                &places.webid,
+            )
+        })
+        .unwrap();
+        let plan = PodPlan {
+            expected: (None, false),
+            catch_up: CatchUp {
+                ops: vec![a_put("com.example.thing/kept")],
+                prune_except: Some(HashSet::from(["com.example.thing/kept".to_string()])),
+            },
+            ops: vec![],
+            root: "bafyreinew".into(),
+            rev: rev(),
+        };
+
+        assert_eq!(
+            land_in_pod(&pod, &places, &plan).unwrap(),
+            PodOutcome::Written
+        );
+        let read = pod.read_store();
+        assert!(read.meta(&elsewhere).unwrap().is_none(), "pruned");
+        assert!(read.meta(&kept).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_catch_up_leaves_a_record_the_pod_already_holds_as_it_is() {
+        // H10: a catch-up put whose record the pod already holds, as the
+        // base does, is not rewritten, so its version (a Solid client's
+        // ETag) does not move.
+        let (_dir, _stores, pod, places) = alices_pod();
+        let same = ingest::resource_iri(&places.root, "com.example.thing", "same");
+        ingest::in_one_write(&pod, |w| {
+            ingest::write_resource(
+                w,
+                &serde_json::json!({"$type": "com.example.thing", "x": 1}),
+                &same,
+                &places.webid,
+            )
+        })
+        .unwrap();
+        let version = pod.read(|r| r.meta(&same)).unwrap().unwrap().version;
+        let plan = PodPlan {
+            expected: (None, false),
+            catch_up: CatchUp {
+                ops: vec![a_put("com.example.thing/same")],
+                prune_except: None,
+            },
+            ops: vec![],
+            root: "bafyreinew".into(),
+            rev: rev(),
+        };
+
+        assert_eq!(
+            land_in_pod(&pod, &places, &plan).unwrap(),
+            PodOutcome::Written
+        );
+        assert_eq!(
+            pod.read(|r| r.meta(&same)).unwrap().unwrap().version,
+            version
+        );
+    }
+
+    #[test]
+    fn a_catch_up_whose_record_has_no_type_is_unreadable_not_the_requests_400() {
+        let (_dir, _stores, pod, places) = alices_pod();
+        let plan = PodPlan {
+            expected: (None, false),
+            catch_up: CatchUp {
+                ops: vec![PodOp::Put {
+                    path: "com.example.thing/untyped".into(),
+                    value: serde_json::json!({"x": 1}),
+                    canonical: false,
+                }],
+                prune_except: None,
+            },
+            ops: vec![a_put("com.example.thing/mine")],
+            root: "bafyreinew".into(),
+            rev: rev(),
+        };
+        let refused = land_in_pod(&pod, &places, &plan).unwrap_err();
+        assert!(matches!(refused, Refused::Unreadable), "{refused:?}");
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_seam_hook_for_no_writes_never_runs() {
+        let member = uuid::Uuid::new_v4();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&ran);
+        seam::before_pod_write(member, 0, move || {
+            let seen = Arc::clone(&seen);
+            async move { seen.store(true, std::sync::atomic::Ordering::SeqCst) }
+        });
+        seam::run(member).await;
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     fn fails() -> Result<u32, Refused> {
@@ -849,14 +1359,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catching_up_asks_the_client_to_retry_shortly() {
-        let response = answer(Refused::Behind);
-        assert_eq!(
-            response.headers().get(header::RETRY_AFTER).unwrap(),
-            BEHIND_RETRY_AFTER
+    async fn an_unreadable_repo_is_a_503_and_no_requests_fault() {
+        // H10: an unreadable block is no request's fault, and no retry
+        // within seconds will fix it.
+        let response = answer(Refused::Unreadable);
+        assert!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
         );
         let (status, body) = status_and_error(response).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"], "InternalServerError");
+        assert_eq!(
+            body["message"],
+            "this repository could not be read; try again later"
+        );
     }
 }

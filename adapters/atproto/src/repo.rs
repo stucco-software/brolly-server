@@ -933,6 +933,66 @@ pub async fn entries(blocks: &mut PodBlocks, root: Cid) -> Result<Vec<(String, C
     Ok(out)
 }
 
+/// One key that differs between two heads (stage 4c, H10's catch-up).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// `to` holds `cid` at `path`, where `from` held nothing or another record.
+    Put { path: String, cid: Cid },
+    /// `from` held a record at `path`, and `to` holds none.
+    Remove { path: String },
+}
+
+/// What changed from the repo at `from` to the repo at `to` (both head
+/// commits; `None` is the empty repo), in key order.
+///
+/// Both MSTs' keys are walked, which reads their node blocks and no record
+/// block, and the two sorted lists are merged. A catch-up then writes the
+/// difference, not the repo (stage 4c, H3 step 6). The walk runs outside
+/// the pod transaction.
+pub async fn changes_between(
+    blocks: &mut PodBlocks,
+    from: Option<Cid>,
+    to: Cid,
+) -> Result<Vec<Change>, RepoError> {
+    use std::cmp::Ordering;
+
+    let old = match from {
+        Some(from) => entries(blocks, from).await?,
+        None => Vec::new(),
+    };
+    let new = entries(blocks, to).await?;
+    let (mut old, mut new) = (old.into_iter().peekable(), new.into_iter().peekable());
+    let mut changes = Vec::new();
+    loop {
+        let order = match (old.peek(), new.peek()) {
+            (None, None) => break,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some((was, _)), Some((is, _))) => was.cmp(is),
+        };
+        match order {
+            Ordering::Less => {
+                if let Some((path, _)) = old.next() {
+                    changes.push(Change::Remove { path });
+                }
+            }
+            Ordering::Greater => {
+                if let Some((path, cid)) = new.next() {
+                    changes.push(Change::Put { path, cid });
+                }
+            }
+            Ordering::Equal => {
+                if let (Some((_, was)), Some((path, cid))) = (old.next(), new.next())
+                    && was != cid
+                {
+                    changes.push(Change::Put { path, cid });
+                }
+            }
+        }
+    }
+    Ok(changes)
+}
+
 /// The record block `cid`, as the wire carries it (`data_model::to_json`) —
 /// what `list_records` answers for one entry.
 pub async fn record_at(blocks: &mut PodBlocks, cid: Cid) -> Result<Value, RepoError> {
@@ -2519,5 +2579,80 @@ mod tests {
             .unwrap();
         assert_eq!(applied.ops[0].status, Some(Status::Valid));
         assert_eq!(applied.ops[1].status, Some(Status::Unknown));
+    }
+
+    #[tokio::test]
+    async fn changes_between_two_heads_are_exactly_the_keys_that_differ() {
+        // Stage 4c, H10's catch-up inside a write: only the keys whose
+        // record differs between the two heads, in key order.
+        let (_dir, manager, user) = fixture();
+        let key = SigningKey::generate();
+        let (genesis_root, genesis) = create(blocks(&manager, user), DID, &key).await.unwrap();
+        let first = apply(
+            blocks(&manager, user),
+            genesis_root,
+            &key,
+            vec![
+                a_put("com.example.thing", "a", "kept").unwrap(),
+                a_put("com.example.thing", "b", "changed").unwrap(),
+                a_put("com.example.thing", "c", "removed").unwrap(),
+            ],
+            &genesis,
+        )
+        .await
+        .unwrap();
+        let second = apply(
+            blocks(&manager, user),
+            first.commit,
+            &key,
+            vec![
+                a_put("com.example.thing", "b", "changed again").unwrap(),
+                PlannedWrite::delete("com.example.thing", "c").unwrap(),
+                a_put("com.example.thing", "d", "added").unwrap(),
+            ],
+            &first.rev,
+        )
+        .await
+        .unwrap();
+        let cid_of = |path: &str| {
+            second
+                .ops
+                .iter()
+                .find(|op| op.path == path)
+                .and_then(|op| op.record_cid)
+                .unwrap()
+        };
+
+        let mut store = blocks(&manager, user);
+        assert_eq!(
+            changes_between(&mut store, Some(first.commit), second.commit)
+                .await
+                .unwrap(),
+            vec![
+                Change::Put {
+                    path: "com.example.thing/b".into(),
+                    cid: cid_of("com.example.thing/b"),
+                },
+                Change::Remove {
+                    path: "com.example.thing/c".into(),
+                },
+                Change::Put {
+                    path: "com.example.thing/d".into(),
+                    cid: cid_of("com.example.thing/d"),
+                },
+            ]
+        );
+        assert!(
+            changes_between(&mut store, Some(second.commit), second.commit)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a head against itself has nothing to catch up"
+        );
+        let everything = changes_between(&mut store, None, first.commit)
+            .await
+            .unwrap();
+        assert_eq!(everything.len(), 3, "from no head, every record");
+        assert!(everything.iter().all(|c| matches!(c, Change::Put { .. })));
     }
 }

@@ -414,10 +414,15 @@ From Rollout 2 it keeps the same books as the new path:
   its base rev, `#sync` otherwise), so a second old-path write can't paper
   over a first one's lost announcement by setting `announced_rev` past
   it;
-- its pod copy is one `Pod::write` that always writes the ops' records, as
-  today, and writes the pod head only if the pod head equals the commit's
-  base. An absent or older pod head means the pod is already behind; the
-  records still land, the head stays behind, and the pass catches it up;
+- its pod copy is one `Pod::write` that writes the ops' records and the
+  pod head only if the pod head equals the commit's base. An absent or
+  older pod head means the pod is already behind; the copy lands nothing,
+  the head stays behind, and the pass catches it up. _Amended 2026-12-14
+  (plan (a), Task 4.2's review): the copy used to land the records anyway.
+  That broke what H3's catch-up relies on, that a pod holds exactly what
+  its pod head's MST holds: a record created and copied while behind, then
+  deleted by a copy that failed, was named by neither head, so a diff
+  between them never removed it._
 - after its pod copy, in its own statement, it deletes its dirty row only
   when its announcement took the `#commit` branch and its pod copy landed
   with the head. The old path announces *before* its pod copy, so clearing
@@ -747,7 +752,18 @@ layout says they live (the old root children before `brolly:layout`,
 the old path's failed pod copy leaves a pod behind, and that marks the
 member dirty (Rollout 2), so the pass finds every such pod. H3's step 6
 also runs catch-up inside its own transaction when its base came from the
-mirror (the MST walk is in step 4, outside the transaction). After Rollout
+mirror (the MST walk is in step 4, outside the transaction). Step 6 writes
+only the keys whose record differs between `P`'s MST and `M`'s, which is
+sound because a pod behind its mirror either holds exactly `P`'s records
+or has no `P`. Two things leave a pod behind, and each keeps that: the old
+path's pod copy is one transaction that lands nothing unless `P` is at the
+commit's base (H4), so a failed or refused copy leaves the pod at `P`; and
+the pass's catch-up writes one record per transaction, so when any of them
+fails it drops `brolly:root` and the rev and keeps the layout mark, leaving
+the pod headless rather than at a `P` it no longer matches. With no `P`,
+step 6 (and the pass) rewrites every record and removes the rest, and the
+kept mark means nothing relocates the pod again. _Amended 2026-12-14
+(plan (a), Task 4.2's review)._ After Rollout
 step 7 there is no old path, and catch-up is deleted along with it. That
 waits until every pod is relocated and no dirty row is left, which one
 Postgres query answers: a pod behind its mirror always has a dirty row

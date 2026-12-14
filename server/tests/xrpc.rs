@@ -3586,24 +3586,50 @@ async fn the_write_after_a_lost_announcement_announces_a_sync_and_keeps_the_row(
 }
 
 #[tokio::test]
-async fn a_write_to_a_pod_whose_head_is_behind_copies_its_records_and_keeps_the_row() {
-    // The pod head is absent (a pod from before it, or a lost copy): the
-    // records still land, the head stays behind, and the pass catches it
-    // up (H4, the old path's books).
-    let h = harness().await;
+async fn a_write_to_a_pod_whose_head_is_behind_lands_nothing_there_and_keeps_the_row() {
+    // The pod head is absent (a lost head graph): the old path's copy lands
+    // nothing, records or head, so the pod still holds exactly what its
+    // head's MST holds (none here: it is rebuilt whole). The row stays, and
+    // the pass brings the pod to the mirror (H4, H10; Task 4.2's review: a
+    // record copied while behind and then deleted by a failed copy would be
+    // named by neither head, and the sequence's catch-up diffs the two).
+    // The old path's own behaviour, so the old path whatever the env says.
+    let h = harness_built(None, None, false).await;
     let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, POST, &tid(1), post("level")).await;
     lose_the_pod_head(&h, user_id);
-    create(&h, &cookie, POST, &tid(1), post("copied, headless")).await;
+    create(&h, &cookie, POST, &tid(2), post("not copied, headless")).await;
 
     let pod = h.stores.pod(user_id).unwrap();
     assert_eq!(
-        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(1))).unwrap()["text"],
-        "copied, headless"
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(2))),
+        None,
+        "the copy landed nothing"
     );
     assert_eq!(brolly_atproto::head::read(&pod.read_store()).unwrap(), None);
     assert!(is_dirty(&h, user_id).await);
     let (rev, announced) = mirror_books(&h, user_id).await;
     assert_eq!(announced, rev, "the announcement itself was in order");
+
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(
+        report,
+        PassReport {
+            dirty: 1,
+            caught_up: 1,
+            cleared: 1,
+            ..PassReport::default()
+        }
+    );
+    for (rkey, text) in [(tid(1), "level"), (tid(2), "not copied, headless")] {
+        assert_eq!(
+            brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &rkey)).unwrap()["text"],
+            text
+        );
+    }
+    assert_pod_head_at_the_mirror(&h, user_id, "the pass").await;
+    assert_pod_holds_its_head(&h, user_id).await;
+    assert!(!is_dirty(&h, user_id).await);
 }
 
 #[tokio::test]
@@ -9216,12 +9242,14 @@ async fn every_xrpc_write_moves_the_pod_head_with_the_mirror() {
 }
 
 #[tokio::test]
-async fn a_pod_head_not_at_the_commits_base_stays_put_and_the_records_still_land() {
-    // Stage 4c, H4's old path: the head moves only from the commit's base.
-    // A pod head that is absent (a pod from before this part) or behind (an
-    // earlier pod copy failed) is left for catch-up, and the records land
-    // anyway.
-    let h = harness().await;
+async fn a_pod_head_not_at_the_commits_base_stays_put_and_nothing_lands() {
+    // Stage 4c, H4's old path: the copy lands only from the commit's base.
+    // A pod head that is absent (a lost head graph) or behind (an earlier
+    // pod copy failed) is left for catch-up, and so are the records: the
+    // pod keeps holding exactly what its head's MST holds (Task 4.2's
+    // review; it used to land the records anyway). The old path's own
+    // behaviour, so the old path whatever the env says.
+    let h = harness_built(None, None, false).await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     let pod = h.stores.pod(user_id).unwrap();
 
@@ -9229,8 +9257,9 @@ async fn a_pod_head_not_at_the_commits_base_stays_put_and_the_records_still_land
     lose_the_pod_head(&h, user_id);
     create(&h, &cookie, POST, FIVE[0], post("no head")).await;
     assert_eq!(
-        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, FIVE[0])).unwrap()["text"],
-        "no head"
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, FIVE[0])),
+        None,
+        "no head, no copy"
     );
     assert_eq!(
         pod_head(&h, user_id),
@@ -9245,8 +9274,9 @@ async fn a_pod_head_not_at_the_commits_base_stays_put_and_the_records_still_land
     delete_from_the_repo_only(&h, user_id, POST, FIVE[0]).await;
     create(&h, &cookie, POST, FIVE[1], post("behind")).await;
     assert_eq!(
-        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, FIVE[1])).unwrap()["text"],
-        "behind"
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, FIVE[1])),
+        None,
+        "behind, no copy"
     );
     let head = pod_head(&h, user_id).unwrap();
     assert_eq!(
@@ -10578,4 +10608,1031 @@ async fn a_swap_commit_that_misses_the_head_lands_nothing_through_the_sequence()
         "no new firehose row"
     );
     assert!(!sequence_dirty(&h, user_id).await, "nothing was marked");
+}
+
+// --- stage 4c: moved heads, the refusal rule, catch-up inside the write ---
+
+/// The invariant the sequence's catch-up rests on (stage 4c, H10, Task
+/// 4.2's review): alice's pod holds exactly the records her pod head's MST
+/// holds, no more and no fewer, each as the repo committed it.
+async fn assert_pod_holds_its_head(h: &Harness, user_id: uuid::Uuid) {
+    let pod = h.stores.pod(user_id).unwrap();
+    let head = pod
+        .read(|r| brolly_atproto::head::read(r))
+        .unwrap()
+        .expect("a pod head");
+    let mut blocks = brolly_atproto::blocks::PodBlocks::new(h.stores.repo_blocks(user_id).unwrap());
+    let entries = brolly_atproto::repo::entries(&mut blocks, head.root.parse().unwrap())
+        .await
+        .unwrap();
+    let root = brolly_identity::routing::storage_root("alice", BASE);
+    let held: std::collections::BTreeMap<String, String> = pod
+        .read(|r| brolly_atproto::resync::record_resources(r, &root))
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        held.keys().collect::<Vec<_>>(),
+        entries.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        "the pod's records are the head's keys, both ways"
+    );
+    for (path, cid) in entries {
+        let committed = brolly_atproto::repo::record_at(&mut blocks, cid)
+            .await
+            .unwrap();
+        assert_eq!(
+            brolly_atproto::ingest::read(&pod.read_store(), &held[&path]),
+            Some(committed),
+            "{path}"
+        );
+    }
+}
+
+/// A commit on top of alice's mirror that nobody has landed: its blocks are
+/// written, and neither the pod head nor the mirror points at it. Every test
+/// here starts with the pod head level with the mirror.
+async fn a_commit_nobody_landed(
+    h: &Harness,
+    user_id: uuid::Uuid,
+    writes: Vec<brolly_atproto::repo::PlannedWrite>,
+) -> (
+    brolly_atproto::state::RepoState,
+    brolly_atproto::repo::Applied,
+) {
+    let base = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = signing_key_of(h, "alice").await;
+    let blocks = brolly_atproto::blocks::PodBlocks::new(h.stores.repo_blocks(user_id).unwrap());
+    let applied = brolly_atproto::repo::apply(
+        blocks,
+        base.root_cid.parse().unwrap(),
+        &key,
+        writes,
+        &base.rev,
+    )
+    .await
+    .unwrap();
+    (base, applied)
+}
+
+/// Land `applied` in alice's pod alone, its records and the pod head in one
+/// write, as a writer outside the member lock would.
+fn land_in_the_pod_only(
+    stores: &brolly_store::StoreManager,
+    user_id: uuid::Uuid,
+    applied: &brolly_atproto::repo::Applied,
+) {
+    use brolly_atproto::ingest;
+    let pod = stores.pod(user_id).unwrap();
+    let root = brolly_identity::routing::storage_root("alice", BASE);
+    let webid = brolly_identity::webid::webid("alice", BASE);
+    ingest::in_one_write(&pod, |w| {
+        for op in &applied.ops {
+            let (collection, rkey) = op.path.split_once('/').unwrap();
+            let resource = ingest::resource_iri(&root, collection, rkey);
+            match &op.record {
+                Some(record) => {
+                    let value = brolly_atproto::data_model::to_json(record);
+                    ingest::write_resource(w, &value, &resource, &webid)?;
+                }
+                None => {
+                    ingest::remove_resource(w, &root, &resource)?;
+                }
+            }
+        }
+        brolly_atproto::head::write(w, &applied.commit.to_string(), &applied.rev)?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Move alice's mirror from `base` to `applied` and announce it as a
+/// `#commit`, as the old path does before its pod copy (spec H4).
+async fn advance_and_announce(
+    pool: &sqlx::PgPool,
+    user_id: uuid::Uuid,
+    base: &brolly_atproto::state::RepoState,
+    applied: &brolly_atproto::repo::Applied,
+) {
+    brolly_atproto::state::advance(
+        pool,
+        user_id,
+        &base.root_cid,
+        &applied.commit.to_string(),
+        &applied.rev,
+    )
+    .await
+    .unwrap();
+    let did = format!("did:web:alice.{BASE}");
+    let (commit_cid, prev_data) = (applied.commit.to_string(), applied.prev_data.to_string());
+    let commit = brolly_atproto::firehose::NewCommit {
+        did: &did,
+        commit_cid: &commit_cid,
+        prev_cid: Some(&base.root_cid),
+        rev: &applied.rev,
+        since_rev: Some(&applied.since_rev),
+        prev_data: Some(&prev_data),
+        ops: applied
+            .ops
+            .iter()
+            .map(|op| brolly_atproto::firehose::NewOp {
+                action: op.action,
+                path: op.path.clone(),
+                record_cid: op.record_cid.map(|cid| cid.to_string()),
+                prev_cid: op.prev_cid.map(|cid| cid.to_string()),
+            })
+            .collect(),
+    };
+    let mut tx = pool.begin().await.unwrap();
+    brolly_atproto::books::announce_in(&mut tx, user_id, &base.rev, &commit)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// A planned create of a post, for the setups above.
+fn planned_post(rkey: &str, text: &str) -> brolly_atproto::repo::PlannedWrite {
+    brolly_atproto::repo::PlannedWrite::create(
+        "app.bsky.feed.post",
+        Some(rkey),
+        &post(text),
+        brolly_atproto::record::Validate::Optimistic,
+    )
+    .unwrap()
+}
+
+/// A counter for the seam's hook to bump.
+fn a_counter() -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0))
+}
+
+fn count(counter: &std::sync::atomic::AtomicUsize) -> usize {
+    counter.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn a_pod_head_moved_under_a_write_is_retried_from_a_fresh_snapshot() {
+    // H3 step 7: another writer lands a commit in the pod between this
+    // write's snapshot and its pod write. Step 6 sees the head moved and
+    // refuses its whole transaction; the write starts again from step 3, on
+    // top of the competitor. The competitor was never announced, so step 8
+    // announces with a #sync at the new head, not a #commit (H4).
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("first")).await;
+    let (_, competitor) =
+        a_commit_nobody_landed(&h, user_id, vec![planned_post(&tid(2), "the competitor")]).await;
+    let moves = a_counter();
+    {
+        let (stores, moves) = (
+            std::sync::Arc::clone(&h.stores),
+            std::sync::Arc::clone(&moves),
+        );
+        brolly_server::record_write::seam::before_pod_write(user_id, 1, move || {
+            let (stores, moves, landed) = (
+                std::sync::Arc::clone(&stores),
+                std::sync::Arc::clone(&moves),
+                competitor.clone(),
+            );
+            async move {
+                moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                land_in_the_pod_only(&stores, user_id, &landed);
+            }
+        });
+    }
+    let before = commits(&h.db.pool).await.len();
+
+    let mine = create(&h, &cookie, "app.bsky.feed.post", &tid(3), post("mine")).await;
+
+    assert_eq!(count(&moves), 1);
+    for (rkey, text) in [(tid(2), "the competitor"), (tid(3), "mine")] {
+        assert_eq!(
+            record_value(&h, "app.bsky.feed.post", &rkey).await["text"],
+            text
+        );
+        assert_eq!(
+            served_record(&h, &path_of("app.bsky.feed.post", &rkey)).await["text"],
+            text
+        );
+    }
+    let (cid, rev) = landed_commit(&mine);
+    assert_books_settled(&h, user_id, &cid, &rev).await;
+    assert_pod_holds_its_head(&h, user_id).await;
+    assert_eq!(
+        commits(&h.db.pool).await.len(),
+        before,
+        "no #commit: the competitor was never announced"
+    );
+    match brolly_atproto::firehose::since(&h.db.pool, None, 100)
+        .await
+        .unwrap()
+        .pop()
+    {
+        Some(brolly_atproto::firehose::Event::Sync(sync)) => {
+            assert_eq!(
+                (sync.commit_cid.as_str(), sync.rev.as_str()),
+                (cid.as_str(), rev.as_str())
+            );
+        }
+        other => panic!("a #sync at the new head, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_head_that_keeps_moving_is_a_concurrent_write_after_three_attempts() {
+    // H3 step 7: WRITE_ATTEMPTS (3) attempts in all, then 409
+    // ConcurrentWrite. The head the hook left is unannounced, so the refused
+    // write keeps its dirty row for the pass.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("first")).await;
+    let mirror = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let moves = a_counter();
+    {
+        let (stores, moves) = (
+            std::sync::Arc::clone(&h.stores),
+            std::sync::Arc::clone(&moves),
+        );
+        brolly_server::record_write::seam::before_pod_write(user_id, 3, move || {
+            let (stores, moves) = (
+                std::sync::Arc::clone(&stores),
+                std::sync::Arc::clone(&moves),
+            );
+            async move {
+                moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let pod = stores.pod(user_id).unwrap();
+                pod.write(|w| {
+                    let now = brolly_atproto::head::read(&*w)?.expect("a pod head");
+                    brolly_atproto::head::write(
+                        w,
+                        &now.root,
+                        &brolly_atproto::tid::mint_after(&now.rev),
+                    )
+                })
+                .unwrap();
+            }
+        });
+    }
+    let before = commits(&h.db.pool).await.len();
+
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(2), "record": post("never lands")}),
+        Some(&cookie),
+    )
+    .await;
+
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert_eq!(r.json()["error"], "ConcurrentWrite");
+    assert_eq!(count(&moves), 3, "three attempts, no more");
+    assert_eq!(commits(&h.db.pool).await.len(), before);
+    let after = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (after.root_cid, after.rev),
+        (mirror.root_cid.clone(), mirror.rev)
+    );
+    assert_eq!(
+        sequence_pod_head(&h, user_id).map(|(root, _, _)| root),
+        Some(mirror.root_cid),
+        "only the hook moved the pod head"
+    );
+    let missing = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(2)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert!(
+        sequence_dirty(&h, user_id).await,
+        "something is unannounced: the row stays"
+    );
+}
+
+#[tokio::test]
+async fn a_swap_commit_whose_head_moved_is_invalid_swap_and_clears_its_own_row() {
+    // H3 step 7: a write naming swapCommit is never retried. Refused at step
+    // 6, after its dirty mark, it leaves the pod, the head, the mirror and
+    // the firehose as the competitor left them. Everything that landed was
+    // announced and the pod is not behind, so it deletes its own row.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let first = create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("first")).await;
+    let (head0, _) = landed_commit(&first);
+    let (base, competitor) =
+        a_commit_nobody_landed(&h, user_id, vec![planned_post(&tid(2), "the competitor")]).await;
+    let moves = a_counter();
+    {
+        let (stores, pool, moves) = (
+            std::sync::Arc::clone(&h.stores),
+            h.db.pool.clone(),
+            std::sync::Arc::clone(&moves),
+        );
+        let competitor = competitor.clone();
+        brolly_server::record_write::seam::before_pod_write(user_id, 1, move || {
+            let (stores, pool, moves, base, landed) = (
+                std::sync::Arc::clone(&stores),
+                pool.clone(),
+                std::sync::Arc::clone(&moves),
+                base.clone(),
+                competitor.clone(),
+            );
+            async move {
+                moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                land_in_the_pod_only(&stores, user_id, &landed);
+                advance_and_announce(&pool, user_id, &base, &landed).await;
+            }
+        });
+    }
+    let before = commits(&h.db.pool).await.len();
+
+    let refused = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.swapCommit",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(3), "record": post("refused"),
+               "commitCid": head0}),
+        Some(&cookie),
+    )
+    .await;
+
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused.text()
+    );
+    assert_eq!(refused.json()["error"], "InvalidSwap");
+    assert_eq!(
+        refused.json()["message"],
+        "swapCommit did not match the current repo commit"
+    );
+    assert_eq!(count(&moves), 1, "never retried");
+    // The competitor's books, untouched, and no dirty row.
+    assert_books_settled(
+        &h,
+        user_id,
+        &competitor.commit.to_string(),
+        competitor.rev.as_str(),
+    )
+    .await;
+    let events = commits(&h.db.pool).await;
+    assert_eq!(events.len(), before + 1, "only the competitor's #commit");
+    assert_eq!(
+        events.last().unwrap().commit_cid,
+        competitor.commit.to_string()
+    );
+    let missing = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(3)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_swap_record_is_checked_again_against_the_moved_head() {
+    // H3 step 7: a write with only swapRecord goes back to step 3, and its
+    // swapRecord is judged against the new base. The competitor is
+    // unannounced, so the row stays for the pass.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let first = create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("first")).await;
+    let first_cid = first.json()["cid"].as_str().unwrap().to_string();
+    let (_, competitor) = a_commit_nobody_landed(
+        &h,
+        user_id,
+        vec![
+            brolly_atproto::repo::PlannedWrite::put(
+                "app.bsky.feed.post",
+                &tid(1),
+                &post("the competitor"),
+                brolly_atproto::repo::RecordSwap::Any,
+                brolly_atproto::record::Validate::Optimistic,
+            )
+            .unwrap(),
+        ],
+    )
+    .await;
+    let moves = a_counter();
+    {
+        let (stores, moves) = (
+            std::sync::Arc::clone(&h.stores),
+            std::sync::Arc::clone(&moves),
+        );
+        let competitor = competitor.clone();
+        brolly_server::record_write::seam::before_pod_write(user_id, 1, move || {
+            let (stores, moves, landed) = (
+                std::sync::Arc::clone(&stores),
+                std::sync::Arc::clone(&moves),
+                competitor.clone(),
+            );
+            async move {
+                moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                land_in_the_pod_only(&stores, user_id, &landed);
+            }
+        });
+    }
+
+    let refused = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.putRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(1), "record": post("mine"),
+               "swapRecord": first_cid}),
+        Some(&cookie),
+    )
+    .await;
+
+    // The first attempt's base held first_cid, so only the second attempt,
+    // against the competitor, could refuse it.
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused.text()
+    );
+    assert_eq!(refused.json()["error"], "InvalidSwap");
+    assert!(
+        refused.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("swapRecord did not hold"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(count(&moves), 1);
+    assert_eq!(
+        record_value(&h, "app.bsky.feed.post", &tid(1)).await["text"],
+        "the competitor"
+    );
+    assert_eq!(
+        sequence_pod_head(&h, user_id).map(|(root, _, _)| root),
+        Some(competitor.commit.to_string())
+    );
+    assert!(
+        sequence_dirty(&h, user_id).await,
+        "the competitor is unannounced: the row stays"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_sequence_writes_chain_with_no_gap() {
+    // Spec Testing, Concurrency: revs strictly increase and the firehose has
+    // no gaps. The member lock makes the writes take turns; each bases on
+    // the last.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let genesis = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let writes = (1..=8u64).map(|n| {
+        post_json(
+            &h,
+            "/xrpc/com.atproto.repo.createRecord",
+            json!({"collection": "app.bsky.feed.post", "rkey": tid(n),
+                   "record": post(&format!("post {n}"))}),
+            Some(&cookie),
+        )
+    });
+    for reply in futures_util::future::join_all(writes).await {
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    }
+
+    let events = commits(&h.db.pool).await;
+    assert_eq!(events.len(), 8);
+    assert_eq!(events[0].since_rev.as_ref(), Some(&genesis.rev));
+    for pair in events.windows(2) {
+        assert_eq!(pair[1].seq, pair[0].seq + 1, "no gap in the log");
+        assert!(
+            pair[1].rev.as_str() > pair[0].rev.as_str(),
+            "revs strictly increase"
+        );
+        assert_eq!(pair[1].since_rev.as_ref(), Some(&pair[0].rev));
+        assert_eq!(
+            pair[1].prev_cid.as_deref(),
+            Some(pair[0].commit_cid.as_str())
+        );
+    }
+    let last = events.last().unwrap();
+    assert_books_settled(&h, user_id, &last.commit_cid, last.rev.as_str()).await;
+    assert_pod_holds_its_head(&h, user_id).await;
+}
+
+#[tokio::test]
+async fn a_pod_behind_its_mirror_is_caught_up_inside_the_next_write() {
+    // H3 step 6, H10: the old path's pod copy failed after its commit was
+    // announced, leaving the mirror ahead of the pod head and a dirty row.
+    // The next sequence write bases on the mirror. In its one pod write it
+    // lands exactly the keys between the two heads, then its own op. The
+    // missed commit was announced, so this one is a #commit that follows it.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        &tid(1),
+        post("deleted while behind"),
+    )
+    .await;
+    create(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        &tid(2),
+        post("untouched"),
+    )
+    .await;
+    let etag = |reply: Reply| reply.header("etag").map(str::to_string);
+    let untouched = etag(
+        pod_request(
+            &h,
+            "GET",
+            &path_of("app.bsky.feed.post", &tid(2)),
+            None,
+            &[],
+            None,
+        )
+        .await,
+    );
+    let behind = sequence_pod_head(&h, user_id).unwrap();
+    let (base, missed) = a_commit_nobody_landed(
+        &h,
+        user_id,
+        vec![
+            brolly_atproto::repo::PlannedWrite::delete("app.bsky.feed.post", &tid(1)).unwrap(),
+            planned_post(&tid(3), "landed on the mirror only"),
+        ],
+    )
+    .await;
+    brolly_atproto::books::mark_dirty(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    advance_and_announce(&h.db.pool, user_id, &base, &missed).await;
+    assert_eq!(
+        sequence_pod_head(&h, user_id),
+        Some(behind.clone()),
+        "the setup"
+    );
+    let lagging = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(3)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        lagging.status,
+        StatusCode::NOT_FOUND,
+        "the setup: the pod lags"
+    );
+
+    let mine = create(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        &tid(4),
+        post("the next write"),
+    )
+    .await;
+
+    let removed = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(1)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        removed.status,
+        StatusCode::NOT_FOUND,
+        "the missed delete landed"
+    );
+    for rkey in [tid(3), tid(4)] {
+        assert_eq!(
+            served_record(&h, &path_of("app.bsky.feed.post", &rkey)).await,
+            record_value(&h, "app.bsky.feed.post", &rkey).await,
+            "{rkey}"
+        );
+    }
+    assert_eq!(
+        etag(
+            pod_request(
+                &h,
+                "GET",
+                &path_of("app.bsky.feed.post", &tid(2)),
+                None,
+                &[],
+                None
+            )
+            .await
+        ),
+        untouched,
+        "catch-up writes only the keys between the two heads"
+    );
+    let (cid, rev) = landed_commit(&mine);
+    assert_books_settled(&h, user_id, &cid, &rev).await;
+    assert_pod_holds_its_head(&h, user_id).await;
+    let last = commits(&h.db.pool).await.pop().unwrap();
+    assert_eq!(last.commit_cid, cid, "a #commit, not a #sync");
+    assert_eq!(last.since_rev.as_ref(), Some(&missed.rev));
+    assert_eq!(last.prev_cid, Some(missed.commit.to_string()));
+}
+
+#[tokio::test]
+async fn a_write_refused_while_the_pod_is_behind_keeps_the_dirty_row() {
+    // H3 step 7: a refusal deletes the dirty row only when nothing is
+    // unannounced and the pod is not behind. Here the pod is behind, so the
+    // row an old-path failure left stays for the pass. The refused write
+    // catches nothing up: its catch-up would have rolled back with it.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("first")).await;
+    let behind = sequence_pod_head(&h, user_id).unwrap();
+    let (base, missed) = a_commit_nobody_landed(
+        &h,
+        user_id,
+        vec![planned_post(&tid(2), "on the mirror only")],
+    )
+    .await;
+    brolly_atproto::books::mark_dirty(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    advance_and_announce(&h.db.pool, user_id, &base, &missed).await;
+    let before = commits(&h.db.pool).await.len();
+
+    let refused = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.putRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(1), "record": post("refused"),
+               "swapRecord": "bafyreig7fderwgqduywg2x3jlygcgszsozt4xcctjkykzkdxvxdvhxrdvy"}),
+        Some(&cookie),
+    )
+    .await;
+
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused.text()
+    );
+    assert_eq!(refused.json()["error"], "InvalidSwap");
+    assert!(
+        sequence_dirty(&h, user_id).await,
+        "the pod is behind: the row stays"
+    );
+    assert_eq!(sequence_pod_head(&h, user_id), Some(behind));
+    let mirror = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mirror.root_cid, missed.commit.to_string());
+    assert_eq!(commits(&h.db.pool).await.len(), before);
+    let lagging = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(2)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(lagging.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_relocated_pod_that_lost_its_head_is_rebuilt_inside_the_next_write() {
+    // H10 with no pod head: the layout mark is there, brolly:root is not
+    // (lose_the_pod_head). The write must not try to relocate again. It
+    // catches up from the empty repo in its own pod write: every record the
+    // base holds is rewritten, and a record resource the base no longer
+    // holds is removed, which a diff from nothing alone would never do.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("kept")).await;
+    create(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        &tid(2),
+        post("deleted while headless"),
+    )
+    .await;
+    let (base, missed) = a_commit_nobody_landed(
+        &h,
+        user_id,
+        vec![brolly_atproto::repo::PlannedWrite::delete("app.bsky.feed.post", &tid(2)).unwrap()],
+    )
+    .await;
+    brolly_atproto::books::mark_dirty(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    advance_and_announce(&h.db.pool, user_id, &base, &missed).await;
+    lose_the_pod_head(&h, user_id);
+    assert_eq!(sequence_pod_head(&h, user_id), None, "the setup: no head");
+    let stale = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(2)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        stale.status,
+        StatusCode::OK,
+        "the setup: the deleted record's resource is still there"
+    );
+
+    let mine = create(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        &tid(3),
+        post("the next write"),
+    )
+    .await;
+
+    let removed = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(2)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        removed.status,
+        StatusCode::NOT_FOUND,
+        "pruned: the base has no tid(2)"
+    );
+    for rkey in [tid(1), tid(3)] {
+        assert_eq!(
+            served_record(&h, &path_of("app.bsky.feed.post", &rkey)).await,
+            record_value(&h, "app.bsky.feed.post", &rkey).await,
+            "{rkey}"
+        );
+    }
+    let (cid, rev) = landed_commit(&mine);
+    assert_books_settled(&h, user_id, &cid, &rev).await;
+    assert_pod_holds_its_head(&h, user_id).await;
+    let last = commits(&h.db.pool).await.pop().unwrap();
+    assert_eq!(
+        last.since_rev.as_ref(),
+        Some(&missed.rev),
+        "built on the mirror"
+    );
+}
+
+#[tokio::test]
+async fn a_catch_up_that_cannot_read_a_block_is_unreadable_and_a_503() {
+    // H10: the pod is behind, and the commit its head names is not in the
+    // block store. That is no request's fault: 503, nothing lands, and the
+    // row stays for the pass, whose resync rebuilds from the mirror alone.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let genesis = sequence_pod_head(&h, user_id).unwrap();
+    create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("first")).await;
+    let missing: atrium_repo::Cid = "bafyreig7fderwgqduywg2x3jlygcgszsozt4xcctjkykzkdxvxdvhxrdvy"
+        .parse()
+        .unwrap();
+    let genesis_rev = brolly_atproto::tid::Tid::new(genesis.1.clone()).unwrap();
+    h.stores
+        .pod(user_id)
+        .unwrap()
+        .write(|w| brolly_atproto::head::write(w, &missing.to_string(), &genesis_rev))
+        .unwrap();
+    brolly_atproto::books::mark_dirty(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    let before = commits(&h.db.pool).await.len();
+
+    let refused = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(2), "record": post("refused")}),
+        Some(&cookie),
+    )
+    .await;
+
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        refused.text()
+    );
+    assert_eq!(refused.json()["error"], "InternalServerError");
+    assert_eq!(
+        refused.json()["message"],
+        "this repository could not be read; try again later"
+    );
+    assert_eq!(
+        sequence_pod_head(&h, user_id),
+        Some((missing.to_string(), genesis.1, true)),
+        "the pod head is as it was"
+    );
+    assert_eq!(commits(&h.db.pool).await.len(), before);
+    assert!(
+        sequence_dirty(&h, user_id).await,
+        "the pod is behind: the row stays"
+    );
+    let absent = pod_request(
+        &h,
+        "GET",
+        &path_of("app.bsky.feed.post", &tid(2)),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_partly_failed_catch_up_leaves_the_pod_headless_until_a_whole_rebuild() {
+    // Stage 4c, H10 (Task 4.2's re-review): the pass's catch-up writes one
+    // record per transaction. When one fails, the pod is dropped to no head
+    // (the layout mark kept), not left at a head it no longer matches:
+    // otherwise a key this pass wrote and a later commit removed is named by
+    // neither head, and a diff of the two never removes it. The next
+    // catch-up is the whole rebuild and prune. Old-path writes, pinned.
+    let h = harness_built(None, None, false).await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, POST, &tid(1), post("level")).await;
+    a_commit_the_pod_never_saw(
+        &h,
+        user_id,
+        creates(&[
+            (tid(2), post("written by the partial pass")),
+            (tid(3), post("unreadable for a while")),
+        ]),
+    )
+    .await;
+    brolly_atproto::books::mark_dirty(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    // A record block the rebuild can't read: a real failure mid-rebuild.
+    let hidden = hide_a_record_block(&h, user_id, &tid(3)).await;
+
+    let failed = recovery::pass(&h.state).await;
+    assert_eq!((failed.failed, failed.caught_up), (1, 0), "{failed:?}");
+    let pod = h.stores.pod(user_id).unwrap();
+    assert_eq!(pod_head(&h, user_id), None, "headless");
+    assert!(
+        pod.read(|r| brolly_atproto::head::relocated(r)).unwrap(),
+        "the mark is kept, so nothing relocates the pod again"
+    );
+    assert!(is_dirty(&h, user_id).await);
+    assert!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(2))).is_some(),
+        "the setup: the pass wrote part of the rebuild"
+    );
+
+    // The record the partial pass wrote, deleted by a write the pod (behind)
+    // takes nothing from.
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"collection": POST, "rkey": tid(2)}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(pod_head(&h, user_id), None, "still headless");
+
+    hidden.restore();
+    let repaired = recovery::pass(&h.state).await;
+    assert_eq!(
+        (repaired.caught_up, repaired.cleared, repaired.failed),
+        (1, 1, 0),
+        "{repaired:?}"
+    );
+    assert_pod_head_at_the_mirror(&h, user_id, "the whole rebuild").await;
+    assert_pod_holds_its_head(&h, user_id).await;
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(2))),
+        None,
+        "pruned"
+    );
+    assert!(!is_dirty(&h, user_id).await);
+}
+
+/// A record block taken out of alice's repo, so a rebuild at the mirror
+/// can't read that one record: a real failure part way through a rebuild.
+struct HiddenBlock {
+    blocks: brolly_store::BlobStore,
+    bytes: Vec<u8>,
+}
+
+impl HiddenBlock {
+    fn restore(&self) {
+        self.blocks.put(&self.bytes).unwrap();
+    }
+}
+
+/// Hide the block of alice's post `rkey` at the mirror's head.
+async fn hide_a_record_block(h: &Harness, user_id: uuid::Uuid, rkey: &str) -> HiddenBlock {
+    let head = mirror(h, user_id).await;
+    let entries = brolly_atproto::repo::entries(
+        &mut brolly_atproto::blocks::PodBlocks::new(h.stores.repo_blocks(user_id).unwrap()),
+        head.root_cid.parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let (_, cid) = entries
+        .iter()
+        .find(|(path, _)| *path == format!("{POST}/{rkey}"))
+        .unwrap();
+    let digest: String = cid
+        .hash()
+        .digest()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let blocks = h.stores.repo_blocks(user_id).unwrap();
+    let bytes = blocks.get(&digest).unwrap().expect("the record block");
+    blocks.remove(&digest).unwrap();
+    HiddenBlock { blocks, bytes }
+}
+
+#[tokio::test]
+async fn a_partly_failed_admin_resync_leaves_the_member_dirty_for_the_pass() {
+    // Stage 4c, H4, H10 (Task 4.2's re-review): `atproto resync` marks the
+    // member dirty before it touches the pod, so a rebuild that fails part
+    // way, which leaves the pod headless, is found and finished by the
+    // pass (and Rollout 7's gate sees it).
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, POST, &tid(1), post("level")).await;
+    a_commit_the_pod_never_saw(
+        &h,
+        user_id,
+        creates(&[(tid(2), post("written")), (tid(3), post("hidden"))]),
+    )
+    .await;
+    assert!(!is_dirty(&h, user_id).await, "the setup: no row");
+    let hidden = hide_a_record_block(&h, user_id, &tid(3)).await;
+
+    let report = resync_alice(&h).await;
+
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(is_dirty(&h, user_id).await, "left dirty");
+    assert_eq!(pod_head(&h, user_id), None, "headless");
+    hidden.restore();
+    let repaired = recovery::pass(&h.state).await;
+    assert_eq!(
+        (repaired.caught_up, repaired.cleared, repaired.failed),
+        (1, 1, 0),
+        "{repaired:?}"
+    );
+    assert_pod_head_at_the_mirror(&h, user_id, "the pass").await;
+    assert_pod_holds_its_head(&h, user_id).await;
+    assert!(!is_dirty(&h, user_id).await);
+}
+
+#[tokio::test]
+async fn a_clean_admin_resync_deletes_its_row_only_when_nothing_is_unannounced() {
+    // H3 step 7's rule, applied by resync to the row it marked: a level,
+    // announced pod is left with no row; a rebuild to a head past the last
+    // announcement leaves the row for the pass's #sync.
+    let h = harness().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, POST, &tid(1), post("level")).await;
+    let report = resync_alice(&h).await;
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert!(!is_dirty(&h, user_id).await, "announced and level: no row");
+
+    a_commit_the_pod_never_saw(&h, user_id, creates(&[(tid(2), post("unannounced"))])).await;
+    let report = resync_alice(&h).await;
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_pod_head_at_the_mirror(&h, user_id, "resync").await;
+    assert!(is_dirty(&h, user_id).await, "unannounced: the row stays");
+    let (rev, announced) = mirror_books(&h, user_id).await;
+    assert!(announced < rev, "the setup: {announced} < {rev}");
+
+    let pass = recovery::pass(&h.state).await;
+    assert_eq!((pass.synced, pass.cleared), (1, 1), "{pass:?}");
+    assert!(!is_dirty(&h, user_id).await);
 }
