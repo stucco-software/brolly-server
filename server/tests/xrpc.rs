@@ -53,21 +53,36 @@ async fn harness() -> Harness {
     harness_with(None).await
 }
 
-/// The harness with an AppView configured (stage 3, D).
+/// The harness with an AppView configured (stage 3, D), on the write path
+/// the environment names (`BROLLY_TEST_ONE_WRITE_PATH`).
 async fn harness_with(appview: Option<std::sync::Arc<brolly_server::appview::AppView>>) -> Harness {
-    harness_built(appview, None).await
+    harness_built(appview, None, brolly_test_support::one_write_path()).await
 }
 
 /// A harness whose instance moved records under `/~/at/` at `cutover_ms`
 /// (stage 4c, H10), for relocation tests that put old copies either side of
 /// it.
 async fn harness_with_cutover(cutover_ms: i64) -> Harness {
-    harness_built(None, Some(cutover_ms)).await
+    harness_built(
+        None,
+        Some(cutover_ms),
+        brolly_test_support::one_write_path(),
+    )
+    .await
 }
 
+/// XRPC writes through stage 4c's one sequence, whatever the environment
+/// says: the sequence's own tests.
+async fn harness_with_one_write_path() -> Harness {
+    harness_built(None, None, true).await
+}
+
+/// The harness: an AppView or none, a cutover or now, and the one write
+/// path or the old one (stage 4c, SPEC CONFLICT 8).
 async fn harness_built(
     appview: Option<std::sync::Arc<brolly_server::appview::AppView>>,
     cutover_ms: Option<i64>,
+    one_write_path: bool,
 ) -> Harness {
     let db = brolly_test_support::postgres().await;
     db::MIGRATOR.run(&db.pool).await.expect("migrations");
@@ -112,6 +127,7 @@ async fn harness_built(
         max_upload_bytes: brolly_domain::media::MAX_UPLOAD_BYTES,
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
         member_locks: Default::default(),
+        one_write_path,
         relocations: Default::default(),
         layout_cutover_ms,
         stores: std::sync::Arc::clone(&stores),
@@ -10230,4 +10246,336 @@ async fn a_pod_with_no_storage_root_writes_as_it_did_before_rollout_3() {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(record_value(&h, POST, &tid(1)).await["text"], "rootless");
+}
+
+// --- stage 4c: the sequence --------------------------------------------------
+
+/// Alice's pod head as `(root, rev, relocated)` (stage 4c, H1).
+fn sequence_pod_head(h: &Harness, user_id: uuid::Uuid) -> Option<(String, String, bool)> {
+    let pod = h.stores.pod(user_id).unwrap();
+    pod.read(|r| brolly_atproto::head::read(r))
+        .unwrap()
+        .map(|head| (head.root, head.rev.as_str().to_string(), head.relocated))
+}
+
+/// Whether alice has a dirty row (stage 4c, H4).
+async fn sequence_dirty(h: &Harness, user_id: uuid::Uuid) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM atproto_dirty_repos WHERE user_id = $1)",
+    )
+    .bind(user_id)
+    .fetch_one(&h.db.pool)
+    .await
+    .unwrap()
+}
+
+/// After a landed write the books agree (H1, H4): the pod head (relocated),
+/// the mirror and the announcement are all at `commit`/`rev`, and no dirty
+/// row is left.
+async fn assert_books_settled(h: &Harness, user_id: uuid::Uuid, commit: &str, rev: &str) {
+    assert_eq!(
+        sequence_pod_head(h, user_id),
+        Some((commit.to_string(), rev.to_string(), true)),
+        "the pod head"
+    );
+    let mirror = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            mirror.root_cid.as_str(),
+            mirror.rev.as_str(),
+            mirror.announced_rev.as_str()
+        ),
+        (commit, rev, rev),
+        "the mirror, and what it says was announced"
+    );
+    assert!(!sequence_dirty(h, user_id).await, "no dirty row is left");
+}
+
+/// A write answer's commit, `(cid, rev)`.
+fn landed_commit(reply: &Reply) -> (String, String) {
+    let commit = &reply.json()["commit"];
+    (
+        commit["cid"].as_str().unwrap().to_string(),
+        commit["rev"].as_str().unwrap().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn the_sequence_lands_every_write_verb_under_at_and_keeps_the_books() {
+    // Stage 4c, H3: create, put, applyWrites and delete each land at /~/at/
+    // in one pod write with the pod head, are announced as a #commit, and
+    // leave the pod head, the mirror and the announcement agreeing.
+    let h = harness_with_one_write_path().await;
+    // A pod from before Rollout 3, so the first write relocates it.
+    let (user_id, cookie) = an_unrelocated_member(&h, "alice").await;
+    let genesis = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let at = |rkey: &str| format!("/~/at/app.bsky.feed.post/{rkey}");
+
+    // createRecord. The first write relocates the pod before anything else
+    // (H3 step 3), so the pod head carries the layout mark.
+    let created = create(&h, &cookie, "app.bsky.feed.post", &tid(1), post("one")).await;
+    let (cid, rev) = landed_commit(&created);
+    assert_books_settled(&h, user_id, &cid, &rev).await;
+    let relocated: bool =
+        sqlx::query_scalar("SELECT relocated_at IS NOT NULL FROM atproto_repos WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&h.db.pool)
+            .await
+            .unwrap();
+    assert!(relocated, "relocated_at is set");
+    // The namespace and the new collection each got their ACL (H0).
+    let storage = brolly_identity::routing::storage_root("alice", BASE);
+    let pod = h.stores.pod(user_id).unwrap();
+    for acl in [
+        format!("{storage}at/.acl"),
+        format!("{storage}at/app.bsky.feed.post/.acl"),
+    ] {
+        assert!(pod.read(|r| r.meta(&acl)).unwrap().is_some(), "{acl}");
+    }
+    assert_eq!(
+        served_record(&h, &at(&tid(1))).await,
+        record_value(&h, "app.bsky.feed.post", &tid(1)).await
+    );
+
+    // putRecord replaces.
+    let put = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.putRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(1), "record": post("one, edited")}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    let (cid, rev) = landed_commit(&put);
+    assert_books_settled(&h, user_id, &cid, &rev).await;
+    assert_eq!(served_record(&h, &at(&tid(1))).await["text"], "one, edited");
+
+    // applyWrites: one commit, a create and a delete.
+    let applied = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.applyWrites",
+        json!({"writes": [
+            {"$type": "com.atproto.repo.applyWrites#create",
+             "collection": "app.bsky.feed.post", "rkey": tid(2), "value": post("two")},
+            {"$type": "com.atproto.repo.applyWrites#delete",
+             "collection": "app.bsky.feed.post", "rkey": tid(1)},
+        ]}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(applied.status, StatusCode::OK, "{}", applied.text());
+    let (cid, rev) = landed_commit(&applied);
+    assert_books_settled(&h, user_id, &cid, &rev).await;
+    assert_eq!(
+        served_record(&h, &at(&tid(2))).await,
+        record_value(&h, "app.bsky.feed.post", &tid(2)).await
+    );
+    let gone = pod_request(&h, "GET", &at(&tid(1)), None, &[], None).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+
+    // deleteRecord answers no commit; the mirror names it.
+    let deleted = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(2)}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    let mirror = brolly_atproto::state::load(&h.db.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_books_settled(&h, user_id, &mirror.root_cid, mirror.rev.as_str()).await;
+    let gone = pod_request(&h, "GET", &at(&tid(2)), None, &[], None).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    let gone = get(
+        &h,
+        &format!(
+            "/xrpc/com.atproto.repo.getRecord?repo=alice.{BASE}&collection=app.bsky.feed.post&rkey={}",
+            tid(2)
+        ),
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+
+    // The log: four #commits with the right ops, each following the last.
+    let events = commits(&h.db.pool).await;
+    let path = |rkey: String| format!("app.bsky.feed.post/{rkey}");
+    let shape: Vec<Vec<(&str, String)>> = events
+        .iter()
+        .map(|e| {
+            e.ops
+                .iter()
+                .map(|op| (op.action.as_str(), op.path.clone()))
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            vec![("create", path(tid(1)))],
+            vec![("update", path(tid(1)))],
+            vec![("create", path(tid(2))), ("delete", path(tid(1)))],
+            vec![("delete", path(tid(2)))],
+        ]
+    );
+    assert_eq!(events[0].since_rev.as_ref(), Some(&genesis.rev));
+    assert_eq!(
+        events[0].prev_cid.as_deref(),
+        Some(genesis.root_cid.as_str())
+    );
+    for pair in events.windows(2) {
+        assert_eq!(
+            pair[1].since_rev.as_ref(),
+            Some(&pair[0].rev),
+            "since chains"
+        );
+        assert_eq!(
+            pair[1].prev_cid.as_deref(),
+            Some(pair[0].commit_cid.as_str()),
+            "prevCid chains"
+        );
+        let blocks = brolly_atproto::blocks::PodBlocks::new(h.stores.repo_blocks(user_id).unwrap());
+        let previous = atrium_repo::Repository::open(blocks, pair[0].commit_cid.parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            pair[1].prev_data.as_deref(),
+            Some(previous.commit().data().to_string().as_str()),
+            "prevData is the previous commit's MST root"
+        );
+    }
+
+    // And the frames a relay reads say the same.
+    let addr = serve(h.router.clone()).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/xrpc/com.atproto.sync.subscribeRepos?cursor=0"
+    ))
+    .await
+    .expect("a relay must be able to open the stream");
+    for event in &events {
+        match the_next_frame(&mut socket).await {
+            AFrame::Commit(frame) => {
+                assert_eq!(frame.rev.as_str(), event.rev.as_str());
+                assert_eq!(
+                    frame.since.as_ref().map(|since| since.as_str()),
+                    event.since_rev.as_ref().map(|since| since.as_str())
+                );
+                assert_eq!(
+                    frame.prev_data.as_ref().map(|link| link.0.to_string()),
+                    event.prev_data
+                );
+                let framed: Vec<(String, String)> = frame
+                    .ops
+                    .iter()
+                    .map(|op| (op.action.clone(), op.path.clone()))
+                    .collect();
+                let logged: Vec<(String, String)> = event
+                    .ops
+                    .iter()
+                    .map(|op| (op.action.as_str().to_string(), op.path.clone()))
+                    .collect();
+                assert_eq!(framed, logged);
+            }
+            other => panic!("a #commit frame, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_owners_profile_write_reaches_the_webid_in_the_same_pod_write() {
+    // Stage 4c, H7: an owner-authored app.bsky.actor.profile/self asserts
+    // the canonical triples onto the WebID, as the old path's ingest did,
+    // inside step 6's transaction.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.putRecord",
+        json!({"collection": "app.bsky.actor.profile", "rkey": "self",
+               "record": {"$type": "app.bsky.actor.profile", "displayName": "Alice Example"}}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let (cid, rev) = landed_commit(&r);
+    assert_books_settled(&h, user_id, &cid, &rev).await;
+
+    let webid = brolly_identity::webid::webid("alice", BASE);
+    let document = brolly_identity::webid::profile_document("alice", BASE);
+    let pod = h.stores.pod(user_id).unwrap();
+    let names: Vec<String> = pod
+        .read_store()
+        .quads_for_pattern(
+            Some(NamedNodeRef::new_unchecked(&webid).into()),
+            Some(NamedNodeRef::new_unchecked(brolly_domain::vocab::FOAF_NAME)),
+            None,
+            Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
+                &document,
+            ))),
+        )
+        .filter_map(Result::ok)
+        .map(|q| q.object.to_string())
+        .collect();
+    assert!(
+        names.contains(&"\"Alice Example\"".to_string()),
+        "{names:?}"
+    );
+    assert_eq!(
+        served_record(&h, "/~/at/app.bsky.actor.profile/self").await["displayName"],
+        "Alice Example"
+    );
+}
+
+#[tokio::test]
+async fn a_swap_commit_that_misses_the_head_lands_nothing_through_the_sequence() {
+    // Stage 4c, H3 step 4: a swapCommit naming anything but the base is
+    // InvalidSwap, as on the old path, before anything is signed, marked or
+    // written.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let head_before = sequence_pod_head(&h, user_id);
+    let events_before = brolly_atproto::firehose::since(&h.db.pool, None, 100)
+        .await
+        .unwrap()
+        .len();
+
+    let r = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.putRecord",
+        json!({"collection": "app.bsky.feed.post", "rkey": tid(1), "record": post("one"),
+               "swapCommit": "bafyreihnotthecurrenthead"}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(r.json()["error"], "InvalidSwap");
+    assert_eq!(
+        r.json()["message"],
+        "swapCommit did not match the current repo commit"
+    );
+
+    assert_eq!(sequence_pod_head(&h, user_id), head_before, "the pod head");
+    let pod = h.stores.pod(user_id).unwrap();
+    let record = resource("app.bsky.feed.post", &tid(1));
+    assert!(
+        pod.read(|r| r.meta(&record)).unwrap().is_none(),
+        "no record resource"
+    );
+    assert_eq!(
+        brolly_atproto::firehose::since(&h.db.pool, None, 100)
+            .await
+            .unwrap()
+            .len(),
+        events_before,
+        "no new firehose row"
+    );
+    assert!(!sequence_dirty(&h, user_id).await, "nothing was marked");
 }

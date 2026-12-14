@@ -32,15 +32,15 @@ use crate::AppState;
 use crate::auth::session_token;
 
 /// XRPC's error body.
-fn xrpc_error(status: StatusCode, error: &str, message: &str) -> Response {
+pub(crate) fn xrpc_error(status: StatusCode, error: &str, message: &str) -> Response {
     (status, Json(json!({"error": error, "message": message}))).into_response()
 }
 
-fn invalid_request(message: &str) -> Response {
+pub(crate) fn invalid_request(message: &str) -> Response {
     xrpc_error(StatusCode::BAD_REQUEST, "InvalidRequest", message)
 }
 
-fn not_found(message: &str) -> Response {
+pub(crate) fn not_found(message: &str) -> Response {
     xrpc_error(StatusCode::NOT_FOUND, "RecordNotFound", message)
 }
 
@@ -185,7 +185,7 @@ fn internal_error() -> Response {
 /// The lexicon's own error for a write whose compare-and-set did not hold
 /// (1, C) — the shape `putRecord`/`applyWrites` define in atrium-api's
 /// generated types: `error: "InvalidSwap"` with a message.
-fn invalid_swap(message: &str) -> Response {
+pub(crate) fn invalid_swap(message: &str) -> Response {
     xrpc_error(StatusCode::BAD_REQUEST, "InvalidSwap", message)
 }
 
@@ -199,7 +199,7 @@ fn payload_too_large(message: &str) -> Response {
 /// The server-side retry makes this invisible to clients in the ordinary
 /// race; what reaches here is a write that kept losing for three attempts
 /// straight, which is contention a client should see rather have swallowed.
-fn write_conflict() -> Response {
+pub(crate) fn write_conflict() -> Response {
     xrpc_error(
         StatusCode::CONFLICT,
         "ConcurrentWrite",
@@ -211,7 +211,7 @@ fn write_conflict() -> Response {
 /// down, and so would the announcement be, so nothing is committed. A
 /// `Retry-After` of a couple of seconds: an outage is not over sooner, and
 /// nothing landed, so the same write is safe to send again.
-fn unrecorded() -> Response {
+pub(crate) fn unrecorded() -> Response {
     let mut response = xrpc_error(
         StatusCode::SERVICE_UNAVAILABLE,
         "InternalServerError",
@@ -634,7 +634,7 @@ fn storage_unavailable() -> Response {
 
 /// The repository's move to `/~/at/` did not finish (stage 4c, H10), so the
 /// write was refused before anything committed.
-fn being_moved() -> Response {
+pub(crate) fn being_moved() -> Response {
     xrpc_error(
         StatusCode::SERVICE_UNAVAILABLE,
         "InternalServerError",
@@ -1484,7 +1484,7 @@ pub async fn list_repos(
 // --- writes -------------------------------------------------------------------
 
 /// How many attempts a plain write gets before its conflict is surfaced (1, C).
-const WRITE_ATTEMPTS: usize = 3;
+pub(crate) const WRITE_ATTEMPTS: usize = 3;
 
 /// What a write named as the head it must land against (1, C).
 #[derive(Debug, Clone)]
@@ -1623,7 +1623,7 @@ async fn perform_write(
 }
 
 /// A refused write, as the lexicon spells the refusal (1, B).
-fn write_refused(e: brolly_atproto::repo::RepoError) -> Response {
+pub(crate) fn write_refused(e: brolly_atproto::repo::RepoError) -> Response {
     match e {
         brolly_atproto::repo::RepoError::InvalidSwap(_) => invalid_swap(&e.to_string()),
         brolly_atproto::repo::RepoError::TooLarge(_) => payload_too_large(&e.to_string()),
@@ -1871,13 +1871,17 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> CopyO
 /// the pod sees one member's writes in commit order. The compare-and-set
 /// inside `perform_write` stays; with the lock it guards `swapCommit`'s and
 /// `swapRecord`'s checks. Quota first (H8), then the member's lock (H6).
+///
+/// When the switch is on (`AppState::one_write_path`, stage 4c), the write
+/// goes through `record_write`'s one sequence instead, which takes the
+/// member's lock itself. Either way the answer is the applied batch.
 async fn commit_write(
     state: &AppState,
     user: &User,
     writes: Vec<brolly_atproto::repo::PlannedWrite>,
     head: HeadSwap,
     incoming: usize,
-) -> Result<Landed, Response> {
+) -> Result<brolly_atproto::repo::Applied, Response> {
     // Records are pod data, so a write that adds one counts against the
     // member's quota, measured with the request body's size, as
     // putPreferences is (stage 4b, H8). Deletes are never refused. Before
@@ -1890,6 +1894,17 @@ async fn commit_write(
             "InvalidRequest",
             "the pod is at its quota",
         ));
+    }
+    // Stage 4c: the one sequence, when the switch is on (Decision G). It
+    // takes the member's lock itself (H3 step 2), and relocates first.
+    if state.one_write_path {
+        let swap_commit = match head {
+            HeadSwap::AtCommit(cid) => Some(cid),
+            HeadSwap::Plain => None,
+        };
+        return crate::record_write::write(state, user, writes, swap_commit)
+            .await
+            .map(|written| written.applied);
     }
     let serial = state.member_locks.lock(user.id).await;
     // From here the write runs in its own task, holding the member's lock
@@ -1935,7 +1950,7 @@ async fn commit_write(
         Ok(landed)
     })
     .await;
-    settle(joined, committed)
+    settle(joined, committed).map(|landed| landed.applied)
 }
 
 /// The answer to a write whose task has ended (H6).
@@ -2045,17 +2060,20 @@ async fn create_record(
         None => HeadSwap::Plain,
     };
 
-    let landed = match commit_write(&state, &user, vec![write], head, body.len()).await {
-        Ok(landed) => landed,
+    let applied = match commit_write(&state, &user, vec![write], head, body.len()).await {
+        Ok(applied) => applied,
         Err(response) => return private(response),
     };
-    private(write_response(&state, &user, &landed))
+    private(write_response(&state, &user, &applied))
 }
 
 /// The create/put answer: the lexicon's `uri`, `cid`, and the commit that
-/// landed the write.
-fn write_response(state: &AppState, user: &User, landed: &Landed) -> Response {
-    let applied = &landed.applied;
+/// landed the write, from whichever path landed it.
+fn write_response(
+    state: &AppState,
+    user: &User,
+    applied: &brolly_atproto::repo::Applied,
+) -> Response {
     let Some(op) = applied.ops.first() else {
         return xrpc_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2170,11 +2188,11 @@ async fn put_record(
         None => HeadSwap::Plain,
     };
 
-    let landed = match commit_write(&state, &user, vec![write], head, body.len()).await {
-        Ok(landed) => landed,
+    let applied = match commit_write(&state, &user, vec![write], head, body.len()).await {
+        Ok(applied) => applied,
         Err(response) => return private(response),
     };
-    private(write_response(&state, &user, &landed))
+    private(write_response(&state, &user, &applied))
 }
 
 #[derive(Deserialize)]
@@ -2256,7 +2274,7 @@ async fn swap_record(
         Err(e) => return private(write_refused(e)),
     };
 
-    let landed = match commit_write(
+    let applied = match commit_write(
         &state,
         &user,
         vec![write],
@@ -2265,10 +2283,10 @@ async fn swap_record(
     )
     .await
     {
-        Ok(landed) => landed,
+        Ok(applied) => applied,
         Err(response) => return private(response),
     };
-    private(write_response(&state, &user, &landed))
+    private(write_response(&state, &user, &applied))
 }
 
 #[derive(Deserialize)]
@@ -2336,7 +2354,7 @@ async fn swap_commit(
         Err(e) => return private(write_refused(e)),
     };
 
-    let landed = match commit_write(
+    let applied = match commit_write(
         &state,
         &user,
         vec![write],
@@ -2345,10 +2363,10 @@ async fn swap_commit(
     )
     .await
     {
-        Ok(landed) => landed,
+        Ok(applied) => applied,
         Err(response) => return private(response),
     };
-    private(write_response(&state, &user, &landed))
+    private(write_response(&state, &user, &applied))
 }
 
 #[derive(Deserialize)]
@@ -2466,15 +2484,14 @@ async fn apply_writes(
         None => HeadSwap::Plain,
     };
 
-    let landed = match commit_write(&state, &user, writes, head, body.len()).await {
-        Ok(landed) => landed,
+    let applied = match commit_write(&state, &user, writes, head, body.len()).await {
+        Ok(applied) => applied,
         Err(response) => return private(response),
     };
 
     // One result per write, in order, in the lexicon's union (H6, Decision G).
     let did = did_of(&user, &state);
-    let results: Vec<Value> = landed
-        .applied
+    let results: Vec<Value> = applied
         .ops
         .iter()
         .map(|op| {
@@ -2500,8 +2517,8 @@ async fn apply_writes(
     private(
         Json(json!({
             "commit": {
-                "cid": landed.applied.commit.to_string(),
-                "rev": landed.applied.rev.as_str(),
+                "cid": applied.commit.to_string(),
+                "rev": applied.rev.as_str(),
             },
             "results": results,
         }))

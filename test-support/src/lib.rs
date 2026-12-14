@@ -14,6 +14,16 @@
 
 pub mod atproto;
 
+/// Whether this run puts XRPC record writes through stage 4c's one sequence:
+/// `BROLLY_TEST_ONE_WRITE_PATH=1`. Every test harness that builds an
+/// `AppState` reads it, so the whole suite runs on either path; it never
+/// skips a test. The switch production flips is
+/// `record_write::ONE_WRITE_PATH` (stage 4c, Decision G); this only lets the
+/// suite prove the flip safe before it happens.
+pub fn one_write_path() -> bool {
+    std::env::var("BROLLY_TEST_ONE_WRITE_PATH").is_ok_and(|value| value == "1")
+}
+
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};

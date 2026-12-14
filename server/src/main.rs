@@ -209,6 +209,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_upload_bytes,
         pod_quota_bytes,
         member_locks: Default::default(),
+        // The one switch (stage 4c, Decision G); tests set it per harness.
+        one_write_path: brolly_server::record_write::ONE_WRITE_PATH,
         relocations: Default::default(),
         layout_cutover_ms,
         stores: std::sync::Arc::new(stores),

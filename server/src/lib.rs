@@ -35,6 +35,7 @@ pub mod pod;
 pub mod profile;
 pub mod provision;
 pub mod ratelimit;
+pub mod record_write;
 pub mod recovery;
 pub mod relay;
 pub mod solid_oidc;
@@ -117,6 +118,12 @@ pub struct AppState {
     /// One write at a time per member, repo commit through pod write
     /// (stage 4b, H6). See [`member_locks`].
     pub member_locks: std::sync::Arc<member_locks::MemberLocks>,
+    /// Whether XRPC record writes go through [`record_write`]'s one sequence
+    /// (stage 4c) or the old repo-first path. `main` sets it from
+    /// [`record_write::ONE_WRITE_PATH`], the one switch production flips
+    /// (Decision G). It is a field, not the const read in place, so the test
+    /// harnesses can run either path (`BROLLY_TEST_ONE_WRITE_PATH=1`).
+    pub one_write_path: bool,
     /// The recovery pass's relocation bounds (stage 4c, H10): permits for
     /// the relocations in flight, the half's budget, each one's timeout. See
     /// [`recovery::Relocations`].
