@@ -763,7 +763,15 @@ fails it drops `brolly:root` and the rev and keeps the layout mark, leaving
 the pod headless rather than at a `P` it no longer matches. With no `P`,
 step 6 (and the pass) rewrites every record and removes the rest, and the
 kept mark means nothing relocates the pod again. _Amended 2026-12-14
-(plan (a), Task 4.2's review)._ After Rollout
+(plan (a), Task 4.2's review)._ A failed rebuild drops the head only when
+it is older than the head being rebuilt to. A head already at it (or
+past it) is kept: the records the rebuild wrote are that head's own, so it
+claims nothing it didn't before. On the one write path such a head is
+often ahead of the mirror (a write whose announcement failed), and until
+the pass announces it, it is the only pointer to that commit; dropping it
+would let the pass rebuild the pod to the mirror and prune a write its
+client was told had landed. _Amended 2026-12-14 (plan (a), Chunk 4's
+final review)._ After Rollout
 step 7 there is no old path, and catch-up is deleted along with it. That
 waits until every pod is relocated and no dirty row is left, which one
 Postgres query answers: a pod behind its mirror always has a dirty row
@@ -991,6 +999,14 @@ surfaces are through it.
 5. **Solid writes to records** (H5, H6, H7) through the sequence when the
    switch is on. Off, they stay refused by the guard (409).
 6. **Flip `ONE_WRITE_PATH`** once the full suite passes with it on.
+   Before the flip, on each deployment: `SELECT count(*) FROM
+   atproto_dirty_repos` is 0 after a startup run of the pass, and every
+   pod's head equals its mirror. A pod left behind by the old path's copy
+   before it became all or nothing (`de645b5`) may hold records neither
+   head names, and only the pass's full rebuild and prune clears them; the
+   sequence's catch-up diffs the two heads, which assumes the
+   all-or-nothing copy. _Amended 2026-12-14 (plan (a), Chunk 4's final
+   review)._
 7. **Delete the old path:** repo-first `perform_write`, `ingest_written`,
    catch-up, the switch. Gated on every pod being relocated and no dirty
    row being left (one Postgres query, H10).

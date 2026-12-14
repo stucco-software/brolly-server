@@ -361,7 +361,7 @@ fn name(report: &mut Report, resource: &str) {
 /// head written regardless could claim records that never landed.
 ///
 /// When something failed, a relocated pod's head is dropped and its layout
-/// mark kept ([`head::forget`]), unless the head is past `at`. `reconcile`
+/// mark kept ([`head::forget`]), unless the head is at or past `at`. `reconcile`
 /// writes one record per transaction, so a partly failed rebuild leaves
 /// some of `at`'s records in a pod whose head still names an older commit,
 /// and the pod then holds what that head's MST doesn't: the one write
@@ -371,6 +371,13 @@ fn name(report: &mut Report, resource: &str) {
 /// whole rebuild and prune. An unrelocated pod keeps its head: the pass
 /// relocates it rather than catching it up, and relocation ends at the
 /// current head whatever was there.
+///
+/// A head already at `at` is kept too (Chunk 4's final review): the records
+/// this rebuild wrote are `at`'s own, so the head claims nothing it didn't
+/// before. On the one write path such a head is often ahead of the mirror
+/// (a write whose announcement failed), and until the pass announces it, it
+/// is the only pointer to that commit. Dropped, the pass would rebuild the
+/// pod to the mirror and prune a write its client was told had landed.
 ///
 /// Never the layout mark: [`head::write`] keeps one it finds and adds none.
 /// Never backwards: a pod head already past `at` stays, and that is a
@@ -389,9 +396,15 @@ pub fn reconcile_at(
     let mut report = reconcile(pod, root, webid, records);
     if !report.failed.is_empty() {
         let forgotten = pod.write(|w| {
-            let ahead =
-                head::read(&*w)?.is_some_and(|pod_head| pod_head.rev.as_str() > at.rev.as_str());
-            if ahead { Ok(false) } else { head::forget(w) }
+            // At or past `at`: the records just written are that head's own
+            // (or an older one's), so its claim gets no worse by keeping it.
+            let not_older =
+                head::read(&*w)?.is_some_and(|pod_head| pod_head.rev.as_str() >= at.rev.as_str());
+            if not_older {
+                Ok(false)
+            } else {
+                head::forget(w)
+            }
         });
         if let Err(e) = forgotten {
             report.failed.push((
@@ -708,6 +721,45 @@ mod tests {
             Some("bafyrootahead".to_string()),
             "ahead: kept"
         );
+    }
+
+    #[test]
+    fn a_partly_failed_rebuild_keeps_a_head_already_at_the_rebuilds() {
+        // Chunk 4's final review: on the one write path a pod head ahead of
+        // the mirror is what a failed announcement leaves, and until the
+        // pass announces it, it is the only pointer to the latest commit. A
+        // resync at the current head is a rebuild at that same head: the
+        // records it wrote are that head's own, so the head's claim gets no
+        // worse, and dropping it would let the pass prune a landed commit.
+        let (_dir, pod) = pod();
+        let target = at("3kbbbbbbbbbbb");
+        pod.write(|w| {
+            head::write(w, &target.root, &target.rev)?;
+            head::mark_relocated(w)
+        })
+        .unwrap();
+        let records = [
+            RepoRecord {
+                collection: "app.bsky.feed.post".into(),
+                rkey: "3kaaa".into(),
+                value: Err("the block is missing".into()),
+            },
+            RepoRecord {
+                collection: "app.bsky.feed.post".into(),
+                rkey: "3kbbb".into(),
+                value: Ok(post("written")),
+            },
+        ];
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &target);
+        assert_eq!((report.written, report.failed.len()), (1, 1), "{report:?}");
+        assert_eq!(
+            pod.read(|r| head::read(r))
+                .unwrap()
+                .map(|h| (h.root, h.rev.as_str().to_string())),
+            Some((target.root.clone(), target.rev.as_str().to_string())),
+            "a head equal to the rebuild's is kept"
+        );
+        assert!(pod.read(|r| head::relocated(r)).unwrap());
     }
 
     #[test]

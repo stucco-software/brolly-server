@@ -173,7 +173,8 @@ pub fn mark_relocated(w: &mut PodWrite<'_>) -> Result<(), StoreError> {
 
 /// Drop the head's root and rev and keep the layout mark (stage 4c, H10),
 /// on a relocated pod only; one that isn't is left as it is. Returns whether
-/// it dropped them. What a partly failed rebuild does (`resync::reconcile_at`):
+/// it dropped them. What a partly failed rebuild does to a head older than
+/// the one it rebuilt to (`resync::reconcile_at`):
 /// a headless pod is behind every mirror, and every catch-up of a headless
 /// pod rebuilds it whole and prunes, while a head left in place would claim
 /// the pod holds exactly that commit's records. The mark stays, so nothing

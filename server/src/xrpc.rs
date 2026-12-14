@@ -1843,7 +1843,7 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> bool 
     match copied {
         Ok(true) => true,
         Ok(false) => {
-            tracing::info!(
+            tracing::warn!(
                 user = %user.id,
                 rev = applied.rev.as_str(),
                 "the pod head was not at this commit's base: the pod is behind, so the copy lands nothing and the recovery pass catches it up"

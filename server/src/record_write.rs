@@ -108,10 +108,12 @@ pub(crate) enum Refused {
     /// What the catch-up needs could not be read (H10): a repo block the
     /// pod head or the mirror names, or a record in it with no `$type`.
     /// The block store answers a missing block and a failed read alike, so
-    /// this is corruption or a storage fault; either way no request's. The
-    /// recovery pass's resync, which rebuilds from the mirror alone, repairs
-    /// a pod head that names a lost block. Logged where it is found.
-    Unreadable,
+    /// this is a storage fault or corruption; either way no request's. A
+    /// transient read failure retries cleanly, hence the 503's "try again
+    /// later"; a persistent one is repaired by the recovery pass's resync,
+    /// which rebuilds from the mirror alone, or by an operator. The reason
+    /// is for the log ([`run`] logs it once, naming the member).
+    Unreadable(String),
     /// The pod refused a record's resource as no record's place: the guard
     /// does not reserve it (`NotARecord`), or it is no place in the
     /// namespace (`Malformed`). The gate refuses these first, so reaching
@@ -119,7 +121,13 @@ pub(crate) enum Refused {
     NotARecord(String),
     /// The task died before the outcome was known: it may have landed.
     Unfinished,
-    /// Storage, the database or the pod failed.
+    /// Relocation can't run on this pod at all: the stores have no guard,
+    /// or the pod's storage root isn't the member's. The server's fault, a
+    /// 500 like [`Refused::Internal`], but `relocate::run` has already
+    /// logged it, naming the member and why, so [`run`] doesn't again.
+    Unrelocatable,
+    /// Storage, the database or the pod failed. [`run`] logs it once,
+    /// naming the member.
     Internal(String),
 }
 
@@ -141,6 +149,8 @@ pub async fn write(
 
 /// A refusal in XRPC's shape. What the old path answered, it still answers
 /// (H8: "XRPC (unchanged)"); the unreadable-repo 503 is this part's own.
+/// A pure mapping: each refusal is logged once, where the member is known
+/// ([`run`], [`attempts`], or where it was found).
 fn answer(refused: Refused) -> Response {
     match refused {
         Refused::NoRepo => xrpc::not_found("this repository does not exist"),
@@ -157,7 +167,7 @@ fn answer(refused: Refused) -> Response {
             "InternalServerError",
             NO_STORAGE_ROOT,
         ),
-        Refused::Unreadable => xrpc::xrpc_error(
+        Refused::Unreadable(_) => xrpc::xrpc_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "InternalServerError",
             "this repository could not be read; try again later",
@@ -168,14 +178,11 @@ fn answer(refused: Refused) -> Response {
             "InternalServerError",
             "the write did not finish and may have landed: check with getRecord before retrying",
         ),
-        Refused::Internal(why) => {
-            tracing::error!(%why, "a record write failed");
-            xrpc::xrpc_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                "the write could not be completed",
-            )
-        }
+        Refused::Unrelocatable | Refused::Internal(_) => xrpc::xrpc_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            "the write could not be completed",
+        ),
     }
 }
 
@@ -197,18 +204,44 @@ const NO_STORAGE_ROOT: &str = "this repository's pod has no storage root, so it 
 pub(crate) async fn run(state: &AppState, user: &User, batch: Batch) -> Result<Written, Refused> {
     let serial = state.member_locks.lock(user.id).await;
     let (tell, committed) = tokio::sync::oneshot::channel();
-    let (state, user) = (state.clone(), user.clone());
+    let (task_state, task_user) = (state.clone(), user.clone());
     let joined = crate::member_locks::finish_holding(serial, async move {
-        let answer = attempts(&state, &user, batch, tell).await;
+        let answer = attempts(&task_state, &task_user, batch, tell).await;
         if let Err(refused) = &answer
             && !matches!(refused, Refused::Unfinished)
         {
-            after_refusal(&state, &user).await;
+            after_refusal(&task_state, &task_user).await;
         }
         answer
     })
     .await;
-    settled(joined, committed)
+    let outcome = settled(user, joined, committed);
+    if let Err(refused) = &outcome {
+        log_refusal(user, refused);
+    }
+    outcome
+}
+
+/// The refusals no step logged where it found them, logged once, naming the
+/// member. The others are logged where they were found (the dirty mark,
+/// relocation, the pod's missing storage root, an unfinished task), or are
+/// the request's own and not the server's to log.
+fn log_refusal(user: &User, refused: &Refused) {
+    match refused {
+        Refused::Internal(why) => tracing::error!(
+            user = %user.id,
+            username = %user.username,
+            %why,
+            "a record write failed"
+        ),
+        Refused::Unreadable(why) => tracing::error!(
+            user = %user.id,
+            username = %user.username,
+            %why,
+            "something the catch-up needs could not be read (a storage fault or repo corruption); the write is refused, and the recovery pass's resync may repair the pod"
+        ),
+        _ => {}
+    }
 }
 
 /// The answer to a write whose task has ended (H6), as `xrpc::settle` gives
@@ -218,6 +251,7 @@ pub(crate) async fn run(state: &AppState, user: &User, batch: Batch) -> Result<W
 /// to announce it. A task that failed before anything is known to have
 /// landed is [`Refused::Unfinished`].
 fn settled<T>(
+    user: &User,
     joined: Result<Result<T, Refused>, tokio::task::JoinError>,
     mut committed: tokio::sync::oneshot::Receiver<T>,
 ) -> Result<T, Refused> {
@@ -227,12 +261,19 @@ fn settled<T>(
     };
     if let Ok(written) = committed.try_recv() {
         tracing::error!(
+            user = %user.id,
+            username = %user.username,
             error = %failure,
             "a landed record write did not finish announcing; its dirty row stays for the recovery pass"
         );
         return Ok(written);
     }
-    tracing::error!(error = %failure, "a record write's task did not finish; it may have landed");
+    tracing::error!(
+        user = %user.id,
+        username = %user.username,
+        error = %failure,
+        "a record write's task did not finish; it may have landed"
+    );
     Err(Refused::Unfinished)
 }
 
@@ -277,7 +318,7 @@ async fn attempts(
             root: applied.commit.to_string(),
             rev: applied.rev.clone(),
         };
-        let landed = land(Arc::clone(&pod), places.clone(), plan).await;
+        let landed = land(Arc::clone(&pod), places.clone(), plan, user).await;
         // Logged once, here, naming the member. The relocation route logs in
         // `relocate::run`.
         if let Err(Refused::NoStorageRoot) = &landed {
@@ -398,13 +439,10 @@ async fn snapshot(state: &AppState, user: &User, pod: &Pod) -> Result<Snapshot, 
 fn relocation_refused(e: RelocateError) -> Refused {
     match e {
         RelocateError::NoRepo(_) => Refused::NoRepo,
-        RelocateError::Store(StoreError::NoGuard) => Refused::Internal(
-            "the stores have no ATProto guard installed; open them with open_stores".into(),
-        ),
-        RelocateError::Store(StoreError::NoRoot) => Refused::NoStorageRoot,
-        e @ RelocateError::NotThePodsRoot { .. } => {
-            Refused::Internal(format!("the pod has nowhere to lay records out: {e}"))
+        RelocateError::Store(StoreError::NoGuard) | RelocateError::NotThePodsRoot { .. } => {
+            Refused::Unrelocatable
         }
+        RelocateError::Store(StoreError::NoRoot) => Refused::NoStorageRoot,
         _ => Refused::Relocating,
     }
 }
@@ -484,43 +522,40 @@ async fn prepare(
 ///   (`xrpc::ingest_written`, H4): a failed or refused copy leaves the pod
 ///   at its head's MST;
 /// - the recovery pass's rebuild, which writes one record per transaction:
-///   when any of them fails it drops the pod head and keeps the layout mark
-///   (`resync::reconcile_at`), so a partly rebuilt pod is headless, not
-///   described by a head it no longer matches.
+///   when any of them fails it drops a pod head older than its target and
+///   keeps the layout mark (`resync::reconcile_at`), so a partly rebuilt pod
+///   is headless, not described by a head it no longer matches. A head
+///   already at the target stays: the records written are its own.
 ///
 /// So the keys between the two heads are all that can differ, and with no
 /// pod head nothing is assumed: every record is rewritten and the rest
 /// pruned.
 ///
 /// Every changed record is loaded here and written in step 6's one
-/// transaction, so both are bounded only by the repo's size (a pod with no
-/// head rewrites all of it). That is accepted for a path this rare: one
-/// write after a failed old-path copy, before the pass gets there.
+/// transaction, so both are bounded only by the repo's size. A pod with no
+/// head rewrites all of it, inside the request. That is not rare: since
+/// Task 4.2, any rebuild the pass couldn't finish leaves the pod headless,
+/// so the member's next write, if it comes before the pass's next try,
+/// rewrites the whole repo in one transaction. A known size limit, beside
+/// the listing-bounds work: bounding it means chunking the catch-up, which
+/// gives up step 6's all-or-nothing.
 async fn catch_up(
     state: &AppState,
     user: &User,
     base: &Snapshot,
     to: Cid,
 ) -> Result<CatchUp, Refused> {
-    let corrupt = |why: String| {
-        tracing::error!(
-            user = %user.id,
-            %why,
-            "a block the catch-up needs could not be read (repo corruption or a storage fault); the write is refused, and the recovery pass's resync may repair the pod"
-        );
-        Refused::Unreadable
-    };
-    let from = match &base.pod_head.0 {
-        Some((root, _)) => Some(
-            root.parse::<Cid>()
-                .map_err(|e| corrupt(format!("the pod head's root is not a CID: {e}")))?,
-        ),
-        None => None,
-    };
+    let from =
+        match &base.pod_head.0 {
+            Some((root, _)) => Some(root.parse::<Cid>().map_err(|e| {
+                Refused::Unreadable(format!("the pod head's root is not a CID: {e}"))
+            })?),
+            None => None,
+        };
     let mut blocks = repo_blocks(state, user)?;
     let changes = repo::changes_between(&mut blocks, from, to)
         .await
-        .map_err(|e| corrupt(e.to_string()))?;
+        .map_err(|e| Refused::Unreadable(e.to_string()))?;
     // From nothing, every change is a put: the base's whole key set.
     let prune_except = from.is_none().then(|| {
         changes
@@ -537,7 +572,7 @@ async fn catch_up(
             Change::Put { path, cid } => PodOp::Put {
                 value: repo::record_at(&mut blocks, cid)
                     .await
-                    .map_err(|e| corrupt(format!("{path}: {e}")))?,
+                    .map_err(|e| Refused::Unreadable(format!("{path}: {e}")))?,
                 path,
                 canonical: false,
             },
@@ -648,11 +683,21 @@ enum PodOutcome {
 
 /// Step 6, off the async runtime: `Pod::write` is synchronous, and a
 /// catch-up can be large.
-async fn land(pod: Arc<Pod>, places: Places, plan: PodPlan) -> Result<PodOutcome, Refused> {
+async fn land(
+    pod: Arc<Pod>,
+    places: Places,
+    plan: PodPlan,
+    user: &User,
+) -> Result<PodOutcome, Refused> {
     match tokio::task::spawn_blocking(move || land_in_pod(&pod, &places, &plan)).await {
         Ok(outcome) => outcome,
         Err(e) => {
-            tracing::error!(error = %e, "a record write's pod transaction did not finish");
+            tracing::error!(
+                user = %user.id,
+                username = %user.username,
+                error = %e,
+                "a record write's pod transaction did not finish; it may have landed"
+            );
             Err(Refused::Unfinished)
         }
     }
@@ -727,10 +772,9 @@ fn pod_refused(e: IngestError) -> Refused {
 /// get here: [`catch_up_in`] skips them.
 fn catch_up_refused(e: IngestError) -> Refused {
     match e {
-        IngestError::NoType => {
-            tracing::error!(error = %e, "a record the catch-up read from the repo has no $type");
-            Refused::Unreadable
-        }
+        IngestError::NoType => Refused::Unreadable(format!(
+            "a record the catch-up read from the repo has no $type: {e}"
+        )),
         // Unreached today: with no storage root nothing classifies as a
         // record's place, so `catch_up_in` skips every key and the write's
         // own record meets this first. Answered the same either way.
@@ -1020,6 +1064,20 @@ mod tests {
 
     fn rev() -> Tid {
         Tid::new("3kaaaaaaaaaaa".to_string()).unwrap()
+    }
+
+    /// A member, for what is logged naming one.
+    fn alice() -> User {
+        User {
+            id: uuid::Uuid::new_v4(),
+            username: "alice".into(),
+            email: None,
+            email_verified: false,
+            did_plc: None,
+            role: "member".into(),
+            status: "active".into(),
+            quota_bytes: None,
+        }
     }
 
     async fn status_and_error(response: Response) -> (StatusCode, Value) {
@@ -1354,7 +1412,7 @@ mod tests {
             rev: rev(),
         };
         let refused = land_in_pod(&pod, &places, &plan).unwrap_err();
-        assert!(matches!(refused, Refused::Unreadable), "{refused:?}");
+        assert!(matches!(refused, Refused::Unreadable(_)), "{refused:?}");
     }
 
     #[cfg(feature = "test-hooks")]
@@ -1388,7 +1446,7 @@ mod tests {
             fails()
         })
         .await;
-        settled(joined, committed)
+        settled(&alice(), joined, committed)
     }
 
     #[tokio::test]
@@ -1407,14 +1465,25 @@ mod tests {
     #[tokio::test]
     async fn a_finished_task_answers_for_itself() {
         let (_tell, committed) = tokio::sync::oneshot::channel::<u32>();
-        assert_eq!(settled(Ok(Ok(3)), committed).unwrap(), 3);
+        assert_eq!(settled(&alice(), Ok(Ok(3)), committed).unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_pod_relocation_cannot_run_on_answers_as_before() {
+        // Logged by `relocate::run`, not again by `run`; on the wire, the
+        // same 500 as before it had a variant of its own (H8).
+        let (status, body) = status_and_error(answer(Refused::Unrelocatable)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"], "InternalServerError");
+        assert_eq!(body["message"], "the write could not be completed");
     }
 
     #[tokio::test]
     async fn an_unreadable_repo_is_a_503_and_no_requests_fault() {
-        // H10: an unreadable block is no request's fault, and no retry
-        // within seconds will fix it.
-        let response = answer(Refused::Unreadable);
+        // H10: an unreadable block is no request's fault. No Retry-After:
+        // a transient read failure retries cleanly later, and a persistent
+        // one waits for the recovery pass or an operator.
+        let response = answer(Refused::Unreadable("a block is missing".into()));
         assert!(
             response
                 .headers()

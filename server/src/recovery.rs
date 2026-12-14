@@ -243,7 +243,7 @@ async fn repair_dirty(state: &AppState) -> (PassReport, HashSet<Uuid>) {
         tracing::error!(
             user = %member,
             error = %failure,
-            "a dirty member could not be repaired; a later pass retries"
+            "a dirty member could not be repaired: their pod receives no new records over Solid until the failure is fixed; a later pass retries"
         );
         if let Err(e) = books::requeue(&state.pool, member).await {
             tracing::warn!(

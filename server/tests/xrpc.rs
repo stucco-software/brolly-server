@@ -11725,9 +11725,19 @@ impl HiddenBlock {
 /// Hide the block of alice's post `rkey` at the mirror's head.
 async fn hide_a_record_block(h: &Harness, user_id: uuid::Uuid, rkey: &str) -> HiddenBlock {
     let head = mirror(h, user_id).await;
+    hide_a_record_block_at(h, user_id, &head.root_cid, rkey).await
+}
+
+/// Hide the block of alice's post `rkey` in the commit `root`.
+async fn hide_a_record_block_at(
+    h: &Harness,
+    user_id: uuid::Uuid,
+    root: &str,
+    rkey: &str,
+) -> HiddenBlock {
     let entries = brolly_atproto::repo::entries(
         &mut brolly_atproto::blocks::PodBlocks::new(h.stores.repo_blocks(user_id).unwrap()),
-        head.root_cid.parse().unwrap(),
+        root.parse().unwrap(),
     )
     .await
     .unwrap();
@@ -11780,6 +11790,50 @@ async fn a_partly_failed_admin_resync_leaves_the_member_dirty_for_the_pass() {
     assert_pod_head_at_the_mirror(&h, user_id, "the pass").await;
     assert_pod_holds_its_head(&h, user_id).await;
     assert!(!is_dirty(&h, user_id).await);
+}
+
+#[tokio::test]
+async fn a_partly_failed_admin_resync_keeps_a_pod_head_ahead_of_the_mirror() {
+    // Chunk 4's final review: on the sequence, a write whose announcement
+    // failed leaves the pod head ahead of the mirror, the only pointer to
+    // that commit until the pass announces it. A resync rebuilds at that
+    // head; when it fails part way, the head is kept (it is the rebuild's
+    // own), so the pass announces the write rather than rebuilding the pod
+    // to the mirror and pruning a record its client was told had landed.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, POST, &tid(1), post("announced")).await;
+    refuse_inserts_into(&h, "atproto_firehose").await;
+    create(&h, &cookie, POST, &tid(2), post("landed, unannounced")).await;
+    allow_inserts_into(&h, "atproto_firehose").await;
+    let ahead = pod_head(&h, user_id).unwrap();
+    assert!(
+        ahead.rev.as_str() > mirror(&h, user_id).await.rev.as_str(),
+        "the setup: the pod head is ahead of the mirror"
+    );
+    let hidden = hide_a_record_block_at(&h, user_id, &ahead.root, &tid(1)).await;
+
+    let report = resync_alice(&h).await;
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(
+        pod_head(&h, user_id),
+        Some(ahead.clone()),
+        "the head is kept"
+    );
+
+    hidden.restore();
+    let pass = recovery::pass(&h.state).await;
+    assert_eq!((pass.synced, pass.caught_up), (1, 0), "{pass:?}");
+    assert_eq!(pod_head(&h, user_id), Some(ahead), "nothing rewound it");
+    assert_eq!(
+        record_value(&h, POST, &tid(2)).await["text"],
+        "landed, unannounced"
+    );
+    let pod = h.stores.pod(user_id).unwrap();
+    assert!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(2))).is_some(),
+        "the landed record is still in the pod"
+    );
 }
 
 #[tokio::test]
