@@ -77,6 +77,14 @@ async fn harness_with_one_write_path() -> Harness {
     harness_built(None, None, true).await
 }
 
+/// XRPC writes through the old repo-first path, whatever the environment
+/// says: tests of that path's own books, which go when it does (Rollout 7),
+/// and recovery-pass tests whose setup only the old path builds, which are
+/// rebuilt by hand then (each says so).
+async fn harness_with_old_path() -> Harness {
+    harness_built(None, None, false).await
+}
+
 /// The harness: an AppView or none, a cutover or now, and the one write
 /// path or the old one (stage 4c, SPEC CONFLICT 8).
 async fn harness_built(
@@ -3531,7 +3539,9 @@ async fn a_write_whose_dirty_mark_fails_is_refused_before_it_commits() {
 async fn a_lost_announcement_leaves_the_row_and_the_mirror_ahead() {
     // The old path moved the mirror (state::advance), then its announcement
     // failed: the write still answers what landed, and the books say so.
-    let h = harness().await;
+    // The old path's own books: the sequence moves the mirror inside its
+    // announcement's transaction, so a lost one leaves the mirror behind (H4).
+    let h = harness_with_old_path().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     refuse_inserts_into(&h, "atproto_firehose").await;
     create(&h, &cookie, POST, &tid(1), post("unannounced")).await;
@@ -3559,7 +3569,8 @@ async fn the_write_after_a_lost_announcement_announces_a_sync_and_keeps_the_row(
     // W0's announcement fails; W1 lands before the pass. W1 must not
     // announce a #commit whose `since` no consumer saw: one #sync at W1's
     // head instead, and the row stays for the pass (H4).
-    let h = harness().await;
+    // The old path's own books: the sequence's #sync clears the row (H4).
+    let h = harness_with_old_path().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     refuse_inserts_into(&h, "atproto_firehose").await;
     create(&h, &cookie, POST, &tid(1), post("W0")).await;
@@ -3594,7 +3605,7 @@ async fn a_write_to_a_pod_whose_head_is_behind_lands_nothing_there_and_keeps_the
     // record copied while behind and then deleted by a failed copy would be
     // named by neither head, and the sequence's catch-up diffs the two).
     // The old path's own behaviour, so the old path whatever the env says.
-    let h = harness_built(None, None, false).await;
+    let h = harness_with_old_path().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     create(&h, &cookie, POST, &tid(1), post("level")).await;
     lose_the_pod_head(&h, user_id);
@@ -3638,11 +3649,12 @@ async fn a_write_whose_base_rev_is_not_its_commits_since_is_left_for_the_pass() 
     // base commit block) is not the base rev the write read (books'
     // BaseMismatch). Here the head's rev, in the mirror and the pod alike,
     // is skewed past the block's own: the write still lands on that root
-    // and its pod copy moves the pod head (the head was at its base), but
-    // its announcement is refused, nothing is logged, and the row stays for
-    // the pass, whose #sync at the head is the honest announcement (H4). The
-    // copy landing with the head is what pins the refusal: it alone keeps
-    // the row.
+    // and moves the pod head, but its announcement is refused, nothing is
+    // logged, and the row stays for the pass, whose #sync at the head is
+    // the honest announcement (H4). On the old path, the row stays because
+    // only a #commit lets its landed copy clear it. On the sequence, the
+    // row stays because step 8's clear rolls back with the refused
+    // announcement.
     let h = harness().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     let genesis = brolly_atproto::state::load(&h.db.pool, user_id)
@@ -3656,8 +3668,8 @@ async fn a_write_whose_base_rev_is_not_its_commits_since_is_left_for_the_pass() 
         .execute(&h.db.pool)
         .await
         .unwrap();
-    // The pod head level with the skewed mirror, so the copy finds it at the
-    // write's base and moves it.
+    // The pod head level with the skewed mirror, so the write finds it at
+    // its base and moves it.
     h.stores
         .pod(user_id)
         .unwrap()
@@ -3667,9 +3679,18 @@ async fn a_write_whose_base_rev_is_not_its_commits_since_is_left_for_the_pass() 
 
     assert!(all_events(&h).await.is_empty(), "nothing was announced");
     let (rev, announced) = mirror_books(&h, user_id).await;
-    assert!(rev.as_str() > skewed.as_str(), "the write landed");
     let head = pod_head(&h, user_id).unwrap();
-    assert_eq!(head.rev.as_str(), rev, "the copy moved the pod head");
+    assert!(head.rev.as_str() > skewed.as_str(), "the write landed");
+    if brolly_test_support::one_write_path() {
+        // H4: the sequence moves the mirror inside the announcement's own
+        // transaction, so the refused announcement leaves it at the skewed
+        // head while the pod head (the truth, ADR 0022) moved on.
+        assert_eq!(rev, skewed.as_str(), "the mirror moves only when announced");
+    } else {
+        // The old path moves the mirror first (`state::advance`), then the
+        // copy moves the pod head with it.
+        assert_eq!(head.rev.as_str(), rev, "the copy moved the pod head");
+    }
     assert_eq!(announced, genesis.announced_rev.as_str());
     assert!(
         is_dirty(&h, user_id).await,
@@ -3810,7 +3831,10 @@ async fn the_pass_catches_up_an_inactive_member_too() {
 async fn the_pass_deletes_a_row_with_nothing_to_repair() {
     // W0 lost its announcement and W1 announced the #sync: everything is
     // announced and the pod is level, so the row just goes.
-    let h = harness().await;
+    // Setup only the old path builds: it needs W1 to keep the row, and the
+    // sequence's W1 clears it (H4).
+    // A pass test: rebuild its setup by hand at Rollout 7, don't delete it.
+    let h = harness_with_old_path().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     refuse_inserts_into(&h, "atproto_firehose").await;
     create(&h, &cookie, POST, &tid(1), post("W0")).await;
@@ -3919,7 +3943,10 @@ async fn the_pass_catches_up_after_a_pod_copy_the_store_refused() {
     // the store refuses the copy, so neither the record nor the head moves
     // and the row stays. Once the store takes writes again, the pass
     // rebuilds the pod from the mirror (H4, H10).
-    let h = harness().await;
+    // Setup only the old path builds: the sequence's pod write is all or
+    // nothing, so with the storage root taken nothing lands at all (H3).
+    // A pass test: rebuild its setup by hand at Rollout 7, don't delete it.
+    let h = harness_with_old_path().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     let genesis = pod_head(&h, user_id).expect("genesis wrote the pod head");
     let storage = take_the_storage_root(&h, user_id);
@@ -3970,7 +3997,10 @@ async fn the_pass_catches_up_after_a_pod_copy_the_store_refused() {
 async fn the_pass_repairs_a_pod_whose_refused_write_kept_the_row() {
     // A write refused while the pod is behind leaves the row it found: only
     // a write that landed everything in order may clear it (H3 step 7, H4).
-    let h = harness().await;
+    // Setup only the old path builds: its first write is the old path's
+    // headless copy; the sequence catches the pod up and clears the row (H10).
+    // A pass test: rebuild its setup by hand at Rollout 7, don't delete it.
+    let h = harness_with_old_path().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     lose_the_pod_head(&h, user_id);
     create(&h, &cookie, POST, &tid(1), post("copied, headless")).await;
@@ -4088,7 +4118,11 @@ async fn a_sync_another_actor_already_announced_is_cleared_not_retried() {
     // first; nothing is left to repair, so the row goes, and it is not a
     // failure to retry on every pass. Here a transaction holding the repo
     // row announces "first", while the pass waits on that row.
-    let h = harness().await;
+    // Setup only the old path builds: a lost announcement with the mirror
+    // ahead of what was announced; on the sequence the mirror stays behind
+    // (H4).
+    // A pass test: rebuild its setup by hand at Rollout 7, don't delete it.
+    let h = harness_with_old_path().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     refuse_inserts_into(&h, "atproto_firehose").await;
     create(&h, &cookie, POST, &tid(1), post("unannounced")).await;
@@ -4176,7 +4210,11 @@ async fn a_failed_catch_up_still_announces_and_keeps_the_row() {
     // The announcement needs the mirror and the repo, not the pod: a lost
     // announcement is repaired even while the pod refuses its catch-up, and
     // the row stays until the pod is level too. No second #sync after.
-    let h = harness().await;
+    // Setup only the old path builds: a lost announcement and a lost pod
+    // copy; the sequence's pod write is all or nothing, so nothing lands at
+    // all (H3).
+    // A pass test: rebuild its setup by hand at Rollout 7, don't delete it.
+    let h = harness_with_old_path().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     let storage = take_the_storage_root(&h, user_id);
     refuse_inserts_into(&h, "atproto_firehose").await;
@@ -9042,7 +9080,9 @@ async fn a_pod_head_ahead_of_the_mirror_refuses_old_path_writes_until_the_mirror
     // the current head, so it can never fork the repo from a pod head that
     // is ahead. Its compare-and-set against the lagging mirror answers 409
     // until the mirror is repaired.
-    let h = harness().await;
+    // The old path's own 409: the sequence bases on the pod head and lands
+    // (H1).
+    let h = harness_with_old_path().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     write_post(&h, &cookie, POST, FIVE[0], "first").await;
     let behind = mirror(&h, user_id).await;
@@ -9249,7 +9289,7 @@ async fn a_pod_head_not_at_the_commits_base_stays_put_and_nothing_lands() {
     // pod keeps holding exactly what its head's MST holds (Task 4.2's
     // review; it used to land the records anyway). The old path's own
     // behaviour, so the old path whatever the env says.
-    let h = harness_built(None, None, false).await;
+    let h = harness_with_old_path().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     let pod = h.stores.pod(user_id).unwrap();
 
@@ -10236,15 +10276,22 @@ async fn a_member_with_no_repo_gets_the_answer_they_got_before_rollout_3() {
     assert_eq!(r.json()["message"], "this repository does not exist");
 }
 
-#[tokio::test]
-async fn a_pod_with_no_storage_root_writes_as_it_did_before_rollout_3() {
-    // Relocation can't lay out a pod with no storage root: the write goes
-    // ahead as it did before (the commit lands, the pod copy is logged as
-    // lost), not a 503 on every write.
-    let h = harness().await;
-    let user = db::create_user(&h.db.pool, "alice", None, "correct-horse-battery", "member")
-        .await
-        .unwrap();
+/// A member with a key and a repo at genesis, whose pod was never
+/// provisioned, so it has no storage root. Answers the member's id and a
+/// session cookie.
+async fn a_member_whose_pod_has_no_storage_root(
+    h: &Harness,
+    username: &str,
+) -> (uuid::Uuid, String) {
+    let user = db::create_user(
+        &h.db.pool,
+        username,
+        None,
+        "correct-horse-battery",
+        "member",
+    )
+    .await
+    .unwrap();
     let (private, public) = brolly_atproto::keys::generate_pair().unwrap();
     db::store_key(
         &h.db.pool,
@@ -10257,16 +10304,29 @@ async fn a_pod_with_no_storage_root_writes_as_it_did_before_rollout_3() {
     .unwrap();
     let key = brolly_atproto::keys::SigningKey::from_bytes(&private).unwrap();
     let blocks = brolly_atproto::blocks::PodBlocks::new(h.stores.repo_blocks(user.id).unwrap());
-    let (root, rev) = brolly_atproto::repo::create(blocks, &format!("did:web:alice.{BASE}"), &key)
-        .await
-        .unwrap();
+    let (root, rev) =
+        brolly_atproto::repo::create(blocks, &format!("did:web:{username}.{BASE}"), &key)
+            .await
+            .unwrap();
     brolly_atproto::state::create(&h.db.pool, user.id, &root.to_string(), &rev)
         .await
         .unwrap();
     let session = db::create_session(&h.db.pool, user.id, time::Duration::hours(1), None)
         .await
         .unwrap();
-    let cookie = format!("{SESSION_COOKIE}={session}");
+    (user.id, format!("{SESSION_COOKIE}={session}"))
+}
+
+#[tokio::test]
+async fn a_pod_with_no_storage_root_writes_as_it_did_before_rollout_3() {
+    // Relocation can't lay out a pod with no storage root: the write goes
+    // ahead as it did before (the commit lands, the pod copy is logged as
+    // lost), not a 503 on every write. The old path's own behaviour: the
+    // sequence refuses instead
+    // (`a_pod_with_no_storage_root_is_refused_by_the_sequence_and_commits_nothing`),
+    // so the old path whatever the env says.
+    let h = harness_with_old_path().await;
+    let (_, cookie) = a_member_whose_pod_has_no_storage_root(&h, "alice").await;
     let r = post_json(
         &h,
         "/xrpc/com.atproto.repo.createRecord",
@@ -10276,6 +10336,116 @@ async fn a_pod_with_no_storage_root_writes_as_it_did_before_rollout_3() {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(record_value(&h, POST, &tid(1)).await["text"], "rootless");
+}
+
+/// A sequence write to `username`'s pod, refused because the pod has no
+/// storage root: the 500 that says so, and nothing committed (ADR 0022): the
+/// mirror's head, the firehose and `getRecord` are as they were.
+async fn assert_refused_for_no_storage_root(
+    h: &Harness,
+    username: &str,
+    user_id: uuid::Uuid,
+    cookie: &str,
+    rkey: &str,
+) {
+    let before = mirror(h, user_id).await;
+    let events = all_events(h).await.len();
+    let r = post_json(
+        h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": POST, "rkey": rkey, "record": post("nowhere to hold it")}),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text());
+    assert_eq!(r.json()["error"], "InternalServerError");
+    assert_eq!(
+        r.json()["message"],
+        "this repository's pod has no storage root, so it has nowhere to hold records; contact this server's operator"
+    );
+    let after = mirror(h, user_id).await;
+    assert_eq!(
+        (after.root_cid, after.rev),
+        (before.root_cid, before.rev),
+        "nothing was committed"
+    );
+    assert_eq!(all_events(h).await.len(), events, "nothing was announced");
+    let fetched = get(
+        h,
+        &format!(
+            "/xrpc/com.atproto.repo.getRecord?repo={username}.{BASE}&collection={POST}&rkey={rkey}"
+        ),
+    )
+    .await;
+    assert_eq!(fetched.status, StatusCode::NOT_FOUND, "{}", fetched.text());
+}
+
+#[tokio::test]
+async fn a_pod_with_no_storage_root_is_refused_by_the_sequence_and_commits_nothing() {
+    // The pod is truth (ADR 0022): a pod with no storage root has nowhere to
+    // hold the record, so the sequence refuses (at step 3's relocation,
+    // before it signs anything) and says why. The refusal came before step
+    // 5's dirty mark, so there is no row for H3 step 7 to keep.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member_whose_pod_has_no_storage_root(&h, "alice").await;
+
+    assert_refused_for_no_storage_root(&h, "alice", user_id, &cookie, &tid(1)).await;
+    assert!(!is_dirty(&h, user_id).await, "no dirty row was left");
+}
+
+#[tokio::test]
+async fn a_relocated_pod_that_lost_its_storage_root_is_refused_by_the_sequence() {
+    // Relocated and level with its mirror, so the refusal comes from step 6
+    // writing the write's own record. Nothing lands at all: no record, no
+    // head, no commit. H3 step 7: nothing is unannounced and the pod is not
+    // behind, so the write deletes its own dirty row.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let head = pod_head(&h, user_id).expect("genesis wrote the pod head");
+    take_the_storage_root(&h, user_id);
+
+    assert_refused_for_no_storage_root(&h, "alice", user_id, &cookie, &tid(1)).await;
+    assert_eq!(
+        pod_head(&h, user_id),
+        Some(head),
+        "the pod head did not move"
+    );
+    let pod = h.stores.pod(user_id).unwrap();
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(1))),
+        None
+    );
+    assert!(!is_dirty(&h, user_id).await, "the refusal deleted its row");
+}
+
+#[tokio::test]
+async fn a_pod_behind_its_mirror_that_lost_its_storage_root_is_refused_and_keeps_the_row() {
+    // Pins H3 step 7's keep-the-row branch for this refusal. The pod is
+    // behind its mirror (a lost record and a lost head, as a failed old-path
+    // copy leaves a pod) and has no storage root. With no root nothing is a
+    // record's place, so step 6's catch-up skips every key, and the pod
+    // refuses the write's own record. The pod is still behind afterwards, so
+    // the row stays for the pass.
+    let h = harness_with_one_write_path().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    create(&h, &cookie, POST, &tid(1), post("lost from the pod")).await;
+    let pod = h.stores.pod(user_id).unwrap();
+    let root = brolly_identity::routing::storage_root("alice", BASE);
+    brolly_atproto::ingest::in_one_write(&pod, |w| {
+        brolly_atproto::ingest::remove_resource(w, &root, &resource(POST, &tid(1)))
+    })
+    .unwrap();
+    lose_the_pod_head(&h, user_id);
+    take_the_storage_root(&h, user_id);
+
+    assert_refused_for_no_storage_root(&h, "alice", user_id, &cookie, &tid(2)).await;
+    assert_eq!(pod_head(&h, user_id), None, "the pod is still behind");
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(POST, &tid(1))),
+        None,
+        "the lost record is still missing"
+    );
+    assert!(is_dirty(&h, user_id).await, "the row stays for the pass");
 }
 
 // --- stage 4c: the sequence --------------------------------------------------
@@ -11478,7 +11648,7 @@ async fn a_partly_failed_catch_up_leaves_the_pod_headless_until_a_whole_rebuild(
     // otherwise a key this pass wrote and a later commit removed is named by
     // neither head, and a diff of the two never removes it. The next
     // catch-up is the whole rebuild and prune. Old-path writes, pinned.
-    let h = harness_built(None, None, false).await;
+    let h = harness_with_old_path().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     create(&h, &cookie, POST, &tid(1), post("level")).await;
     a_commit_the_pod_never_saw(

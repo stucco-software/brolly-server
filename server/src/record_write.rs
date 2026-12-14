@@ -101,6 +101,10 @@ pub(crate) enum Refused {
     Unrecorded,
     /// The relocation did not finish (H10).
     Relocating,
+    /// The pod has no storage root, so it has nowhere to hold a record. The
+    /// pod is truth (ADR 0022), so nothing is committed: an operator's
+    /// repair, not a retry, fixes it.
+    NoStorageRoot,
     /// What the catch-up needs could not be read (H10): a repo block the
     /// pod head or the mirror names, or a record in it with no `$type`.
     /// The block store answers a missing block and a failed read alike, so
@@ -148,6 +152,11 @@ fn answer(refused: Refused) -> Response {
         Refused::Concurrent => xrpc::write_conflict(),
         Refused::Unrecorded => xrpc::unrecorded(),
         Refused::Relocating => xrpc::being_moved(),
+        Refused::NoStorageRoot => xrpc::xrpc_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            NO_STORAGE_ROOT,
+        ),
         Refused::Unreadable => xrpc::xrpc_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "InternalServerError",
@@ -169,6 +178,10 @@ fn answer(refused: Refused) -> Response {
         }
     }
 }
+
+/// [`Refused::NoStorageRoot`]'s wire text, in one place: the one message the
+/// tests compare against, so an accidental change to it shows up there.
+const NO_STORAGE_ROOT: &str = "this repository's pod has no storage root, so it has nowhere to hold records; contact this server's operator";
 
 /// Steps 2 to 8 for one batch, whichever surface it came from.
 ///
@@ -264,7 +277,17 @@ async fn attempts(
             root: applied.commit.to_string(),
             rev: applied.rev.clone(),
         };
-        match land(Arc::clone(&pod), places.clone(), plan).await? {
+        let landed = land(Arc::clone(&pod), places.clone(), plan).await;
+        // Logged once, here, naming the member. The relocation route logs in
+        // `relocate::run`.
+        if let Err(Refused::NoStorageRoot) = &landed {
+            tracing::error!(
+                user = %user.id,
+                username = %user.username,
+                "a record write found its pod with no storage root; nothing was committed, and an operator must repair the pod"
+            );
+        }
+        match landed? {
             PodOutcome::Written => {}
             // 7. A client that named the head bought exactly that answer.
             PodOutcome::HeadMoved if batch.swap_commit.is_some() => {
@@ -378,7 +401,8 @@ fn relocation_refused(e: RelocateError) -> Refused {
         RelocateError::Store(StoreError::NoGuard) => Refused::Internal(
             "the stores have no ATProto guard installed; open them with open_stores".into(),
         ),
-        e @ (RelocateError::Store(StoreError::NoRoot) | RelocateError::NotThePodsRoot { .. }) => {
+        RelocateError::Store(StoreError::NoRoot) => Refused::NoStorageRoot,
+        e @ RelocateError::NotThePodsRoot { .. } => {
             Refused::Internal(format!("the pod has nowhere to lay records out: {e}"))
         }
         _ => Refused::Relocating,
@@ -685,6 +709,7 @@ fn pod_refused(e: IngestError) -> Refused {
         IngestError::Store(StoreError::NotARecord(_) | StoreError::Malformed(_))
         | IngestError::NotARecordResource(_)
         | IngestError::NoType => Refused::NotARecord(e.to_string()),
+        IngestError::Store(StoreError::NoRoot) => Refused::NoStorageRoot,
         IngestError::Store(StoreError::NoGuard) => Refused::Internal(
             "the stores have no ATProto guard installed; open them with open_stores".into(),
         ),
@@ -706,6 +731,10 @@ fn catch_up_refused(e: IngestError) -> Refused {
             tracing::error!(error = %e, "a record the catch-up read from the repo has no $type");
             Refused::Unreadable
         }
+        // Unreached today: with no storage root nothing classifies as a
+        // record's place, so `catch_up_in` skips every key and the write's
+        // own record meets this first. Answered the same either way.
+        IngestError::Store(StoreError::NoRoot) => Refused::NoStorageRoot,
         other => Refused::Internal(format!("the catch-up did not land: {other}")),
     }
 }
@@ -1050,6 +1079,10 @@ mod tests {
                 IngestError::Store(StoreError::Reserved("x".into())),
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
+            (
+                IngestError::Store(StoreError::NoRoot),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
         ] {
             let shown = e.to_string();
             let (status, body) = status_and_error(answer(pod_refused(e))).await;
@@ -1060,6 +1093,25 @@ mod tests {
                 "InternalServerError"
             };
             assert_eq!(body["error"], name, "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_storage_root_says_so_wherever_step_6_meets_it() {
+        // The pod is truth (ADR 0022): a pod that lost its storage root has
+        // nowhere to hold a record, whether the write's own record or the
+        // catch-up meets it.
+        for refused in [
+            pod_refused(IngestError::Store(StoreError::NoRoot)),
+            catch_up_refused(IngestError::Store(StoreError::NoRoot)),
+        ] {
+            let (status, body) = status_and_error(answer(refused)).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(body["error"], "InternalServerError");
+            assert_eq!(
+                body["message"],
+                "this repository's pod has no storage root, so it has nowhere to hold records; contact this server's operator"
+            );
         }
     }
 
