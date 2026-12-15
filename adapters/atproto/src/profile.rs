@@ -3,9 +3,14 @@
 //!
 //! The WebID's `foaf:name` and `vcard:note` are the profile. The record's
 //! `displayName` and `description` are what [`project`] makes of them: the
-//! value itself when it fits the lexicon's limits, otherwise a copy cut at a
+//! trimmed value when it fits the lexicon's limits, otherwise a copy cut at a
 //! grapheme boundary with `…` appended. Brolly never cuts down what a member
 //! wrote; only the copy on Bluesky is shortened.
+//!
+//! Grapheme counts follow `unicode-segmentation`'s Unicode version, which may
+//! differ slightly from Bluesky's; the one grapheme of slack the cut leaves
+//! covers small disagreements. A record the PDS still rejects shows up as a
+//! refusal at sync time.
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -26,13 +31,27 @@ pub enum Field {
     Description,
 }
 
+/// A field's lexicon limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// `maxGraphemes`.
+    pub graphemes: usize,
+    /// `maxLength`, in UTF-8 bytes.
+    pub bytes: usize,
+}
+
 impl Field {
-    /// `(maxGraphemes, maxLength)`, the length in UTF-8 bytes, from
-    /// `vendor/lexicons/app/bsky/actor/profile.json`.
-    pub const fn limits(self) -> (usize, usize) {
+    /// The limits from `vendor/lexicons/app/bsky/actor/profile.json`.
+    pub const fn limits(self) -> Limits {
         match self {
-            Field::DisplayName => (64, 640),
-            Field::Description => (256, 2560),
+            Field::DisplayName => Limits {
+                graphemes: 64,
+                bytes: 640,
+            },
+            Field::Description => Limits {
+                graphemes: 256,
+                bytes: 2560,
+            },
         }
     }
 
@@ -71,27 +90,29 @@ pub fn project_field(value: &str, field: Field) -> Option<String> {
     if value.is_empty() {
         return None;
     }
-    let (max_graphemes, max_bytes) = field.limits();
-    if value.len() <= max_bytes && value.graphemes(true).count() <= max_graphemes {
+    let limits = field.limits();
+    if value.len() <= limits.bytes && value.graphemes(true).count() <= limits.graphemes {
         return Some(value.to_string());
     }
-    let room_graphemes = max_graphemes - 1;
-    let room_bytes = max_bytes - ELLIPSIS.len_utf8();
-    let mut end = 0;
-    for (taken, (start, grapheme)) in value.grapheme_indices(true).enumerate() {
-        if taken == room_graphemes || start + grapheme.len() > room_bytes {
+    let room_graphemes = limits.graphemes - 1;
+    let room_bytes = limits.bytes - ELLIPSIS.len_utf8();
+    let mut kept = String::new();
+    for (taken, grapheme) in value.graphemes(true).enumerate() {
+        if taken == room_graphemes || kept.len() + grapheme.len() > room_bytes {
             break;
         }
-        end = start + grapheme.len();
+        kept.push_str(grapheme);
     }
-    let mut cut = value.get(..end).unwrap_or_default().trim_end().to_string();
+    let mut cut = kept.trim_end().to_string();
     cut.push(ELLIPSIS);
     Some(cut)
 }
 
 /// Whether `incoming` is what [`project_field`] makes of `full`. Within the
-/// limits the projection is the identity, so this is exact equality there.
-/// A blank `full` projects to the absent field, which reads as `""`.
+/// limits the projection is `full` trimmed, so this is exact equality with
+/// the trimmed `full`; `incoming` is deliberately not trimmed, so a padded
+/// `incoming` is not a projection. A blank `full` projects to the absent
+/// field, which reads as `""`.
 pub fn is_projection_of(incoming: &str, full: &str, field: Field) -> bool {
     project_field(full, field).as_deref().unwrap_or("") == incoming
 }
@@ -104,7 +125,7 @@ mod tests {
     const FAMILY: &str = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
 
     fn graphemes(s: &str) -> usize {
-        unicode_segmentation::UnicodeSegmentation::graphemes(s, true).count()
+        s.graphemes(true).count()
     }
 
     #[test]
@@ -165,7 +186,7 @@ mod tests {
         assert_eq!(
             cut,
             format!("{}…", FAMILY.repeat(25)),
-            "640 bytes, ellipsis included"
+            "628 bytes, ellipsis included"
         );
     }
 
@@ -201,5 +222,62 @@ mod tests {
             Field::Description
         ));
         assert!(!is_projection_of("Alicia", "Alice", Field::DisplayName));
+    }
+
+    #[test]
+    fn the_ellipsis_reserve_keeps_the_cut_within_the_byte_limit() {
+        // 10-byte graphemes: an emoji and three combining marks.
+        let ten = format!("\u{1F600}{}", "\u{0301}".repeat(3));
+        assert_eq!(ten.len(), 10);
+        // 18 bytes: an emoji and seven combining marks.
+        let eighteen = format!("\u{1F600}{}", "\u{0301}".repeat(7));
+        assert_eq!(eighteen.len(), 18);
+        // 254 + 1 graphemes is 2558 bytes; "aa" makes 257 graphemes, over
+        // the grapheme limit. The 255th grapheme ends at 2558, past the
+        // 2557 left once the ellipsis is reserved.
+        let value = format!("{}{eighteen}aa", ten.repeat(254));
+        assert_eq!(value.len(), 2560);
+        let cut = project_field(&value, Field::Description).unwrap();
+        assert_eq!(cut, format!("{}…", ten.repeat(254)));
+        assert_eq!(graphemes(&cut), 255);
+        assert!(cut.len() <= 2560);
+    }
+
+    #[test]
+    fn a_value_exactly_at_the_byte_limit_passes_and_one_more_byte_is_cut() {
+        let ten = format!("\u{1F600}{}", "\u{0301}".repeat(3));
+        // An emoji, two 2-byte marks and a 3-byte one: 11 bytes.
+        let eleven = "\u{1F600}\u{0301}\u{0301}\u{20D2}";
+        for field in [Field::Description, Field::DisplayName] {
+            let limits = field.limits();
+            // Every grapheme is 10 bytes, so the byte limit and the
+            // grapheme limit meet exactly.
+            let at = ten.repeat(limits.graphemes);
+            assert_eq!(at.len(), limits.bytes);
+            assert_eq!(graphemes(&at), limits.graphemes);
+            assert_eq!(project_field(&at, field), Some(at.clone()));
+            // One byte more, with the grapheme count still at the limit,
+            // so only the byte limit is over.
+            let over = format!("{}{eleven}", ten.repeat(limits.graphemes - 1));
+            assert_eq!(over.len(), limits.bytes + 1);
+            assert_eq!(graphemes(&over), limits.graphemes);
+            let cut = project_field(&over, field).unwrap();
+            assert!(cut.ends_with('…'));
+            assert!(cut.len() <= limits.bytes);
+            assert_ne!(cut, over);
+        }
+    }
+
+    #[test]
+    fn is_projection_of_edge_cases() {
+        assert!(is_projection_of("", "  \n ", Field::DisplayName));
+        assert!(is_projection_of("", "", Field::Description));
+        assert!(!is_projection_of(" Alice", "Alice", Field::DisplayName));
+        assert!(!is_projection_of("Alice ", "Alice", Field::DisplayName));
+    }
+
+    #[test]
+    fn the_self_path_is_the_collection_and_the_key() {
+        assert_eq!(SELF_PATH, format!("{COLLECTION}/{RKEY}"));
     }
 }
