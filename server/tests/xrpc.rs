@@ -12657,6 +12657,29 @@ async fn with_the_switch_off_a_dashboard_save_publishes_nothing() {
 }
 
 #[tokio::test]
+async fn with_the_switch_off_the_page_never_shows_the_bluesky_notice() {
+    // P7: a hand-typed `?bluesky=true` promises nothing with one profile off.
+    let h = harness_without_profile_sync().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let page = send(
+        &h,
+        Request::builder()
+            .uri("/account/profile?saved=true&bluesky=true")
+            .header(header::HOST, BASE)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    assert!(
+        !page.text().contains("Bluesky will catch up"),
+        "{}",
+        page.text()
+    );
+}
+
+#[tokio::test]
 async fn a_dashboard_save_drops_the_heal_flag_so_a_cleared_name_stays_cleared() {
     // †, Marks and P6: the dashboard replaces each field, so the WebID is
     // healed already. Its mark drops `heal`, so its own publish clears the

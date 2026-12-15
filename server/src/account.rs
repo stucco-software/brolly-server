@@ -357,7 +357,8 @@ pub async fn profile_form(
         display_name: current.display_name,
         bio: current.bio,
         saved: query.saved,
-        bluesky: query.bluesky,
+        // Only with one profile on: with it off nothing is on its way.
+        bluesky: query.bluesky && state.profile_sync,
     })
 }
 
