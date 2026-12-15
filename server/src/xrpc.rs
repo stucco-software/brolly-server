@@ -748,18 +748,19 @@ fn read_pod_head(
 /// be opened, or a pod head that doesn't parse, is a 500 for
 /// [`HeadSource::Current`] (a write must never base itself on a head it
 /// couldn't read) and the mirror's head for [`HeadSource::CurrentOrMirror`]
-/// (a reader's old answer is never a wrong one).
-async fn open_repo(
+/// (a reader's old answer is never a wrong one). Answered on the wire by
+/// [`WriteError::into_response`] ([`open_repo`]).
+async fn open_handle(
     state: &AppState,
     user: User,
     source: HeadSource,
-) -> Result<RepoHandle, Response> {
+) -> Result<RepoHandle, WriteError> {
     let mirror = match state::load(&state.pool, user.id).await {
         Ok(Some(mirror)) => mirror,
-        Ok(None) => return Err(not_found("this repository does not exist")),
+        Ok(None) => return Err(WriteError::NoRepo),
         Err(e) => {
             tracing::error!(error = %e, user = %user.id, "the repo mirror could not be read");
-            return Err(storage_unavailable());
+            return Err(WriteError::Storage);
         }
     };
     let at = match source {
@@ -784,16 +785,12 @@ async fn open_repo(
             }
             Err(e) => {
                 tracing::error!(error = %e, user = %user.id, "the pod head could not be read");
-                return Err(storage_unavailable());
+                return Err(WriteError::Storage);
             }
         },
     };
     let Ok(root) = at.root.parse() else {
-        return Err(xrpc_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            "the stored repo root is unreadable",
-        ));
+        return Err(WriteError::RootUnreadable);
     };
     Ok(RepoHandle {
         user,
@@ -804,22 +801,39 @@ async fn open_repo(
     })
 }
 
-pub(crate) async fn signing_key(state: &AppState, user: &User) -> Result<SigningKey, Response> {
+/// [`open_handle`], answered as an XRPC error: what every reader calls.
+async fn open_repo(
+    state: &AppState,
+    user: User,
+    source: HeadSource,
+) -> Result<RepoHandle, Response> {
+    open_handle(state, user, source)
+        .await
+        .map_err(WriteError::into_response)
+}
+
+/// The member's signing key, typed: no key, a key store that couldn't say
+/// (one-profile SPEC CONFLICT 4), or a key that doesn't parse.
+pub(crate) async fn load_signing_key(
+    state: &AppState,
+    user: &User,
+) -> Result<SigningKey, WriteError> {
     let stored = db::load_key(&state.pool, user.id, brolly_atproto::keys::ATPROTO_SIGNING)
         .await
-        .ok()
-        .flatten();
+        .map_err(|e| WriteError::KeyStore(e.to_string()))?;
     let Some((private, _)) = stored else {
-        return Err(not_found("this repository has no signing key"));
+        return Err(WriteError::NoKey);
     };
     SigningKey::from_bytes(&private).map_err(|e| {
         tracing::error!(error = %e, "loading a signing key failed");
-        xrpc_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            "signing key unavailable",
-        )
+        WriteError::KeyUnreadable
     })
+}
+
+pub(crate) async fn signing_key(state: &AppState, user: &User) -> Result<SigningKey, Response> {
+    load_signing_key(state, user)
+        .await
+        .map_err(WriteError::into_response)
 }
 
 // --- reads --------------------------------------------------------------------
@@ -1483,6 +1497,75 @@ pub async fn list_repos(
 
 // --- writes -------------------------------------------------------------------
 
+/// Why the old path's write did not land, typed (one-profile spec, P2) so
+/// `commit_built` can tell a permanent refusal from a transient one, and
+/// a member with no repo from a store that couldn't say. `commit_write`
+/// answers each exactly as before ([`WriteError::into_response`]).
+#[derive(Debug)]
+pub(crate) enum WriteError {
+    /// The member has no repo row.
+    NoRepo,
+    /// The mirror, the pod head or the repo blocks could not be read.
+    Storage,
+    /// The head's root is not a CID.
+    RootUnreadable,
+    /// The member has no signing key.
+    NoKey,
+    /// The key store could not say whether there is a key. Answered as
+    /// [`WriteError::NoKey`] (as before), but transient to `commit_built`.
+    KeyStore(String),
+    /// The stored key does not parse.
+    KeyUnreadable,
+    /// `swapCommit` named another head, or the head moved under it.
+    SwapCommit,
+    /// `repo::apply` refused.
+    Refused(brolly_atproto::repo::RepoError),
+    /// The dirty mark could not be written.
+    Unrecorded,
+    /// The head moved on every attempt.
+    Concurrent,
+    /// The advance failed after the mark: the write may have landed.
+    MayHaveLanded,
+}
+
+impl WriteError {
+    /// The XRPC answer `commit_write` gave before these were typed.
+    pub(crate) fn into_response(self) -> Response {
+        match self {
+            WriteError::NoRepo => not_found("this repository does not exist"),
+            WriteError::Storage => storage_unavailable(),
+            WriteError::RootUnreadable => xrpc_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "the stored repo root is unreadable",
+            ),
+            WriteError::NoKey => not_found("this repository has no signing key"),
+            // Read here, not only through `Debug`, which dead-code analysis
+            // ignores.
+            WriteError::KeyStore(why) => {
+                tracing::warn!(%why, "the key store could not say whether there is a signing key");
+                not_found("this repository has no signing key")
+            }
+            WriteError::KeyUnreadable => xrpc_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "signing key unavailable",
+            ),
+            WriteError::SwapCommit => {
+                invalid_swap("swapCommit did not match the current repo commit")
+            }
+            WriteError::Refused(e) => write_refused(e),
+            WriteError::Unrecorded => unrecorded(),
+            WriteError::Concurrent => write_conflict(),
+            WriteError::MayHaveLanded => xrpc_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "the write did not finish and may have landed: check with getRecord before retrying",
+            ),
+        }
+    }
+}
+
 /// How many attempts a plain write gets before its conflict is surfaced (1, C).
 pub(crate) const WRITE_ATTEMPTS: usize = 3;
 
@@ -1524,12 +1607,9 @@ async fn perform_write(
     user: &User,
     writes: Vec<brolly_atproto::repo::PlannedWrite>,
     head: HeadSwap,
-) -> Result<Landed, Response> {
+) -> Result<Landed, WriteError> {
     for attempt in 0..WRITE_ATTEMPTS {
-        let handle = match open_repo(state, user.clone(), HeadSource::Current).await {
-            Ok(handle) => handle,
-            Err(response) => return Err(response),
-        };
+        let handle = open_handle(state, user.clone(), HeadSource::Current).await?;
         if handle.pod_behind {
             tracing::debug!(
                 user = %user.id,
@@ -1539,30 +1619,17 @@ async fn perform_write(
         if let HeadSwap::AtCommit(expected) = &head
             && handle.root.to_string() != *expected
         {
-            return Err(invalid_swap(
-                "swapCommit did not match the current repo commit",
-            ));
+            return Err(WriteError::SwapCommit);
         }
 
-        let key = match signing_key(state, user).await {
-            Ok(key) => key,
-            Err(response) => return Err(response),
-        };
+        let key = load_signing_key(state, user).await?;
         let Some(blocks) = handle.blocks() else {
-            return Err(storage_unavailable());
+            return Err(WriteError::Storage);
         };
-        let applied = match brolly_atproto::repo::apply(
-            blocks,
-            handle.root,
-            &key,
-            writes.clone(),
-            &handle.rev,
-        )
-        .await
-        {
-            Ok(applied) => applied,
-            Err(e) => return Err(write_refused(e)),
-        };
+        let applied =
+            brolly_atproto::repo::apply(blocks, handle.root, &key, writes.clone(), &handle.rev)
+                .await
+                .map_err(WriteError::Refused)?;
 
         // The books (stage 4c, H4): the member is marked dirty before the
         // commit, so a commit whose announcement or pod copy is then lost is
@@ -1572,7 +1639,7 @@ async fn perform_write(
         // Idempotent across the retries.
         if let Err(e) = brolly_atproto::books::mark_dirty(&state.pool, user.id).await {
             tracing::error!(error = %e, user = %user.id, "marking a write dirty failed; refusing it");
-            return Err(unrecorded());
+            return Err(WriteError::Unrecorded);
         }
 
         // Compare-and-set: the head moves only from the root this write read,
@@ -1600,9 +1667,9 @@ async fn perform_write(
                     continue;
                 }
                 return Err(if matches!(head, HeadSwap::Plain) {
-                    write_conflict()
+                    WriteError::Concurrent
                 } else {
-                    invalid_swap("swapCommit did not match the current repo commit")
+                    WriteError::SwapCommit
                 });
             }
             // The advance may have committed with only its acknowledgement
@@ -1611,15 +1678,11 @@ async fn perform_write(
             // so it is told what `settle` tells a write that may have landed.
             Err(e) => {
                 tracing::error!(error = %e, user = %user.id, "advancing the repo failed after a write");
-                return Err(xrpc_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalServerError",
-                    "the write did not finish and may have landed: check with getRecord before retrying",
-                ));
+                return Err(WriteError::MayHaveLanded);
             }
         }
     }
-    Err(write_conflict())
+    Err(WriteError::Concurrent)
 }
 
 /// A refused write, as the lexicon spells the refusal (1, B).
@@ -1928,7 +1991,9 @@ async fn commit_write(
     let joined = crate::member_locks::finish_holding(serial, async move {
         // An unrelocated pod moves to /~/at/ first (stage 4c, H10).
         relocate_first(&state, &user).await?;
-        let landed = perform_write(&state, &user, writes, head).await?;
+        let landed = perform_write(&state, &user, writes, head)
+            .await
+            .map_err(WriteError::into_response)?;
         let _ = tell.send(landed.clone());
         let in_order = announce(&state, &user, &landed).await;
         let copied = ingest_written(&state, &user, &landed).await;
@@ -1964,8 +2029,8 @@ async fn commit_write(
 /// both (stage 4c, H4). A task that failed before anything
 /// is known to have landed answers 500, saying the write may have landed and
 /// to check with getRecord before retrying.
-// The same `Result<_, Response>` `commit_write` and `perform_write` return;
-// the lint fires here only because this one is not `async`.
+// The same `Result<_, Response>` `commit_write` returns; the lint fires
+// here only because this one is not `async`.
 #[allow(clippy::result_large_err)]
 fn settle<T>(
     joined: Result<Result<T, Response>, tokio::task::JoinError>,
@@ -3788,5 +3853,101 @@ mod tests {
         let message = body["message"].as_str().unwrap();
         assert!(message.contains("may have landed"), "{message}");
         assert!(message.contains("getRecord"), "{message}");
+    }
+
+    async fn status_and_message(response: Response) -> (StatusCode, String, String) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        (
+            status,
+            body["error"].as_str().unwrap().to_string(),
+            body["message"].as_str().unwrap().to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn every_write_error_answers_as_the_old_path_did() {
+        // One-profile spec, P2: typed for commit_built, unchanged on the wire.
+        let cases = [
+            (
+                WriteError::NoRepo,
+                404,
+                "RecordNotFound",
+                "this repository does not exist",
+            ),
+            (
+                WriteError::Storage,
+                500,
+                "InternalServerError",
+                "repository storage is unavailable",
+            ),
+            (
+                WriteError::RootUnreadable,
+                500,
+                "InternalServerError",
+                "the stored repo root is unreadable",
+            ),
+            (
+                WriteError::NoKey,
+                404,
+                "RecordNotFound",
+                "this repository has no signing key",
+            ),
+            (
+                WriteError::KeyStore("down".into()),
+                404,
+                "RecordNotFound",
+                "this repository has no signing key",
+            ),
+            (
+                WriteError::KeyUnreadable,
+                500,
+                "InternalServerError",
+                "signing key unavailable",
+            ),
+            (
+                WriteError::SwapCommit,
+                400,
+                "InvalidSwap",
+                "swapCommit did not match the current repo commit",
+            ),
+            (
+                WriteError::Unrecorded,
+                503,
+                "InternalServerError",
+                "the write could not be recorded; try again",
+            ),
+            (
+                WriteError::Concurrent,
+                409,
+                "ConcurrentWrite",
+                "the repository moved while this write was in flight",
+            ),
+            (
+                WriteError::MayHaveLanded,
+                500,
+                "InternalServerError",
+                "the write did not finish and may have landed: check with getRecord before retrying",
+            ),
+            (
+                WriteError::Refused(brolly_atproto::repo::RepoError::InvalidRecord("bad".into())),
+                400,
+                "InvalidRequest",
+                "",
+            ),
+        ];
+        for (error, status, code, message) in cases {
+            let label = format!("{error:?}");
+            let (got_status, got_code, got_message) =
+                status_and_message(error.into_response()).await;
+            assert_eq!(got_status.as_u16(), status, "{label}");
+            assert_eq!(got_code, code, "{label}");
+            if !message.is_empty() {
+                assert_eq!(got_message, message, "{label}");
+            }
+        }
     }
 }
