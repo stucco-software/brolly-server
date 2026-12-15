@@ -367,7 +367,11 @@ refusal (`server/src/outbox.rs`), and no pod write of the embedded actor.
 
 The heal runs only for rows the migration created (`heal = true`). For each
 mapped field, `values` are the WebID's current literals and `incoming` is
-the record's value.
+the record's value. The record is read as `publish` reads it, from the repo
+at its current head, under the member lock, never from the pod's `/~/at/`
+copy, which an unrelocated or lagging pod lacks (review I1). A member with
+no repo isn't healed. Every guess is logged with the value kept and any
+values dropped.
 
 | WebID values | Record | Rule | Certain? |
 |---|---|---|---|

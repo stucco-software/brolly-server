@@ -12862,6 +12862,41 @@ async fn the_heal_collapses_yves_duplicate_to_what_bluesky_shows() {
 }
 
 #[tokio::test]
+async fn the_heal_reads_the_record_from_the_repo_not_the_pods_copy() {
+    // I1: the heal reads `profile/self` where `publish` does, from the
+    // repo at its current head. With the pod's copy lost, healing against
+    // the copy would take `Nothing` for the name, and the publish would
+    // strip `displayName` from Bluesky.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Yves", "Just a test clown")).await;
+    lose_a_record(&h, user_id, PROFILE_NSID, "self");
+    let pod = h.stores.pod(user_id).unwrap();
+    assert!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(PROFILE_NSID, "self")).is_none(),
+        "the pod's copy is gone"
+    );
+    // A migrated WebID with no name, and the bio twice over.
+    set_webid(&h, user_id, "", "Just a test clown");
+    add_webid_value(&h, user_id, VCARD_NOTE, "Test test test");
+    a_heal_row(&h, user_id).await;
+    let before = commits(&h.db.pool).await.len();
+
+    let report = recovery::pass(&h.state).await;
+
+    assert_eq!((report.profiles, report.profiles_unchanged), (1, 1));
+    assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Yves"]);
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Just a test clown"]);
+    assert_eq!(
+        record_value(&h, PROFILE_NSID, "self").await["displayName"],
+        "Yves",
+        "Bluesky keeps the name"
+    );
+    assert_eq!(commits(&h.db.pool).await.len(), before, "nothing stripped");
+    assert_eq!(pending_row(&h, user_id).await, None);
+}
+
+#[tokio::test]
 async fn the_pass_publishes_a_pending_member_and_clears_their_row() {
     // †, P4.
     let h = harness_with_profile_sync().await;

@@ -146,6 +146,12 @@ pub struct Healed {
     pub field: Field,
     pub rule: Rule,
     pub certain: bool,
+    /// The lexical value the WebID holds for the field afterwards, if any.
+    pub kept: Option<String>,
+    /// The lexical values the heal deleted ([`Rule::KeptMatching`],
+    /// [`Rule::KeptFirst`]): public profile text, logged so a wrong guess
+    /// can be put back by hand.
+    pub dropped: Vec<String>,
 }
 
 /// The one-time heal (one-profile spec, P6), for a member whose WebID may
@@ -171,8 +177,8 @@ pub fn heal(
                     || is_projection_of(incoming, lexical(quad), field))
         };
         let values = profile_literals(&*w, webid, predicate, document)?;
-        let (rule, certain) = match values.len() {
-            0 if incoming.is_empty() => (Rule::Nothing, true),
+        let (rule, certain, kept, dropped) = match values.len() {
+            0 if incoming.is_empty() => (Rule::Nothing, true, None, Vec::new()),
             0 => {
                 w.insert(&[Quad::new(
                     NamedNode::new_unchecked(webid),
@@ -180,9 +186,19 @@ pub fn heal(
                     Literal::new_simple_literal(incoming),
                     GraphName::NamedNode(NamedNode::new_unchecked(document)),
                 )])?;
-                (Rule::AssertedIncoming, false)
+                (
+                    Rule::AssertedIncoming,
+                    false,
+                    Some(incoming.to_string()),
+                    Vec::new(),
+                )
             }
-            1 => (Rule::KeptOnly, values.first().is_some_and(agrees)),
+            1 => (
+                Rule::KeptOnly,
+                values.first().is_some_and(agrees),
+                values.first().map(|quad| lexical(quad).to_string()),
+                Vec::new(),
+            ),
             _ => {
                 let (keep, rule) = match values.iter().position(agrees) {
                     Some(at) => (at, Rule::KeptMatching),
@@ -195,13 +211,23 @@ pub fn heal(
                     .map(|(_, quad)| quad.clone())
                     .collect();
                 w.remove_quads(&dropped)?;
-                (rule, false)
+                (
+                    rule,
+                    false,
+                    Some(lexical(&values[keep]).to_string()),
+                    dropped
+                        .iter()
+                        .map(|quad| lexical(quad).to_string())
+                        .collect(),
+                )
             }
         };
         healed.push(Healed {
             field,
             rule,
             certain,
+            kept,
+            dropped,
         });
     }
     Ok(healed)
@@ -435,6 +461,8 @@ mod tests {
         let healed = heal_bio(&pod, Some(&record("Just a test clown")));
         assert_eq!(notes(&pod), ["Just a test clown"]);
         assert_eq!((healed.rule, healed.certain), (Rule::KeptMatching, false));
+        assert_eq!(healed.kept.as_deref(), Some("Just a test clown"));
+        assert_eq!(healed.dropped, ["Test test test"], "named for the log");
     }
 
     #[test]
@@ -452,10 +480,13 @@ mod tests {
         for bio in [Some(record("Neither")), None] {
             let (_dir, pod) = pod();
             with_notes(&pod, &["One", "Two"]);
-            let first = notes(&pod).remove(0);
+            let mut before = notes(&pod);
+            let first = before.remove(0);
             let healed = heal_bio(&pod, bio.as_ref());
+            assert_eq!(healed.kept.as_ref(), Some(&first));
             assert_eq!(notes(&pod), [first]);
             assert_eq!((healed.rule, healed.certain), (Rule::KeptFirst, false));
+            assert_eq!(healed.dropped, before, "named for the log");
         }
     }
 
@@ -477,6 +508,8 @@ mod tests {
         let (_dir, pod) = pod();
         let healed = heal_bio(&pod, Some(&record("  From the record  ")));
         assert_eq!(notes(&pod), ["From the record"]);
+        assert_eq!(healed.kept.as_deref(), Some("From the record"));
+        assert!(healed.dropped.is_empty());
         assert_eq!(
             (healed.rule, healed.certain),
             (Rule::AssertedIncoming, false)
@@ -489,5 +522,6 @@ mod tests {
         let healed = heal_bio(&pod, Some(&json!({"$type": "app.bsky.actor.profile"})));
         assert!(notes(&pod).is_empty());
         assert_eq!((healed.rule, healed.certain), (Rule::Nothing, true));
+        assert_eq!((healed.kept, healed.dropped), (None, Vec::<String>::new()));
     }
 }

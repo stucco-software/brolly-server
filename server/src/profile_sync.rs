@@ -11,14 +11,17 @@
 /// the test harnesses can run either way (`BROLLY_TEST_PROFILE_SYNC=1`).
 pub const PROFILE_SYNC: bool = false;
 
-use brolly_atproto::ingest;
+use brolly_atproto::blocks::PodBlocks;
+use brolly_atproto::head;
 use brolly_atproto::profile::{self as bsky, Field, Projected};
 use brolly_atproto::profile_pending;
 use brolly_atproto::record::Validate;
 use brolly_atproto::repo::{PlannedWrite, RecordSwap, RepoError};
+use brolly_atproto::state as repo_state;
 use brolly_identity::db::{DbError, User};
-use brolly_identity::{routing, webid};
+use brolly_identity::webid;
 use brolly_solid::profile::Profile;
+use brolly_store::resources::Pod;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
@@ -194,22 +197,27 @@ async fn mark_again(state: &AppState, user: &User) {
 }
 
 /// The one-time heal for a migrated member (P6), under their lock, as its
-/// own pod write, against the record their pod holds (the pass skips dirty
-/// members, so the pod is level with the repo). Every guess is logged,
-/// naming the member, the field and the rule. The lock is released before
+/// own pod write. The record it heals against is read as `publish` reads
+/// it: from the repo at its current head (the higher of the pod head and
+/// the mirror), not from the pod's `/~/at/` copy, which an unrelocated or
+/// lagging pod lacks; healing against a missing copy would take `Nothing`
+/// for a field the record has, and the publish would then strip it. The
+/// lock is held from that read to the pod write, so no repo write lands in
+/// between. A member with no repo is not healed: the old canonical step
+/// that drifted WebIDs ran only from a repo, and `publish` then deletes the
+/// row (`NoRepo`). Every guess is logged, naming the member, the field, the
+/// rule, the value kept and any values dropped. The lock is released before
 /// `publish` takes it again.
 pub async fn heal(state: &AppState, user: &User) -> Result<Vec<bsky::Healed>, String> {
     let _held = state.member_locks.lock(user.id).await;
     let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
-    let root = routing::storage_root(&user.username, &state.base_domain);
+    let Some(record) = repo_record(state, user, &pod).await? else {
+        return Ok(Vec::new());
+    };
     let id = webid::webid(&user.username, &state.base_domain);
     let document = webid::profile_document(&user.username, &state.base_domain);
-    let resource = ingest::resource_iri(&root, bsky::COLLECTION, bsky::RKEY);
     let healed = pod
-        .write(|w| {
-            let record = ingest::read(&*w, &resource);
-            bsky::heal(w, record.as_ref(), &id, &document)
-        })
+        .write(|w| bsky::heal(w, record.as_ref(), &id, &document))
         .map_err(|e| e.to_string())?;
     for guess in healed.iter().filter(|healed| !healed.certain) {
         tracing::info!(
@@ -217,10 +225,46 @@ pub async fn heal(state: &AppState, user: &User) -> Result<Vec<bsky::Healed>, St
             username = %user.username,
             field = guess.field.key(),
             rule = ?guess.rule,
+            kept = ?guess.kept,
+            dropped = ?guess.dropped,
             "the one-time profile heal had to guess"
         );
     }
     Ok(healed)
+}
+
+/// `profile/self` at the repo's current head, as `publish` reads it
+/// (`xrpc::read_current`): `None` when there is no repo, `Some(None)` when
+/// the repo has no such record. An unreadable pod head, mirror or block is
+/// an error, so the pass requeues the member rather than heal blind.
+async fn repo_record(
+    state: &AppState,
+    user: &User,
+    pod: &Pod,
+) -> Result<Option<Option<Value>>, String> {
+    let Some(mirror) = repo_state::load(&state.pool, user.id)
+        .await
+        .map_err(|e| format!("the repo mirror did not load: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let pod_head = pod
+        .read(|r| head::read(r))
+        .map_err(|e| format!("the pod head did not read: {e}"))?;
+    let at = head::current(pod_head.as_ref(), &mirror);
+    let root = at
+        .root
+        .parse()
+        .map_err(|e| format!("the current root {} is not a CID: {e}", at.root))?;
+    let blocks = state
+        .stores
+        .repo_blocks(user.id)
+        .map(PodBlocks::new)
+        .map_err(|e| format!("the repo blocks did not open: {e}"))?;
+    let record = brolly_atproto::repo::get_record_entry(blocks, root, bsky::COLLECTION, bsky::RKEY)
+        .await
+        .map_err(|e| format!("the profile record did not read: {e}"))?;
+    Ok(Some(record.map(|(_, value)| value)))
 }
 
 /// P2's builder: the current record (or a new one) with `displayName` and
