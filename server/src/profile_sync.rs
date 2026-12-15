@@ -108,6 +108,10 @@ pub(crate) async fn publish_by(
 pub enum Ensured {
     /// One profile is off: nothing was touched, and nothing will be.
     Off,
+    /// The member has no repo, so there is no Bluesky profile to publish
+    /// to: nothing was touched, and nothing will be. (`publish`'s own
+    /// `NoRepo` stays the fallback for a repo that goes in between.)
+    NoRepo,
     /// This caller's insert made the row, at this `marked_at`.
     Created(OffsetDateTime),
     /// A row was there already: a heal row, an earlier failed publish, or
@@ -116,16 +120,32 @@ pub enum Ensured {
 }
 
 /// Before a pod write that may change the WebID's name or bio: make sure a
-/// pending row exists. An error refuses the edit with a 500 before anything
-/// is written, as a failed dirty mark does.
+/// pending row exists, unless the member has no repo. An error refuses the
+/// edit with a 500 before anything is written, as a failed dirty mark does.
 pub async fn before_edit(state: &AppState, user: &User) -> Result<Ensured, DbError> {
     if !state.profile_sync {
         return Ok(Ensured::Off);
+    }
+    if repo_state::load(&state.pool, user.id).await?.is_none() {
+        return Ok(Ensured::NoRepo);
     }
     Ok(match profile_pending::ensure(&state.pool, user.id).await? {
         Some(at) => Ensured::Created(at),
         None => Ensured::Existing,
     })
+}
+
+/// How a caller wrote the WebID, which decides what its mark does to a
+/// heal row (P6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wrote {
+    /// Through `profile::write`, which replaces every field it manages (the
+    /// dashboard, `update_credentials`): one value per field after, so the
+    /// mark drops `heal` ([`profile_pending::mark_healed`]).
+    Replaced,
+    /// A Solid PUT or PATCH of the profile graph, which can leave several
+    /// values for a field: the mark keeps `heal`.
+    Graph,
 }
 
 /// Whether an edit changed what Bluesky shows of the WebID.
@@ -134,25 +154,31 @@ pub fn changed(before: &Profile, after: &Profile) -> bool {
 }
 
 /// After the pod write stands (P2's callers, step 3). A change marks the
-/// member again and starts `publish` in a detached task, so a client
-/// disconnecting can't cancel it; `true` then. No change gives up the row
-/// only if this caller made it. A failed mark is logged: the edit then
-/// reaches Bluesky only if its own publish succeeds.
+/// member again (dropping `heal` for a [`Wrote::Replaced`] write) and
+/// starts `publish` in a detached task, so a client disconnecting can't
+/// cancel it; `true` then. No change gives up the row only if this caller
+/// made it. A failed mark is logged: the edit then reaches Bluesky only if
+/// its own publish succeeds.
 pub async fn after_edit(
     state: &AppState,
     user: &User,
     ensured: Ensured,
+    wrote: Wrote,
     before: &Profile,
     after: &Profile,
 ) -> bool {
-    if ensured == Ensured::Off {
+    if matches!(ensured, Ensured::Off | Ensured::NoRepo) {
         return false;
     }
     if !changed(before, after) {
         abandon(state, user, ensured).await;
         return false;
     }
-    if let Err(e) = profile_pending::mark(&state.pool, user.id).await {
+    let marked = match wrote {
+        Wrote::Replaced => profile_pending::mark_healed(&state.pool, user.id).await,
+        Wrote::Graph => profile_pending::mark(&state.pool, user.id).await,
+    };
+    if let Err(e) = marked {
         tracing::error!(error = %e, user = %user.id, username = %user.username, "marking a profile edit pending failed; it reaches Bluesky only if its own publish succeeds");
     }
     let (state, user) = (state.clone(), user.clone());

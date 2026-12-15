@@ -416,9 +416,15 @@ pub async fn profile_submit(
     });
     match written {
         Ok((before, after)) => {
-            let bluesky =
-                crate::profile_sync::after_edit(&state, &session.user, ensured, &before, &after)
-                    .await;
+            let bluesky = crate::profile_sync::after_edit(
+                &state,
+                &session.user,
+                ensured,
+                crate::profile_sync::Wrote::Replaced,
+                &before,
+                &after,
+            )
+            .await;
             Redirect::to(if bluesky {
                 "/account/profile?saved=true&bluesky=true"
             } else {

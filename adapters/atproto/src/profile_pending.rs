@@ -4,7 +4,9 @@
 //! - A caller **ensures** a row before its pod write, and remembers whether
 //!   it created it ([`ensure`]).
 //! - After a change, and after a publish that didn't succeed, it is
-//!   **marked**: `marked_at` moves on, `heal` is kept ([`mark`]).
+//!   **marked**: `marked_at` moves on, `heal` is kept ([`mark`]); after a
+//!   change that replaced each field, leaving one value apiece, `heal` is
+//!   dropped as well ([`mark_healed`]).
 //! - A publish **clears** it only if `marked_at` is what it read, under the
 //!   member lock, before it read the WebID ([`clear_seen`]); a caller's
 //!   publish never clears a heal row, the pass's does ([`clear_healed`]).
@@ -44,6 +46,23 @@ pub async fn mark(pool: &PgPool, user_id: Uuid) -> Result<(), DbError> {
     sqlx::query(
         "INSERT INTO atproto_profile_pending (user_id, marked_at) VALUES ($1, clock_timestamp())
          ON CONFLICT (user_id) DO UPDATE SET marked_at = clock_timestamp()",
+    )
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Mark `user_id` pending now, as [`mark`] does, and drop `heal`: for a
+/// caller whose write replaced each mapped field (`profile::write`), so the
+/// WebID holds one value per field and is healed already. Healing it again
+/// against the old record could bring back a field the member just
+/// cleared. The clears stay exact: `marked_at` moves on here as in
+/// [`mark`], so a publish that read an earlier mark still clears nothing.
+pub async fn mark_healed(pool: &PgPool, user_id: Uuid) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO atproto_profile_pending (user_id, marked_at) VALUES ($1, clock_timestamp())
+         ON CONFLICT (user_id) DO UPDATE SET marked_at = clock_timestamp(), heal = false",
     )
     .bind(user_id)
     .execute(pool)

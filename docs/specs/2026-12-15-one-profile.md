@@ -203,13 +203,19 @@ in a new module, `server/src/profile_sync.rs`, where
 `PUT /profile` / `PATCH /profile`. Each one:
 1. **Before its pod write, makes sure a pending row exists**
    (`ON CONFLICT DO NOTHING RETURNING marked_at`, P4).
+   - A member with no repo has no Bluesky profile: no row is made, no
+     publish starts, and the dashboard shows no Bluesky notice (review M4).
+     `publish`'s own `NoRepo` stays the fallback.
    - A failed insert refuses the edit with a 500.
    - It remembers whether its own insert created the row.
 2. **Does its pod write.**
 3. **Compares `profile::read` before and after:**
    - **If the name or bio changed:** mark again with the upsert that moves
      `marked_at` on, then start `publish` in a detached `tokio::spawn`, so
-     a client disconnecting can't cancel it.
+     a client disconnecting can't cancel it. The dashboard and
+     `update_credentials` replace through `profile::write`, leaving one
+     value per field, so their mark also sets `heal = false` (review M2);
+     the Solid `PUT` and `PATCH` can leave several, and keep it.
    - **If nothing changed:** clear the row only if its own insert created
      it (`WHERE marked_at = <its value>`). A row that was already there (a
      heal row, or an earlier failed publish) is left for the pass.
@@ -323,7 +329,9 @@ The table holds user ids and timestamps, which is instance bookkeeping, as
   edit with a 500 before anything is written, as a failed dirty mark does.
 - **Marking** (after a change, and after a publish that didn't succeed):
   `INSERT … ON CONFLICT (user_id) DO UPDATE SET marked_at =
-  clock_timestamp()`. The update keeps `heal`.
+  clock_timestamp()`. The update keeps `heal`, except after a write that
+  replaced each field (the dashboard, `update_credentials`), which also
+  sets `heal = false`.
   - If marking fails after a change, the failure is logged, naming the
     member.
   - The edit then reaches Bluesky only if its own publish succeeds. A

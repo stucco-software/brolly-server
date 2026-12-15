@@ -241,7 +241,15 @@ pub async fn put_document(
     };
     match graph::put(&pod, &id.webid, &id.document, &body, content_type) {
         Ok((before, after)) => {
-            crate::profile_sync::after_edit(&state, &user, ensured, &before, &after).await;
+            crate::profile_sync::after_edit(
+                &state,
+                &user,
+                ensured,
+                crate::profile_sync::Wrote::Graph,
+                &before,
+                &after,
+            )
+            .await;
             StatusCode::NO_CONTENT.into_response()
         }
         // The same table the pod's writes answer from. Only a syntax refusal
@@ -302,7 +310,15 @@ pub async fn patch_document(
     };
     match graph::patch(&pod, &id.webid, &id.document, body) {
         Ok((before, after)) => {
-            crate::profile_sync::after_edit(&state, &user, ensured, &before, &after).await;
+            crate::profile_sync::after_edit(
+                &state,
+                &user,
+                ensured,
+                crate::profile_sync::Wrote::Graph,
+                &before,
+                &after,
+            )
+            .await;
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => {

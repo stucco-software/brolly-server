@@ -12565,7 +12565,8 @@ async fn a_save_that_lands_during_a_publish_ends_up_on_bluesky() {
 
 #[tokio::test]
 async fn a_member_with_no_repo_still_saves_their_profile() {
-    // †, P2: unaffected; the publish answers NoRepo and the row goes.
+    // †, P2: unaffected. With no repo there is nothing to publish to: no
+    // row is made, no publish starts, and no notice promises Bluesky.
     let h = harness_with_profile_sync().await;
     let user = db::create_user(&h.db.pool, "nora", None, "correct-horse-battery", "member")
         .await
@@ -12574,14 +12575,20 @@ async fn a_member_with_no_repo_still_saves_their_profile() {
     let session = db::create_session(&h.db.pool, user.id, time::Duration::hours(1), None)
         .await
         .unwrap();
-    dashboard_save(
+    let saved = dashboard_save(
         &h,
         &format!("{SESSION_COOKIE}={session}"),
         "Nora",
         "No repo yet",
     )
     .await;
-    until_published(&h, user.id).await;
+    assert_eq!(
+        saved.header("location"),
+        Some("/account/profile?saved=true"),
+        "no Bluesky notice"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(pending_row(&h, user.id).await, None, "no row was made");
     let saved = brolly_solid::profile::read(
         &h.stores.pod(user.id).unwrap().read_store(),
         &brolly_identity::webid::webid("nora", BASE),
@@ -12647,6 +12654,27 @@ async fn with_the_switch_off_a_dashboard_save_publishes_nothing() {
     assert_eq!(pending_row(&h, user_id).await, None);
     assert!(commits(&h.db.pool).await.is_empty());
     assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Off"]);
+}
+
+#[tokio::test]
+async fn a_dashboard_save_drops_the_heal_flag_so_a_cleared_name_stays_cleared() {
+    // †, Marks and P6: the dashboard replaces each field, so the WebID is
+    // healed already. Its mark drops `heal`, so its own publish clears the
+    // row and no later heal brings back the name the member cleared.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, a_bluesky_profile()).await;
+    a_heal_row(&h, user_id).await;
+
+    dashboard_save(&h, &cookie, "", "Dashboard bio").await;
+    until_published(&h, user_id).await;
+
+    let record = record_value(&h, PROFILE_NSID, "self").await;
+    assert_eq!(record.get("displayName"), None, "{record}");
+    assert_eq!(record["description"], "Dashboard bio");
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(report.profiles, 0, "nothing left to heal");
+    assert!(webid_values(&h, user_id, FOAF_NAME).is_empty());
 }
 
 /// A Mastodon client's token for `user_id`.
@@ -12721,6 +12749,62 @@ async fn a_flag_only_update_credentials_publishes_nothing_and_leaves_a_heal_row(
         "the heal row stays as it was"
     );
     assert_eq!(commits(&h.db.pool).await.len(), before, "nothing published");
+}
+
+#[tokio::test]
+async fn update_credentials_drops_the_heal_flag_so_a_cleared_name_stays_cleared() {
+    // †, Marks and P6, as the dashboard.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, a_bluesky_profile()).await;
+    a_heal_row(&h, user_id).await;
+    let token = mastodon_token(&h, user_id).await;
+
+    update_credentials(&h, &token, "display_name=&note=From+Phanpy").await;
+    until_published(&h, user_id).await;
+
+    let record = record_value(&h, PROFILE_NSID, "self").await;
+    assert_eq!(record.get("displayName"), None, "{record}");
+    assert_eq!(record["description"], "From Phanpy");
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(report.profiles, 0, "nothing left to heal");
+    assert!(webid_values(&h, user_id, FOAF_NAME).is_empty());
+}
+
+#[tokio::test]
+async fn a_solid_put_of_the_profile_keeps_the_heal_flag() {
+    // †, Marks and P6: a graph write can leave several values, so its mark
+    // keeps `heal` and the pass still heals.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, a_bluesky_profile()).await;
+    a_heal_row(&h, user_id).await;
+    let body = "@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+@prefix vcard: <http://www.w3.org/2006/vcard/ns#> .
+<#me> foaf:name \"Alice\" ; vcard:note \"From a Solid app\" .";
+    let r = pod_request(
+        &h,
+        "PUT",
+        "/profile",
+        Some(&cookie),
+        &[],
+        Some(("text/turtle", body)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    // The caller's own publish lands, and never clears a heal row.
+    for _ in 0..600 {
+        if record_value(&h, PROFILE_NSID, "self").await["displayName"] == "Alice" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        record_value(&h, PROFILE_NSID, "self").await["displayName"],
+        "Alice"
+    );
+    let (_, heal) = pending_row(&h, user_id).await.expect("the row stays");
+    assert!(heal, "a Solid PUT keeps the heal flag");
 }
 
 #[tokio::test]

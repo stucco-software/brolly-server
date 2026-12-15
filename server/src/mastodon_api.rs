@@ -1505,7 +1505,15 @@ pub async fn update_credentials(
             return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
         }
     };
-    crate::profile_sync::after_edit(&state, &user, ensured, &before, &after).await;
+    crate::profile_sync::after_edit(
+        &state,
+        &user,
+        ensured,
+        crate::profile_sync::Wrote::Replaced,
+        &before,
+        &after,
+    )
+    .await;
 
     let author = author_for(&state, &user).await;
     Json(translate::account(&author, &state.base_domain)).into_response()
