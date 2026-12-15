@@ -341,7 +341,10 @@ ticks, not in `startup_run`: up to 50 pending members per tick, oldest
 - members who have been deleted;
 - members with a dirty row, so the repair goes first.
 
-For each remaining member, under `REPAIR_TIMEOUT`:
+For each remaining member, under `REPAIR_TIMEOUT`, and only while the
+step's own wall time is under `PROFILE_BUDGET` (45 s, as the relocation
+half's budget; review M1); past it, the rows left stay pending for a later
+tick:
 
 1. If `heal`, run the heal (P6) under the member lock, as its own pod
    write. If the heal fails, log once, naming the member, skip `publish`,

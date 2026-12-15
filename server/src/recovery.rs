@@ -54,7 +54,9 @@
 //! Last, on the minute ticks and only with one profile on (stage 4c, part
 //! e, P4), up to [`PROFILES_PER_TICK`] pending profiles, oldest mark first,
 //! active and not dirty: a heal row is healed (P6) before its publish, and
-//! each member is published under the lock `publish` takes itself.
+//! each member is published under the lock `publish` takes itself. After
+//! [`PROFILE_BUDGET`] of its own wall time the step starts no more turns,
+//! and the rows left stay pending for a later tick.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -101,6 +103,15 @@ pub const RELOCATIONS_IN_FLIGHT: usize = 4;
 /// Pending profiles published per tick, oldest mark first (one profile,
 /// part e, P4).
 pub const PROFILES_PER_TICK: i64 = 50;
+
+/// How long the pending step starts turns for, as [`RELOCATION_BUDGET`]
+/// bounds the relocation half: after this much of its own wall time it
+/// starts no more, and the members left are `profiles_deferred`, their rows
+/// still pending, to a later tick. A turn already started still has its
+/// [`REPAIR_TIMEOUT`]. Each turn may wait on the member's lock, so without
+/// it [`PROFILES_PER_TICK`] slow turns could hold the pass for far longer
+/// than its [`PERIOD`].
+pub const PROFILE_BUDGET: Duration = Duration::from_secs(45);
 
 /// The relocation half's bounds (stage 4c, H10): its permits, its
 /// budget, and each relocation's timeout. One per process, in
@@ -184,6 +195,9 @@ pub struct PassReport {
     pub profiles_refused: usize,
     /// Deferred, failed, timed out or not healed: back of the queue.
     pub profiles_requeued: usize,
+    /// Pending profiles the step reached after its [`PROFILE_BUDGET`] was
+    /// spent: not attempted, still pending, left for a later tick.
+    pub profiles_deferred: usize,
 }
 
 /// One pass: up to [`DIRTY_PER_PASS`] dirty members, then up to
@@ -784,8 +798,10 @@ fn settle_pending(turn: &Turn) -> Then {
 }
 
 /// The pending step (part e, P4): up to [`PROFILES_PER_TICK`] members,
-/// oldest mark first, each under [`REPAIR_TIMEOUT`].
+/// oldest mark first, each under [`REPAIR_TIMEOUT`], starting none once
+/// [`PROFILE_BUDGET`] of the step's wall time is spent.
 async fn publish_pending(state: &AppState, report: &mut PassReport) {
+    let started = Instant::now();
     let due = match profile_pending::due(&state.pool, PROFILES_PER_TICK).await {
         Ok(due) => due,
         Err(e) => {
@@ -794,8 +810,18 @@ async fn publish_pending(state: &AppState, report: &mut PassReport) {
         }
     };
     report.profiles = due.len();
-    for member in due {
-        let turn = match tokio::time::timeout(REPAIR_TIMEOUT, pending_turn(state, &member)).await {
+    for (at, member) in due.iter().enumerate() {
+        if started.elapsed() >= PROFILE_BUDGET {
+            // The rows are left as they are: still pending, in their place.
+            report.profiles_deferred = due.len() - at;
+            tracing::info!(
+                deferred = report.profiles_deferred,
+                budget_s = PROFILE_BUDGET.as_secs(),
+                "the pending profile step spent its budget; a later tick takes the rest"
+            );
+            break;
+        }
+        let turn = match tokio::time::timeout(REPAIR_TIMEOUT, pending_turn(state, member)).await {
             Ok(turn) => turn,
             Err(_) => Turn::Failed(format!(
                 "the turn did not finish within {} s",
