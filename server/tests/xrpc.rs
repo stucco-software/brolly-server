@@ -11928,21 +11928,7 @@ fn webid_values(h: &Harness, user_id: uuid::Uuid, predicate: &str) -> Vec<String
 /// Alice's WebID name and bio set as a Brolly-side writer sets them,
 /// without publishing anything.
 fn set_webid(h: &Harness, user_id: uuid::Uuid, name: &str, bio: &str) {
-    let pod = h.stores.pod(user_id).unwrap();
-    pod.write(|w| {
-        let existing = brolly_solid::profile::read(&*w, ALICE_WEBID, ALICE_PROFILE);
-        brolly_solid::profile::write(
-            w,
-            ALICE_WEBID,
-            ALICE_PROFILE,
-            &brolly_solid::profile::Profile {
-                display_name: name.into(),
-                bio: bio.into(),
-                ..existing
-            },
-        )
-    })
-    .unwrap();
+    set_webid_of(h, user_id, "alice", name, bio);
 }
 
 /// `putRecord` of alice's `profile/self`, asserting it landed.
@@ -12873,4 +12859,200 @@ async fn the_heal_collapses_yves_duplicate_to_what_bluesky_shows() {
         before,
         "nothing to publish"
     );
+}
+
+#[tokio::test]
+async fn the_pass_publishes_a_pending_member_and_clears_their_row() {
+    // †, P4.
+    let h = harness_with_profile_sync().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    set_webid(&h, user_id, "Alice", "Pending");
+    brolly_atproto::profile_pending::mark(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    let report = recovery::pass(&h.state).await;
+    assert_eq!((report.profiles, report.profiles_published), (1, 1));
+    assert_eq!(pending_row(&h, user_id).await, None);
+    assert_eq!(
+        record_value(&h, PROFILE_NSID, "self").await["description"],
+        "Pending"
+    );
+}
+
+#[tokio::test]
+async fn the_pass_heals_a_heal_row_before_publishing_and_clears_it() {
+    // †, P4 step 1 and P6: yves, end to end.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Yves", "Just a test clown")).await;
+    add_webid_value(&h, user_id, VCARD_NOTE, "Test test test");
+    a_heal_row(&h, user_id).await;
+    let report = recovery::pass(&h.state).await;
+    assert_eq!((report.profiles, report.profiles_unchanged), (1, 1));
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Just a test clown"]);
+    assert_eq!(
+        pending_row(&h, user_id).await,
+        None,
+        "the pass clears a heal row"
+    );
+}
+
+#[tokio::test]
+async fn a_row_added_later_by_a_failed_publish_does_not_heal() {
+    // †, P6: only the migration's rows heal.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Yves", "Just a test clown")).await;
+    add_webid_value(&h, user_id, VCARD_NOTE, "Test test test");
+    brolly_atproto::profile_pending::mark(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    recovery::pass(&h.state).await;
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE).len(), 2, "not healed");
+    assert_eq!(pending_row(&h, user_id).await, None, "but published");
+}
+
+#[tokio::test]
+async fn a_publish_the_write_path_refuses_stays_pending_and_the_next_tick_publishes_it() {
+    // †, Pending.
+    let h = harness_with_profile_sync().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    set_webid(&h, user_id, "Alice", "Second try");
+    brolly_atproto::profile_pending::mark(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    refuse_inserts_into(&h, "atproto_dirty_repos").await;
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(report.profiles_requeued, 1);
+    assert!(pending_row(&h, user_id).await.is_some());
+    allow_inserts_into(&h, "atproto_dirty_repos").await;
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(report.profiles_published, 1);
+    assert_eq!(pending_row(&h, user_id).await, None);
+    assert_eq!(
+        record_value(&h, PROFILE_NSID, "self").await["description"],
+        "Second try"
+    );
+}
+
+/// `username`'s WebID name and bio, as `set_webid` sets alice's.
+fn set_webid_of(h: &Harness, user_id: uuid::Uuid, username: &str, name: &str, bio: &str) {
+    let id = brolly_identity::webid::webid(username, BASE);
+    let document = brolly_identity::webid::profile_document(username, BASE);
+    h.stores
+        .pod(user_id)
+        .unwrap()
+        .write(|w| {
+            let existing = brolly_solid::profile::read(&*w, &id, &document);
+            brolly_solid::profile::write(
+                w,
+                &id,
+                &document,
+                &brolly_solid::profile::Profile {
+                    display_name: name.into(),
+                    bio: bio.into(),
+                    ..existing
+                },
+            )
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_pass_clears_a_blank_members_heal_row_without_a_commit() {
+    // †, P2 step 4 amended (SPEC CONFLICT 12): a migrated member with a
+    // blank profile and no record gets no empty record.
+    let h = harness_with_profile_sync().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    a_heal_row(&h, user_id).await;
+    let report = recovery::pass(&h.state).await;
+    assert_eq!((report.profiles, report.profiles_unchanged), (1, 1));
+    assert!(commits(&h.db.pool).await.is_empty(), "no commit");
+    assert_eq!(pending_row(&h, user_id).await, None);
+}
+
+#[tokio::test]
+async fn a_failing_member_does_not_starve_the_queue() {
+    // †, Pending: requeued behind the rest, who publish.
+    let h = harness_with_profile_sync().await;
+    let (alice, _) = a_member(&h, "alice").await;
+    let (bob, _) = a_member(&h, "bob").await;
+    let (carol, _) = a_member(&h, "carol").await;
+    // Something to publish, so a blank profile's "unchanged" doesn't hide
+    // whether they were reached (SPEC CONFLICT 12).
+    for (member, username) in [(alice, "alice"), (bob, "bob"), (carol, "carol")] {
+        set_webid_of(&h, member, username, username, "A bio");
+    }
+    sqlx::query(
+        "UPDATE user_keys SET private_key = '\\x00'::bytea WHERE user_id = $1 AND purpose = 'atproto_signing'",
+    )
+    .bind(alice)
+    .execute(&h.db.pool)
+    .await
+    .unwrap();
+    for member in [alice, bob, carol] {
+        brolly_atproto::profile_pending::mark(&h.db.pool, member)
+            .await
+            .unwrap();
+    }
+    let last_mark = brolly_atproto::profile_pending::marked_at(&h.db.pool, carol)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let report = recovery::pass(&h.state).await;
+
+    assert_eq!(
+        (
+            report.profiles,
+            report.profiles_published,
+            report.profiles_requeued
+        ),
+        (3, 2, 1)
+    );
+    assert_eq!(pending_row(&h, bob).await, None);
+    assert_eq!(pending_row(&h, carol).await, None);
+    let requeued = brolly_atproto::profile_pending::marked_at(&h.db.pool, alice)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(requeued > last_mark, "alice went to the back of the queue");
+}
+
+#[tokio::test]
+async fn the_pass_leaves_an_inactive_member_pending() {
+    // †, P4: skipped, not cleared.
+    let h = harness_with_profile_sync().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    brolly_atproto::profile_pending::mark(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(user_id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let report = recovery::pass(&h.state).await;
+    assert_eq!(report.profiles, 0);
+    assert!(pending_row(&h, user_id).await.is_some());
+}
+
+#[tokio::test]
+async fn the_startup_run_and_a_switched_off_pass_publish_nothing() {
+    // P4: minute ticks only; P7: off is today's behaviour.
+    let h = harness_with_profile_sync().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    brolly_atproto::profile_pending::mark(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    assert_eq!(recovery::startup_run(&h.state).await, PassReport::default());
+    assert!(pending_row(&h, user_id).await.is_some());
+
+    let off = harness_without_profile_sync().await;
+    let (off_user, _) = a_member(&off, "alice").await;
+    brolly_atproto::profile_pending::mark(&off.db.pool, off_user)
+        .await
+        .unwrap();
+    assert_eq!(recovery::pass(&off.state).await, PassReport::default());
+    assert!(pending_row(&off, off_user).await.is_some());
 }

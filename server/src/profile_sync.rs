@@ -46,19 +46,37 @@ pub enum SyncError {
     Failed(String),
 }
 
+/// Who is publishing: a caller after an edit, or the recovery pass after it
+/// has healed (SPEC CONFLICT 3). Only the pass clears a heal row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum By {
+    Caller,
+    Pass,
+}
+
+/// Publish after a caller's edit: never clears a heal row ([`publish_by`]).
+pub async fn publish(state: &AppState, user: &User) -> Result<Published, SyncError> {
+    publish_by(state, user, By::Caller).await
+}
+
 /// Publish `user`'s WebID name and bio to `profile/self` (P2), and keep
 /// the pending books: an unchanged or written record clears the row if it
-/// is still the mark this publish saw and not a heal row; no repo deletes
+/// is still the mark this publish saw (and, for a caller, not a heal row:
+/// only the pass, which has healed, clears one); no repo deletes
 /// it; anything else marks the member again, so a failure never leaves an
 /// edit unrecorded.
-pub async fn publish(state: &AppState, user: &User) -> Result<Published, SyncError> {
+pub(crate) async fn publish_by(
+    state: &AppState,
+    user: &User,
+    by: By,
+) -> Result<Published, SyncError> {
     match xrpc::commit_built(state, user, build).await {
         Ok(Built::Unchanged(seen)) => {
-            clear(state, user, seen).await;
+            clear(state, user, seen, by).await;
             Ok(Published::Unchanged)
         }
         Ok(Built::Written(seen)) => {
-            clear(state, user, seen).await;
+            clear(state, user, seen, by).await;
             Ok(Published::Written)
         }
         Ok(Built::Deferred) => {
@@ -153,13 +171,18 @@ pub async fn abandon(state: &AppState, user: &User, ensured: Ensured) {
     }
 }
 
-/// A caller's clear. No row when the WebID was read: nothing to clear, and
-/// a row made since must survive.
-async fn clear(state: &AppState, user: &User, seen: Seen) {
+/// A publish's clear: only the mark it saw, and a heal row only by the
+/// pass. No row when the WebID was read: nothing to clear, and a row made
+/// since must survive.
+async fn clear(state: &AppState, user: &User, seen: Seen, by: By) {
     let Some(seen) = seen else {
         return;
     };
-    if let Err(e) = profile_pending::clear_seen(&state.pool, user.id, seen).await {
+    let cleared = match by {
+        By::Caller => profile_pending::clear_seen(&state.pool, user.id, seen).await,
+        By::Pass => profile_pending::clear_healed(&state.pool, user.id, seen).await,
+    };
+    if let Err(e) = cleared {
         tracing::warn!(error = %e, user = %user.id, username = %user.username, "a published profile's pending row was not cleared; the pass will");
     }
 }

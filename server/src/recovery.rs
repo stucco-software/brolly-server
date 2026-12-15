@@ -50,6 +50,11 @@
 //! [`RELOCATIONS_IN_FLIGHT`] still running past their timeout, the half
 //! starts no more, and after [`RELOCATION_BUDGET`] of its own wall time it
 //! leaves the rest to a later tick.
+//!
+//! Last, on the minute ticks and only with one profile on (stage 4c, part
+//! e, P4), up to [`PROFILES_PER_TICK`] pending profiles, oldest mark first,
+//! active and not dirty: a heal row is healed (P6) before its publish, and
+//! each member is published under the lock `publish` takes itself.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -57,6 +62,7 @@ use std::time::{Duration, Instant};
 
 use brolly_atproto::firehose::SyncEvent;
 use brolly_atproto::head::{self, Current};
+use brolly_atproto::profile_pending::{self, Due};
 use brolly_atproto::{books, firehose, relocate, resync, state as repo_state};
 use brolly_identity::db;
 use tokio::sync::Semaphore;
@@ -64,6 +70,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::member_locks::finish_holding;
+use crate::profile_sync::{self, By, Published, SyncError};
 
 /// How often the pass runs after its first, immediate run (H4).
 pub const PERIOD: Duration = Duration::from_secs(60);
@@ -90,6 +97,10 @@ pub const RELOCATION_BUDGET: Duration = Duration::from_secs(45);
 /// timeout and run on: each keeps its permit until it finishes, and a pass
 /// that finds none free counts the member busy rather than start another.
 pub const RELOCATIONS_IN_FLIGHT: usize = 4;
+
+/// Pending profiles published per tick, oldest mark first (one profile,
+/// part e, P4).
+pub const PROFILES_PER_TICK: i64 = 50;
 
 /// The relocation half's bounds (stage 4c, H10): its permits, its
 /// budget, and each relocation's timeout. One per process, in
@@ -163,13 +174,29 @@ pub struct PassReport {
     /// Members still to relocate that the half reached after its
     /// [`RELOCATION_BUDGET`] was spent, left for a later tick.
     pub relocations_deferred: usize,
+    /// Pending profiles taken this tick (part e, P4).
+    pub profiles: usize,
+    /// Of those, published with a new record.
+    pub profiles_published: usize,
+    /// Already up to date, or a member with no repo: cleared all the same.
+    pub profiles_unchanged: usize,
+    /// Refused for good (the record no longer validates): cleared and logged.
+    pub profiles_refused: usize,
+    /// Deferred, failed, timed out or not healed: back of the queue.
+    pub profiles_requeued: usize,
 }
 
 /// One pass: up to [`DIRTY_PER_PASS`] dirty members, then up to
-/// [`RELOCATIONS_PER_TICK`] unrelocated ones the first half didn't take.
+/// [`RELOCATIONS_PER_TICK`] unrelocated ones the first half didn't take,
+/// then, with one profile on, up to [`PROFILES_PER_TICK`] pending profiles.
 pub async fn pass(state: &AppState) -> PassReport {
     let (mut report, handled) = repair_dirty(state).await;
     relocate_some(state, &handled, &mut report).await;
+    // One profile (part e, P4): on minute ticks only, after the repairs it
+    // must not overtake.
+    if state.profile_sync {
+        publish_pending(state, &mut report).await;
+    }
     report
 }
 
@@ -425,6 +452,11 @@ pub fn spawn(state: AppState) {
                     relocations_failed = report.relocations_failed,
                     relocations_busy = report.relocations_busy,
                     relocations_deferred = report.relocations_deferred,
+                    profiles = report.profiles,
+                    profiles_published = report.profiles_published,
+                    profiles_unchanged = report.profiles_unchanged,
+                    profiles_refused = report.profiles_refused,
+                    profiles_requeued = report.profiles_requeued,
                     elapsed_ms,
                     "the recovery pass ran"
                 ),
@@ -694,6 +726,164 @@ async fn announce(
                 );
             }
             Err(e)
+        }
+    }
+}
+
+// --- one profile's pending step (stage 4c, part e, P4) -----------------------------
+
+/// One pending member's turn, before the pass acts on it.
+#[derive(Debug)]
+enum Turn {
+    /// Deleted or no longer active since `due` read them: the row is left.
+    Skipped,
+    Published(Published),
+    /// The heal failed: `publish` was not run.
+    HealFailed(String),
+    /// `publish` was refused for good.
+    Refused(String),
+    /// `publish` failed, or the turn timed out.
+    Failed(String),
+}
+
+/// What the pass does with the row after a turn (P4's table).
+#[derive(Debug, PartialEq, Eq)]
+enum Then {
+    /// `publish` kept the books already (cleared, deleted), or the member
+    /// was skipped.
+    Done,
+    /// Delete it whatever it says: `publish` re-marked it, and no retry
+    /// fixes the refusal (SPEC CONFLICT 9).
+    Delete,
+    /// Back of the queue, so failing members can't starve the rest.
+    Requeue,
+}
+
+impl Turn {
+    /// Why, for the log. (Read here, not only through `Debug`, which
+    /// dead-code analysis ignores.)
+    fn reason(&self) -> &str {
+        match self {
+            Turn::Skipped | Turn::Published(_) => "",
+            Turn::HealFailed(why) | Turn::Refused(why) | Turn::Failed(why) => why,
+        }
+    }
+}
+
+fn settle_pending(turn: &Turn) -> Then {
+    match turn {
+        Turn::Skipped
+        | Turn::Published(Published::Unchanged | Published::Written | Published::NoRepo) => {
+            Then::Done
+        }
+        Turn::Refused(_) => Then::Delete,
+        Turn::Published(Published::Deferred) | Turn::HealFailed(_) | Turn::Failed(_) => {
+            Then::Requeue
+        }
+    }
+}
+
+/// The pending step (part e, P4): up to [`PROFILES_PER_TICK`] members,
+/// oldest mark first, each under [`REPAIR_TIMEOUT`].
+async fn publish_pending(state: &AppState, report: &mut PassReport) {
+    let due = match profile_pending::due(&state.pool, PROFILES_PER_TICK).await {
+        Ok(due) => due,
+        Err(e) => {
+            tracing::error!(error = %e, "the recovery pass cannot read the pending profiles");
+            return;
+        }
+    };
+    report.profiles = due.len();
+    for member in due {
+        let turn = match tokio::time::timeout(REPAIR_TIMEOUT, pending_turn(state, &member)).await {
+            Ok(turn) => turn,
+            Err(_) => Turn::Failed(format!(
+                "the turn did not finish within {} s",
+                REPAIR_TIMEOUT.as_secs()
+            )),
+        };
+        match &turn {
+            Turn::Skipped => {}
+            Turn::Published(Published::Written) => report.profiles_published += 1,
+            Turn::Published(Published::Unchanged | Published::NoRepo) => {
+                report.profiles_unchanged += 1;
+            }
+            Turn::Refused(_) => report.profiles_refused += 1,
+            Turn::Published(Published::Deferred) | Turn::HealFailed(_) | Turn::Failed(_) => {
+                report.profiles_requeued += 1;
+            }
+        }
+        match settle_pending(&turn) {
+            Then::Done => {}
+            Then::Delete => {
+                tracing::error!(
+                    user = %member.user_id,
+                    reason = turn.reason(),
+                    "the member's Bluesky profile no longer validates and is out of date until the record is fixed; their pending row is cleared"
+                );
+                if let Err(e) = profile_pending::delete(&state.pool, member.user_id).await {
+                    tracing::warn!(user = %member.user_id, error = %e, "a refused member's pending row was not deleted; the next pass refuses it again");
+                }
+            }
+            Then::Requeue => {
+                tracing::warn!(
+                    user = %member.user_id,
+                    heal = member.heal,
+                    reason = turn.reason(),
+                    "a pending profile was not published; it goes to the back of the queue"
+                );
+                if let Err(e) = profile_pending::requeue(&state.pool, member.user_id).await {
+                    tracing::warn!(user = %member.user_id, error = %e, "a pending profile could not be requeued; it keeps its place");
+                }
+            }
+        }
+    }
+}
+
+/// One member: heal a heal row first (a failed heal skips the publish, so a
+/// heal row is never cleared unhealed), then publish as the pass.
+async fn pending_turn(state: &AppState, member: &Due) -> Turn {
+    let user = match db::find_by_id(&state.pool, member.user_id).await {
+        Ok(Some(user)) if user.is_active() => user,
+        Ok(_) => return Turn::Skipped,
+        Err(e) => return Turn::Failed(format!("the member did not load: {e}")),
+    };
+    if member.heal
+        && let Err(e) = profile_sync::heal(state, &user).await
+    {
+        return Turn::HealFailed(e);
+    }
+    match profile_sync::publish_by(state, &user, By::Pass).await {
+        Ok(published) => Turn::Published(published),
+        Err(SyncError::Invalid(why)) => Turn::Refused(why),
+        Err(SyncError::Failed(why)) => Turn::Failed(why),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pending_step_acts_on_p4s_table() {
+        let cases = [
+            (Turn::Published(Published::Unchanged), Then::Done),
+            (Turn::Published(Published::Written), Then::Done),
+            (Turn::Published(Published::NoRepo), Then::Done),
+            (Turn::Skipped, Then::Done),
+            (
+                Turn::Refused("the record no longer validates".into()),
+                Then::Delete,
+            ),
+            (Turn::Published(Published::Deferred), Then::Requeue),
+            (
+                Turn::HealFailed("the pod did not open".into()),
+                Then::Requeue,
+            ),
+            (Turn::Failed("the key store is down".into()), Then::Requeue),
+        ];
+        for (turn, then) in cases {
+            assert_eq!(settle_pending(&turn), then, "{turn:?}");
         }
     }
 }
