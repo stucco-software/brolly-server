@@ -24,13 +24,16 @@
 //! nothing to accept.
 
 use atrium_api::types::string::Nsid;
-use brolly_domain::{canonical, faithful};
+use brolly_domain::{canonical, faithful, vocab};
 use brolly_store::StoreError;
 use brolly_store::resources::{Content, Pod, PodRead, PodWrite};
-use oxigraph::model::{NamedNode, Quad};
+use oxigraph::model::{
+    GraphName, GraphNameRef, Literal, NamedNode, NamedNodeRef, NamedOrBlankNodeRef, Quad, Term,
+};
 use serde_json::Value;
 
 use crate::layout;
+use crate::profile::{self, Field};
 
 #[derive(Debug)]
 pub enum IngestError {
@@ -161,6 +164,125 @@ pub fn ingest(
     );
     w.insert(&canonical)?;
     Ok(stored + canonical.len())
+}
+
+/// The owner's profile fields and the WebID predicates they land on
+/// (one-profile spec, P3): `canonical`'s profile mapping, from the same
+/// `brolly_domain::vocab` constants the Solid adapter's `profile::write`
+/// replaces, so neither adapter depends on the other.
+const PROFILE_FIELDS: [(Field, &str); 2] = [
+    (Field::DisplayName, vocab::FOAF_NAME),
+    (Field::Description, vocab::VCARD_NOTE),
+];
+
+/// The WebID's literal values for `predicate` in the profile document, in
+/// index order (the order `profile::read` sees), whatever their datatype or
+/// language. A drifted profile may hold several. A non-literal object is no
+/// name or bio, and is left alone.
+pub fn profile_literals(
+    r: &impl PodRead,
+    webid: &str,
+    predicate: &str,
+    document: &str,
+) -> Result<Vec<Quad>, StoreError> {
+    r.quads_for_pattern(
+        Some(NamedOrBlankNodeRef::NamedNode(NamedNodeRef::new_unchecked(
+            webid,
+        ))),
+        Some(NamedNodeRef::new_unchecked(predicate)),
+        None,
+        Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
+            document,
+        ))),
+    )
+    .filter_map(|found| match found {
+        Ok(quad) if matches!(quad.object, Term::Literal(_)) => Some(Ok(quad)),
+        Ok(_) => None,
+        Err(e) => Some(Err(StoreError::Backend(e.to_string()))),
+    })
+    .collect()
+}
+
+/// A literal's lexical form; `""` for any other object.
+pub fn lexical(quad: &Quad) -> &str {
+    match &quad.object {
+        Term::Literal(literal) => literal.value(),
+        _ => "",
+    }
+}
+
+/// A profile record's text for `field`; `""` when absent or not a string.
+fn field_text(record: &Value, field: Field) -> &str {
+    record
+        .get(field.key())
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+/// The owner's `profile/self` reaching the WebID (one-profile spec, P3):
+/// replace, unless the incoming value is not news. For each mapped field,
+/// inside the caller's `PodWrite`, before the record's resource is put:
+///
+/// 1. read the WebID's current literals for the predicate;
+/// 2. leave them alone when (a) the incoming field equals that field in
+///    `prior`, the resource this write replaces (a Bluesky app writing back
+///    what it read), or (b) it is what the projection makes of a current
+///    value (Brolly's shortened copy, which keeps a long bio whole);
+/// 3. otherwise remove every literal for the predicate and assert the
+///    incoming value, trimmed. Absent or blank leaves no value: the member
+///    cleared it in Bluesky.
+///
+/// A record of another type is no profile: nothing happens.
+pub fn land_profile(
+    w: &mut PodWrite<'_>,
+    record: &Value,
+    prior: Option<&Value>,
+    webid: &str,
+    document: &str,
+) -> Result<(), IngestError> {
+    if record_type(record) != Some(profile::COLLECTION) {
+        return Ok(());
+    }
+    for (field, predicate) in PROFILE_FIELDS {
+        let incoming = field_text(record, field);
+        if prior.is_some_and(|prior| field_text(prior, field) == incoming) {
+            continue;
+        }
+        let current = profile_literals(&*w, webid, predicate, document)?;
+        if current
+            .iter()
+            .any(|quad| profile::is_projection_of(incoming, lexical(quad), field))
+        {
+            continue;
+        }
+        w.remove_quads(&current)?;
+        let value = incoming.trim();
+        if !value.is_empty() {
+            w.insert(&[Quad::new(
+                NamedNode::new_unchecked(webid),
+                NamedNode::new_unchecked(predicate),
+                Literal::new_simple_literal(value),
+                GraphName::NamedNode(NamedNode::new_unchecked(document)),
+            )])?;
+        }
+    }
+    Ok(())
+}
+
+/// [`ingest`] for the owner's `profile/self` with one profile on: the
+/// resource's current content is `prior`, the WebID is landed by
+/// [`land_profile`], then the record is put, all in `w`.
+pub fn ingest_profile(
+    w: &mut PodWrite<'_>,
+    record: &Value,
+    resource: &str,
+    webid: &str,
+    profile_document: &str,
+) -> Result<usize, IngestError> {
+    let lexicon = record_type(record).ok_or(IngestError::NoType)?;
+    let prior = read(&*w, resource);
+    land_profile(w, record, prior.as_ref(), webid, profile_document)?;
+    put_resource(w, record, lexicon, resource, webid)
 }
 
 /// Put a record's faithful encoding as the resource `resource` — and, when
@@ -848,5 +970,163 @@ mod tests {
         )
         .unwrap();
         assert!(store.read_store().meta(&acl).unwrap().is_some());
+    }
+
+    // --- one profile (part e, P3) ----------------------------------------
+
+    fn profile_self() -> String {
+        resource(crate::profile::COLLECTION, crate::profile::RKEY)
+    }
+
+    /// Land a profile record as every switch-on writer does.
+    fn land(store: &Pod, record: &Value) {
+        in_one_write(store, |w| {
+            ingest_profile(w, record, &profile_self(), WEBID, PROFILE)
+        })
+        .unwrap();
+    }
+
+    /// The WebID's values for `predicate`, sorted.
+    fn values(store: &Pod, predicate: &str) -> Vec<String> {
+        let mut found: Vec<String> =
+            profile_literals(&store.read_store(), WEBID, predicate, PROFILE)
+                .unwrap()
+                .iter()
+                .map(|q| lexical(q).to_string())
+                .collect();
+        found.sort();
+        found
+    }
+
+    /// Replace the WebID's values for `predicate`, as a Brolly-side edit or
+    /// a drift would leave them.
+    fn set(store: &Pod, predicate: &str, objects: Vec<oxigraph::model::Literal>) {
+        store
+            .write(|w| {
+                let old = profile_literals(&*w, WEBID, predicate, PROFILE)?;
+                w.remove_quads(&old)?;
+                let new: Vec<Quad> = objects
+                    .into_iter()
+                    .map(|o| {
+                        Quad::new(
+                            NamedNode::new_unchecked(WEBID),
+                            NamedNode::new_unchecked(predicate),
+                            o,
+                            oxigraph::model::GraphName::NamedNode(NamedNode::new_unchecked(
+                                PROFILE,
+                            )),
+                        )
+                    })
+                    .collect();
+                w.insert(&new)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn plain(value: &str) -> oxigraph::model::Literal {
+        oxigraph::model::Literal::new_simple_literal(value)
+    }
+
+    fn profile(name: &str, bio: &str) -> Value {
+        json!({"$type": "app.bsky.actor.profile", "displayName": name, "description": bio})
+    }
+
+    #[test]
+    fn a_profile_write_replaces_name_and_bio_leaving_no_duplicates() {
+        let (_dir, store) = store();
+        land(&store, &profile("Alice", "First"));
+        land(&store, &profile("Alicia", "Second"));
+        assert_eq!(values(&store, vocab::FOAF_NAME), ["Alicia"]);
+        assert_eq!(values(&store, vocab::VCARD_NOTE), ["Second"]);
+        assert_eq!(
+            read(&store.read_store(), &profile_self()).unwrap()["displayName"],
+            "Alicia",
+            "the record landed too"
+        );
+    }
+
+    #[test]
+    fn every_drifted_value_goes_whatever_its_datatype_or_language() {
+        let (_dir, store) = store();
+        set(
+            &store,
+            vocab::VCARD_NOTE,
+            vec![
+                plain("Test test test"),
+                oxigraph::model::Literal::new_language_tagged_literal("Hallo", "de").unwrap(),
+            ],
+        );
+        land(&store, &profile("Alice", "One bio"));
+        assert_eq!(values(&store, vocab::VCARD_NOTE), ["One bio"]);
+    }
+
+    #[test]
+    fn our_shortened_copy_keeps_the_full_bio() {
+        let (_dir, store) = store();
+        let full = "a long bio ".repeat(40).trim_end().to_string();
+        set(&store, vocab::VCARD_NOTE, vec![plain(&full)]);
+        let shortened =
+            crate::profile::project_field(&full, crate::profile::Field::Description).unwrap();
+        land(&store, &profile("Alice", &shortened));
+        assert_eq!(values(&store, vocab::VCARD_NOTE), [full]);
+    }
+
+    #[test]
+    fn re_sending_the_records_own_value_keeps_a_newer_brolly_edit() {
+        let (_dir, store) = store();
+        land(&store, &profile("Alice", "Old bio"));
+        set(&store, vocab::VCARD_NOTE, vec![plain("Newer bio")]);
+        // An avatar-only edit in a Bluesky app writes back what it read.
+        let mut rewrite = profile("Alice", "Old bio");
+        rewrite["avatar"] = json!({"$type": "blob", "ref": {"$link": "bafkreiccldh766hwcnuxnf2wh6jgzepf2nlu2lvcllt63eww5p6chi4ity"}, "mimeType": "image/jpeg", "size": 10});
+        land(&store, &rewrite);
+        assert_eq!(values(&store, vocab::VCARD_NOTE), ["Newer bio"]);
+    }
+
+    #[test]
+    fn a_blank_or_absent_field_clears_the_predicate() {
+        let (_dir, store) = store();
+        land(&store, &profile("Alice", "Bio"));
+        land(
+            &store,
+            &json!({"$type": "app.bsky.actor.profile", "displayName": "Alice", "description": "  "}),
+        );
+        assert!(values(&store, vocab::VCARD_NOTE).is_empty());
+        land(&store, &json!({"$type": "app.bsky.actor.profile"}));
+        assert!(values(&store, vocab::FOAF_NAME).is_empty());
+    }
+
+    #[test]
+    fn with_no_prior_record_a_projection_still_keeps_the_full_value() {
+        // Step 2a has nothing to compare against; 2b still applies. Over
+        // the limit, so the projection is not the identity.
+        let (_dir, store) = store();
+        let full = "N".repeat(70);
+        set(&store, vocab::FOAF_NAME, vec![plain(&full)]);
+        let shortened =
+            crate::profile::project_field(&full, crate::profile::Field::DisplayName).unwrap();
+        assert_ne!(shortened, full);
+        land(&store, &profile(&shortened, ""));
+        assert_eq!(values(&store, vocab::FOAF_NAME), [full]);
+    }
+
+    #[test]
+    fn land_profile_touches_nothing_for_another_type() {
+        let (_dir, store) = store();
+        set(&store, vocab::FOAF_NAME, vec![plain("Alice")]);
+        store
+            .write(|w| {
+                land_profile(
+                    w,
+                    &json!({"$type": "app.bsky.feed.post", "displayName": "Mallory"}),
+                    None,
+                    WEBID,
+                    PROFILE,
+                )
+                .map_err(|e| StoreError::Invalid(e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(values(&store, vocab::FOAF_NAME), ["Alice"]);
     }
 }
