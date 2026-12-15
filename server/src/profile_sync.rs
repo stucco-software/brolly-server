@@ -9,7 +9,7 @@
 /// [`crate::record_write::ONE_WRITE_PATH`], only `main.rs` reads it, into
 /// [`crate::AppState::profile_sync`]; everything else reads the field, so
 /// the test harnesses can run either way (`BROLLY_TEST_PROFILE_SYNC=1`).
-pub const PROFILE_SYNC: bool = false;
+pub const PROFILE_SYNC: bool = true;
 
 use brolly_atproto::blocks::PodBlocks;
 use brolly_atproto::head;
