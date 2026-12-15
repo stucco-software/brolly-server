@@ -11,11 +11,13 @@
 /// the test harnesses can run either way (`BROLLY_TEST_PROFILE_SYNC=1`).
 pub const PROFILE_SYNC: bool = false;
 
+use brolly_atproto::ingest;
 use brolly_atproto::profile::{self as bsky, Field, Projected};
 use brolly_atproto::profile_pending;
 use brolly_atproto::record::Validate;
 use brolly_atproto::repo::{PlannedWrite, RecordSwap, RepoError};
 use brolly_identity::db::{DbError, User};
+use brolly_identity::{routing, webid};
 use brolly_solid::profile::Profile;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
@@ -166,6 +168,36 @@ async fn mark_again(state: &AppState, user: &User) {
     if let Err(e) = profile_pending::mark(&state.pool, user.id).await {
         tracing::error!(error = %e, user = %user.id, username = %user.username, "a profile that was not published could not be marked pending; it reaches Bluesky with the member's next edit");
     }
+}
+
+/// The one-time heal for a migrated member (P6), under their lock, as its
+/// own pod write, against the record their pod holds (the pass skips dirty
+/// members, so the pod is level with the repo). Every guess is logged,
+/// naming the member, the field and the rule. The lock is released before
+/// `publish` takes it again.
+pub async fn heal(state: &AppState, user: &User) -> Result<Vec<bsky::Healed>, String> {
+    let _held = state.member_locks.lock(user.id).await;
+    let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
+    let root = routing::storage_root(&user.username, &state.base_domain);
+    let id = webid::webid(&user.username, &state.base_domain);
+    let document = webid::profile_document(&user.username, &state.base_domain);
+    let resource = ingest::resource_iri(&root, bsky::COLLECTION, bsky::RKEY);
+    let healed = pod
+        .write(|w| {
+            let record = ingest::read(&*w, &resource);
+            bsky::heal(w, record.as_ref(), &id, &document)
+        })
+        .map_err(|e| e.to_string())?;
+    for guess in healed.iter().filter(|healed| !healed.certain) {
+        tracing::info!(
+            user = %user.id,
+            username = %user.username,
+            field = guess.field.key(),
+            rule = ?guess.rule,
+            "the one-time profile heal had to guess"
+        );
+    }
+    Ok(healed)
 }
 
 /// P2's builder: the current record (or a new one) with `displayName` and

@@ -12,7 +12,13 @@
 //! covers small disagreements. A record the PDS still rejects shows up as a
 //! refusal at sync time.
 
+use brolly_store::StoreError;
+use brolly_store::resources::PodWrite;
+use oxigraph::model::{GraphName, Literal, NamedNode, Quad};
+use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::ingest::{PROFILE_FIELDS, lexical, profile_literals};
 
 /// The profile record's collection.
 pub const COLLECTION: &str = "app.bsky.actor.profile";
@@ -115,6 +121,90 @@ pub fn project_field(value: &str, field: Field) -> Option<String> {
 /// field, which reads as `""`.
 pub fn is_projection_of(incoming: &str, full: &str, field: Field) -> bool {
     project_field(full, field).as_deref().unwrap_or("") == incoming
+}
+
+/// Which of P6's rows a field's heal took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// Several values, the record's (or what projects to it) among them:
+    /// only that one is kept.
+    KeptMatching,
+    /// Several values, none the record's: the first, as `profile::read`
+    /// shows today, so the member sees no change.
+    KeptFirst,
+    /// One value: kept.
+    KeptOnly,
+    /// No value, and the record has one: it is asserted.
+    AssertedIncoming,
+    /// No value either side.
+    Nothing,
+}
+
+/// One field's heal, and whether its rule was certain or a guess (P6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Healed {
+    pub field: Field,
+    pub rule: Rule,
+    pub certain: bool,
+}
+
+/// The one-time heal (one-profile spec, P6), for a member whose WebID may
+/// have drifted under the old insert-only canonical step. `record` is the
+/// member's current `profile/self`, if any. Keeps data, and says where it
+/// guessed: see [`Rule`]. Inside the caller's write.
+pub fn heal(
+    w: &mut PodWrite<'_>,
+    record: Option<&Value>,
+    webid: &str,
+    document: &str,
+) -> Result<Vec<Healed>, StoreError> {
+    let mut healed = Vec::with_capacity(PROFILE_FIELDS.len());
+    for (field, predicate) in PROFILE_FIELDS {
+        let incoming = record
+            .and_then(|record| record.get(field.key()))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let agrees = |quad: &Quad| {
+            !incoming.is_empty()
+                && (lexical(quad).trim() == incoming
+                    || is_projection_of(incoming, lexical(quad), field))
+        };
+        let values = profile_literals(&*w, webid, predicate, document)?;
+        let (rule, certain) = match values.len() {
+            0 if incoming.is_empty() => (Rule::Nothing, true),
+            0 => {
+                w.insert(&[Quad::new(
+                    NamedNode::new_unchecked(webid),
+                    NamedNode::new_unchecked(predicate),
+                    Literal::new_simple_literal(incoming),
+                    GraphName::NamedNode(NamedNode::new_unchecked(document)),
+                )])?;
+                (Rule::AssertedIncoming, false)
+            }
+            1 => (Rule::KeptOnly, values.first().is_some_and(agrees)),
+            _ => {
+                let (keep, rule) = match values.iter().position(agrees) {
+                    Some(at) => (at, Rule::KeptMatching),
+                    None => (0, Rule::KeptFirst),
+                };
+                let dropped: Vec<Quad> = values
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| *at != keep)
+                    .map(|(_, quad)| quad.clone())
+                    .collect();
+                w.remove_quads(&dropped)?;
+                (rule, false)
+            }
+        };
+        healed.push(Healed {
+            field,
+            rule,
+            certain,
+        });
+    }
+    Ok(healed)
 }
 
 #[cfg(test)]
@@ -279,5 +369,125 @@ mod tests {
     #[test]
     fn the_self_path_is_the_collection_and_the_key() {
         assert_eq!(SELF_PATH, format!("{COLLECTION}/{RKEY}"));
+    }
+
+    // --- the heal (P6) ---------------------------------------------------
+
+    use brolly_domain::vocab;
+    use brolly_store::resources::Pod;
+    use serde_json::json;
+
+    const WEBID: &str = "https://alice.brolly.test/profile#me";
+    const PROFILE: &str = "https://alice.brolly.test/profile";
+
+    fn pod() -> (tempfile::TempDir, std::sync::Arc<Pod>) {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+        let pod = manager.pod(uuid::Uuid::new_v4()).unwrap();
+        pod.write(|w| w.create_root("https://alice.brolly.test/~/"))
+            .unwrap();
+        (dir, pod)
+    }
+
+    fn with_notes(pod: &Pod, notes: &[&str]) {
+        let quads: Vec<Quad> = notes
+            .iter()
+            .map(|note| {
+                Quad::new(
+                    NamedNode::new_unchecked(WEBID),
+                    NamedNode::new_unchecked(vocab::VCARD_NOTE),
+                    Literal::new_simple_literal(*note),
+                    GraphName::NamedNode(NamedNode::new_unchecked(PROFILE)),
+                )
+            })
+            .collect();
+        pod.write(|w| w.insert(&quads)).unwrap();
+    }
+
+    /// The notes in index order: the first is what `profile::read` shows.
+    fn notes(pod: &Pod) -> Vec<String> {
+        crate::ingest::profile_literals(&pod.read_store(), WEBID, vocab::VCARD_NOTE, PROFILE)
+            .unwrap()
+            .iter()
+            .map(|q| crate::ingest::lexical(q).to_string())
+            .collect()
+    }
+
+    /// Heal, and answer what it did to the bio.
+    fn heal_bio(pod: &Pod, record: Option<&serde_json::Value>) -> Healed {
+        let healed = pod.write(|w| heal(w, record, WEBID, PROFILE)).unwrap();
+        assert_eq!(healed.len(), 2, "one per mapped field");
+        healed
+            .into_iter()
+            .find(|h| h.field == Field::Description)
+            .unwrap()
+    }
+
+    fn record(bio: &str) -> serde_json::Value {
+        json!({"$type": "app.bsky.actor.profile", "description": bio})
+    }
+
+    #[test]
+    fn several_values_with_the_records_among_them_keep_only_that_one() {
+        // yves, 2026-12-15.
+        let (_dir, pod) = pod();
+        with_notes(&pod, &["Test test test", "Just a test clown"]);
+        let healed = heal_bio(&pod, Some(&record("Just a test clown")));
+        assert_eq!(notes(&pod), ["Just a test clown"]);
+        assert_eq!((healed.rule, healed.certain), (Rule::KeptMatching, false));
+    }
+
+    #[test]
+    fn several_values_with_the_records_projection_among_them_keep_the_full_one() {
+        let (_dir, pod) = pod();
+        let full = "x".repeat(400);
+        with_notes(&pod, &[&full, "Something else"]);
+        let shortened = project_field(&full, Field::Description).unwrap();
+        heal_bio(&pod, Some(&record(&shortened)));
+        assert_eq!(notes(&pod), [full]);
+    }
+
+    #[test]
+    fn several_values_none_the_records_keep_the_first_as_read_shows_today() {
+        for bio in [Some(record("Neither")), None] {
+            let (_dir, pod) = pod();
+            with_notes(&pod, &["One", "Two"]);
+            let first = notes(&pod).remove(0);
+            let healed = heal_bio(&pod, bio.as_ref());
+            assert_eq!(notes(&pod), [first]);
+            assert_eq!((healed.rule, healed.certain), (Rule::KeptFirst, false));
+        }
+    }
+
+    #[test]
+    fn one_value_is_kept_and_certain_only_when_the_record_agrees() {
+        let (_dir, pod) = pod();
+        with_notes(&pod, &["Only"]);
+        let healed = heal_bio(&pod, Some(&record("Only")));
+        assert_eq!((healed.rule, healed.certain), (Rule::KeptOnly, true));
+        let healed = heal_bio(&pod, Some(&record("Other")));
+        assert_eq!((healed.rule, healed.certain), (Rule::KeptOnly, false));
+        let healed = heal_bio(&pod, None);
+        assert_eq!((healed.rule, healed.certain), (Rule::KeptOnly, false));
+        assert_eq!(notes(&pod), ["Only"]);
+    }
+
+    #[test]
+    fn no_value_and_a_record_value_asserts_it() {
+        let (_dir, pod) = pod();
+        let healed = heal_bio(&pod, Some(&record("  From the record  ")));
+        assert_eq!(notes(&pod), ["From the record"]);
+        assert_eq!(
+            (healed.rule, healed.certain),
+            (Rule::AssertedIncoming, false)
+        );
+    }
+
+    #[test]
+    fn no_value_and_no_record_value_is_nothing_and_certain() {
+        let (_dir, pod) = pod();
+        let healed = heal_bio(&pod, Some(&json!({"$type": "app.bsky.actor.profile"})));
+        assert!(notes(&pod).is_empty());
+        assert_eq!((healed.rule, healed.certain), (Rule::Nothing, true));
     }
 }

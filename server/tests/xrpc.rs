@@ -12830,3 +12830,47 @@ _:p a solid:InsertDeletePatch ;
         "the heal row stays as it was"
     );
 }
+
+// --- one profile: the heal and the pass (part e, P4, P6) ----------------------------
+
+/// Add a value beside alice's WebID values for `predicate`, as the old
+/// insert-only canonical step left them.
+fn add_webid_value(h: &Harness, user_id: uuid::Uuid, predicate: &str, value: &str) {
+    use oxigraph::model::{GraphName, Literal, NamedNode, Quad};
+    h.stores
+        .pod(user_id)
+        .unwrap()
+        .write(|w| {
+            w.insert(&[Quad::new(
+                NamedNode::new_unchecked(ALICE_WEBID),
+                NamedNode::new_unchecked(predicate),
+                Literal::new_simple_literal(value),
+                GraphName::NamedNode(NamedNode::new_unchecked(ALICE_PROFILE)),
+            )])
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_heal_collapses_yves_duplicate_to_what_bluesky_shows() {
+    // †, P6: "Just a test clown" is kept, and the record already says it.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Yves", "Just a test clown")).await;
+    add_webid_value(&h, user_id, VCARD_NOTE, "Test test test");
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE).len(), 2);
+    let before = commits(&h.db.pool).await.len();
+
+    brolly_server::profile_sync::heal(&h.state, &user_of(&h, user_id).await)
+        .await
+        .unwrap();
+
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Just a test clown"]);
+    assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Yves"]);
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Unchanged));
+    assert_eq!(
+        commits(&h.db.pool).await.len(),
+        before,
+        "nothing to publish"
+    );
+}

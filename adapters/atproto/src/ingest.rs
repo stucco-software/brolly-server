@@ -170,7 +170,7 @@ pub fn ingest(
 /// (one-profile spec, P3): `canonical`'s profile mapping, from the same
 /// `brolly_domain::vocab` constants the Solid adapter's `profile::write`
 /// replaces, so neither adapter depends on the other.
-const PROFILE_FIELDS: [(Field, &str); 2] = [
+pub(crate) const PROFILE_FIELDS: [(Field, &str); 2] = [
     (Field::DisplayName, vocab::FOAF_NAME),
     (Field::Description, vocab::VCARD_NOTE),
 ];
