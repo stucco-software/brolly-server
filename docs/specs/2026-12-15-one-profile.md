@@ -186,7 +186,9 @@ in a new module, `server/src/profile_sync.rs`, where
      `{"$type": "app.bsky.actor.profile"}` when there is none.
   2. Set or remove `displayName` and `description` from `project`.
   3. Keep every other field exactly as it was.
-  4. Answer `None` if the result equals the current record.
+  4. Answer `None` if the result equals the current record, or if there is
+     no current record and both projected fields are `None`, so a member
+     with a blank profile is never given an empty record.
   5. Otherwise write it as a `putRecord` of `profile/self` with the
      current CID as `swapRecord`.
 - On `Unchanged` or `Written`, it clears the pending row
@@ -489,7 +491,8 @@ Each item is test-first. Items marked † run under both
 3. **Flip in production** soon after step 1 (see P6): a one-line commit,
    with the operator's go-ahead, backups first, and the same relocation
    check. Afterwards:
-   - the pending table drains to empty;
+   - the pending table drains, except rows of inactive members, which the
+     pass skips until they are active again;
    - the AppView shows each member's Brolly profile.
 
 ## Decisions
