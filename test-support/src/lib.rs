@@ -24,6 +24,14 @@ pub fn one_write_path() -> bool {
     std::env::var("BROLLY_TEST_ONE_WRITE_PATH").is_ok_and(|value| value == "1")
 }
 
+/// Whether this run turns on one profile (stage 4c, part e):
+/// `BROLLY_TEST_PROFILE_SYNC=1`. Every harness that builds an `AppState`
+/// reads it, so the whole suite runs either way. The switch production
+/// flips is `profile_sync::PROFILE_SYNC`.
+pub fn profile_sync() -> bool {
+    std::env::var("BROLLY_TEST_PROFILE_SYNC").is_ok_and(|value| value == "1")
+}
+
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};

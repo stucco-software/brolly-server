@@ -56,6 +56,7 @@ async fn harness_as(
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
         member_locks: Default::default(),
         one_write_path: brolly_test_support::one_write_path(),
+        profile_sync: brolly_test_support::profile_sync(),
         relocations: Default::default(),
         layout_cutover_ms: 0,
         stores: std::sync::Arc::new(brolly_server::open_stores(dir.path(), 4, 60).expect("stores")),

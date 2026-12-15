@@ -33,6 +33,7 @@ pub mod member_locks;
 pub mod outbox;
 pub mod pod;
 pub mod profile;
+pub mod profile_sync;
 pub mod provision;
 pub mod ratelimit;
 pub mod record_write;
@@ -124,6 +125,12 @@ pub struct AppState {
     /// (Decision G). It is a field, not the const read in place, so the test
     /// harnesses can run either path (`BROLLY_TEST_ONE_WRITE_PATH=1`).
     pub one_write_path: bool,
+    /// Whether profile edits flow both ways between the WebID and Bluesky's
+    /// profile record (stage 4c, part e). `main` sets it from
+    /// [`profile_sync::PROFILE_SYNC`]; a field, not the const read in
+    /// place, so the test harnesses can run either way
+    /// (`BROLLY_TEST_PROFILE_SYNC=1`).
+    pub profile_sync: bool,
     /// The recovery pass's relocation bounds (stage 4c, H10): permits for
     /// the relocations in flight, the half's budget, each one's timeout. See
     /// [`recovery::Relocations`].

@@ -74,6 +74,7 @@ async fn harness_sized(max_upload_bytes: usize, pod_quota_bytes: u64) -> Harness
             pod_quota_bytes,
             member_locks: Default::default(),
             one_write_path: brolly_test_support::one_write_path(),
+            profile_sync: brolly_test_support::profile_sync(),
             relocations: Default::default(),
             layout_cutover_ms: 0,
             stores: std::sync::Arc::clone(&stores),

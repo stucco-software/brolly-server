@@ -56,7 +56,13 @@ async fn harness() -> Harness {
 /// The harness with an AppView configured (stage 3, D), on the write path
 /// the environment names (`BROLLY_TEST_ONE_WRITE_PATH`).
 async fn harness_with(appview: Option<std::sync::Arc<brolly_server::appview::AppView>>) -> Harness {
-    harness_built(appview, None, brolly_test_support::one_write_path()).await
+    harness_built(
+        appview,
+        None,
+        brolly_test_support::one_write_path(),
+        brolly_test_support::profile_sync(),
+    )
+    .await
 }
 
 /// A harness whose instance moved records under `/~/at/` at `cutover_ms`
@@ -67,6 +73,7 @@ async fn harness_with_cutover(cutover_ms: i64) -> Harness {
         None,
         Some(cutover_ms),
         brolly_test_support::one_write_path(),
+        brolly_test_support::profile_sync(),
     )
     .await
 }
@@ -74,7 +81,7 @@ async fn harness_with_cutover(cutover_ms: i64) -> Harness {
 /// XRPC writes through stage 4c's one sequence, whatever the environment
 /// says: the sequence's own tests.
 async fn harness_with_one_write_path() -> Harness {
-    harness_built(None, None, true).await
+    harness_built(None, None, true, brolly_test_support::profile_sync()).await
 }
 
 /// XRPC writes through the old repo-first path, whatever the environment
@@ -82,7 +89,7 @@ async fn harness_with_one_write_path() -> Harness {
 /// and recovery-pass tests whose setup only the old path builds, which are
 /// rebuilt by hand then (each says so).
 async fn harness_with_old_path() -> Harness {
-    harness_built(None, None, false).await
+    harness_built(None, None, false, brolly_test_support::profile_sync()).await
 }
 
 /// The harness: an AppView or none, a cutover or now, and the one write
@@ -91,6 +98,7 @@ async fn harness_built(
     appview: Option<std::sync::Arc<brolly_server::appview::AppView>>,
     cutover_ms: Option<i64>,
     one_write_path: bool,
+    profile_sync: bool,
 ) -> Harness {
     let db = brolly_test_support::postgres().await;
     db::MIGRATOR.run(&db.pool).await.expect("migrations");
@@ -136,6 +144,7 @@ async fn harness_built(
         pod_quota_bytes: brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
         member_locks: Default::default(),
         one_write_path,
+        profile_sync,
         relocations: Default::default(),
         layout_cutover_ms,
         stores: std::sync::Arc::clone(&stores),
@@ -198,6 +207,14 @@ async fn harness_built(
         nonce_secret,
         state,
     }
+}
+
+#[tokio::test]
+async fn the_harness_follows_the_profile_switch_the_environment_names() {
+    // P7: the suite runs with the switch either way; production reads the
+    // const, in `main.rs` only.
+    let h = harness().await;
+    assert_eq!(h.state.profile_sync, brolly_test_support::profile_sync());
 }
 
 struct Reply {
