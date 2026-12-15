@@ -22,6 +22,7 @@ pub mod lexicon;
 pub mod oauth;
 pub mod plc;
 pub mod preferences;
+pub mod profile;
 pub mod record;
 pub mod relocate;
 pub mod repo;
