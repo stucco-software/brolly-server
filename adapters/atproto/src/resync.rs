@@ -173,7 +173,10 @@ fn not_a_record_key(key: &str) -> RepoRecord {
 ///
 /// 1. Each record's resource is written through [`ingest::write_resource`] —
 ///    H1's put and H3's ACL rule, **not** the canonical layer — unless its
-///    graph already decodes to the record.
+///    graph already decodes to the record. With one profile on
+///    (`profile_document` is `Some`), the owner's `profile/self` lands
+///    through [`ingest::ingest_profile`] instead, which also replaces the
+///    WebID's name and bio (stage 4c, part e, P3).
 /// 2. A resource is removed only when all hold: it is a direct, non-container
 ///    member of `{root}at/{nsid}/` for a valid NSID; its graph carries
 ///    `<resource> brolly:lexicon "{nsid}"`, the marker only a record write
@@ -191,7 +194,18 @@ fn not_a_record_key(key: &str) -> RepoRecord {
 /// a place holding something that isn't this collection's record (the
 /// member's, from a `/~/at/` that predates Rollout 3) is `kept`, and the
 /// record skipped with it.
-pub fn reconcile(pod: &Pod, root: &str, webid: &str, records: &[RepoRecord]) -> Report {
+///
+/// `profile_document` is one profile's replace (part e, P3): `Some` (the
+/// recovery pass's repair, with the switch on) lands the owner's
+/// profile/self through `ingest::ingest_profile`, inside the record's own
+/// write; `None` (admin resync, or the switch off) never touches the WebID.
+pub fn reconcile(
+    pod: &Pod,
+    root: &str,
+    webid: &str,
+    records: &[RepoRecord],
+    profile_document: Option<&str>,
+) -> Report {
     let mut report = Report::default();
     match layout::pod_is_guarded(pod, root) {
         Ok(true) => {}
@@ -240,8 +254,20 @@ pub fn reconcile(pod: &Pod, root: &str, webid: &str, records: &[RepoRecord]) -> 
             report.unchanged += 1;
             continue;
         }
-        // Commits only whole: the resource and, for a new collection, its ACL.
-        match ingest::in_one_write(pod, |w| ingest::write_resource(w, value, &resource, webid)) {
+        let landing_profile = profile_document.filter(|_| {
+            record.collection == crate::profile::COLLECTION && record.rkey == crate::profile::RKEY
+        });
+        // Commits only whole: the resource and, for a new collection, its
+        // ACL, and with one profile on, the WebID's name and bio.
+        let written = match landing_profile {
+            Some(document) => ingest::in_one_write(pod, |w| {
+                ingest::ingest_profile(w, value, &resource, webid, document)
+            }),
+            None => {
+                ingest::in_one_write(pod, |w| ingest::write_resource(w, value, &resource, webid))
+            }
+        };
+        match written {
             Ok(_) => report.written += 1,
             Err(e) => report.failed.push((resource, e.to_string())),
         }
@@ -398,8 +424,9 @@ pub fn reconcile_at(
     webid: &str,
     records: &[RepoRecord],
     at: &Current,
+    profile_document: Option<&str>,
 ) -> Report {
-    let mut report = reconcile(pod, root, webid, records);
+    let mut report = reconcile(pod, root, webid, records, profile_document);
     if !report.failed.is_empty() {
         let forgotten = pod.write(|w| {
             // At or past `at`: the records just written are that head's own
@@ -485,12 +512,16 @@ pub fn is_record_resource(
 /// regress records a later commit wrote; the lock keeps the head from
 /// moving between the read and the rebuild. [`reconcile_at`] still reports
 /// a pod head past `head` as a failure rather than moving it back.
+///
+/// `replace` is one profile's switch for the pass's repair; admin resync
+/// passes `false` (stage 4c, part e, P3).
 pub async fn rebuild(
     _pool: &PgPool,
     stores: &StoreManager,
     user: &User,
     base_domain: &str,
     head: &Current,
+    replace: bool,
 ) -> Result<Report, ResyncError> {
     if !stores.pod(user.id)?.read(|r| head::relocated(r))? {
         return Err(ResyncError::NotRelocated(user.username.clone()));
@@ -505,13 +536,16 @@ pub async fn rebuild(
     let storage = routing::storage_root(&user.username, base_domain);
     let webid = webid::webid(&user.username, base_domain);
     let at = head.clone();
-    tokio::task::spawn_blocking(move || reconcile_at(&pod, &storage, &webid, &records, &at))
-        .await
-        .map_err(|e| {
-            ResyncError::Store(StoreError::Backend(format!(
-                "the resync's pod work did not finish: {e}"
-            )))
-        })
+    let document = replace.then(|| webid::profile_document(&user.username, base_domain));
+    tokio::task::spawn_blocking(move || {
+        reconcile_at(&pod, &storage, &webid, &records, &at, document.as_deref())
+    })
+    .await
+    .map_err(|e| {
+        ResyncError::Store(StoreError::Backend(format!(
+            "the resync's pod work did not finish: {e}"
+        )))
+    })
 }
 
 /// Resync one member (`brolly-admin atproto resync`). An unrelocated pod is
@@ -572,7 +606,7 @@ pub async fn resync(
     books::mark_dirty(pool, user.id)
         .await
         .map_err(ResyncError::Unmarked)?;
-    let report = rebuild(pool, stores, user, base_domain, &current)
+    let report = rebuild(pool, stores, user, base_domain, &current, false)
         .await
         .map_err(|e| ResyncError::Rebuild(Box::new(e)))?;
     if report.failed.is_empty()
@@ -639,7 +673,7 @@ mod tests {
                 value: Ok(post("written")),
             },
         ];
-        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"), None);
         assert_eq!((report.written, report.removed), (1, 0), "{report:?}");
         assert_eq!(
             report.failed,
@@ -684,7 +718,7 @@ mod tests {
                 value: Ok(post("written")),
             },
         ];
-        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"), None);
         assert_eq!((report.written, report.failed.len()), (1, 1), "{report:?}");
         assert_eq!(pod.read(|r| head::read(r)).unwrap(), None, "headless");
         assert!(report.headless, "and the report says so");
@@ -709,7 +743,14 @@ mod tests {
         unrelocated
             .write(|w| head::write(w, "bafyrootold", &old))
             .unwrap();
-        let report = reconcile_at(&unrelocated, ROOT, WEBID, &failing, &at("3kbbbbbbbbbbb"));
+        let report = reconcile_at(
+            &unrelocated,
+            ROOT,
+            WEBID,
+            &failing,
+            &at("3kbbbbbbbbbbb"),
+            None,
+        );
         assert!(!report.headless, "{report:?}");
         assert_eq!(
             unrelocated.read(|r| head::read(r)).unwrap().map(|h| h.root),
@@ -724,7 +765,7 @@ mod tests {
             head::mark_relocated(w)
         })
         .unwrap();
-        let report = reconcile_at(&pod, ROOT, WEBID, &failing, &at("3kbbbbbbbbbbb"));
+        let report = reconcile_at(&pod, ROOT, WEBID, &failing, &at("3kbbbbbbbbbbb"), None);
         assert!(!report.headless, "{report:?}");
         assert_eq!(
             pod.read(|r| head::read(r)).unwrap().map(|h| h.root),
@@ -760,7 +801,7 @@ mod tests {
                 value: Ok(post("written")),
             },
         ];
-        let report = reconcile_at(&pod, ROOT, WEBID, &records, &target);
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &target, None);
         assert_eq!((report.written, report.failed.len()), (1, 1), "{report:?}");
         assert_eq!(
             pod.read(|r| head::read(r))
@@ -781,7 +822,7 @@ mod tests {
             rkey: "3kbbb".into(),
             value: Ok(post("written")),
         }];
-        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"), None);
         assert!(report.failed.is_empty(), "{report:?}");
         let written = head::read(&pod.read_store()).unwrap().unwrap();
         assert_eq!(
@@ -796,7 +837,7 @@ mod tests {
 
         // A mark already there is kept.
         pod.write(head::mark_relocated).unwrap();
-        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kccccccccccc"));
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kccccccccccc"), None);
         assert!(report.failed.is_empty(), "{report:?}");
         let marked = head::read(&pod.read_store()).unwrap().unwrap();
         assert_eq!(marked.rev.as_str(), "3kccccccccccc");
@@ -811,9 +852,9 @@ mod tests {
             rkey: "3kbbb".into(),
             value: Ok(post("written")),
         }];
-        reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"), None);
 
-        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kaaaaaaaaaaa"));
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kaaaaaaaaaaa"), None);
         assert_eq!(report.unchanged, 1, "{report:?}");
         assert_eq!(
             report.failed,
@@ -836,7 +877,7 @@ mod tests {
     fn a_key_that_is_not_collection_rkey_is_a_failure_and_writes_no_head() {
         let (_dir, pod) = pod();
         let records = [not_a_record_key("nonsense")];
-        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"), None);
         assert_eq!(report.failed.len(), 1, "{report:?}");
         assert!(
             report.failed[0]
@@ -868,7 +909,7 @@ mod tests {
                 value: Ok(post("written")),
             },
         ];
-        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"), None);
         assert!(report.failed.is_empty(), "{report:?}");
         assert_eq!((report.written, report.kept, report.skipped), (1, 1, 0));
         assert_eq!(report.named, vec![theirs.clone()]);
@@ -896,7 +937,7 @@ mod tests {
                 value: Ok(post("written")),
             },
         ];
-        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"), None);
         assert!(report.failed.is_empty(), "{report:?}");
         let nowhere = ingest::resource_iri(ROOT, "app.bsky.feed.post", "old.acl");
         assert_eq!((report.written, report.skipped), (1, 1));
@@ -916,9 +957,45 @@ mod tests {
             rkey: "3kbbb".into(),
             value: Ok(post("written")),
         }];
-        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"));
+        let report = reconcile_at(&pod, ROOT, WEBID, &records, &at("3kbbbbbbbbbbb"), None);
         assert_eq!(report.failed.len(), 1, "{report:?}");
         assert_eq!(report.skipped, 0);
         assert_eq!(head::read(&pod.read_store()).unwrap(), None);
+    }
+
+    const PROFILE: &str = "https://alice.brolly.test/profile";
+
+    #[test]
+    fn a_rebuild_lands_the_profile_only_when_asked_to_replace() {
+        // Part e, P3: the pass's repair replaces (Some); admin resync (None)
+        // never touches the WebID.
+        let profile = RepoRecord {
+            collection: "app.bsky.actor.profile".into(),
+            rkey: "self".into(),
+            value: Ok(json!({"$type": "app.bsky.actor.profile", "displayName": "Alicia"})),
+        };
+        for (document, expected) in [(Some(PROFILE), vec!["Alicia".to_string()]), (None, vec![])] {
+            let (_dir, pod) = pod();
+            let report = reconcile_at(
+                &pod,
+                ROOT,
+                WEBID,
+                std::slice::from_ref(&profile),
+                &at("3kbbbbbbbbbbb"),
+                document,
+            );
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+            let names: Vec<String> = ingest::profile_literals(
+                &pod.read_store(),
+                WEBID,
+                brolly_domain::vocab::FOAF_NAME,
+                PROFILE,
+            )
+            .unwrap()
+            .iter()
+            .map(|q| ingest::lexical(q).to_string())
+            .collect();
+            assert_eq!(names, expected, "{document:?}");
+        }
     }
 }

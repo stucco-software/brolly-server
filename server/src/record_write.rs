@@ -514,7 +514,10 @@ async fn prepare(
 /// and step 6 also prunes what the base lacks. Only the old path leaves a
 /// pod behind (a failed pod copy, or a copy onto a pod already behind),
 /// and after Rollout 7 this goes with it. No canonical triples: catch-up is
-/// resync's write, not the member's.
+/// resync's write, not the member's. With one profile on, though, the
+/// owner's `profile/self` lands through `ingest::ingest_profile`
+/// ([`catch_up_in`]), so a Bluesky edit an old-path copy skipped reaches
+/// the WebID (stage 4c, part e, P3).
 ///
 /// The diff is sound only because a pod behind its mirror either holds
 /// exactly what its pod head's MST holds, or has no pod head. Two things
@@ -723,7 +726,7 @@ fn land_in_pod(pod: &Pod, places: &Places, plan: &PodPlan) -> Result<PodOutcome,
                 "the pod head moved since the snapshot".into(),
             ));
         }
-        if let Err(e) = catch_up_in(w, places, &plan.catch_up) {
+        if let Err(e) = catch_up_in(w, places, &plan.catch_up, plan.profile_sync) {
             let reason = e.to_string();
             aborted = Some(Abort::CatchUp(e));
             return Err(StoreError::Invalid(reason));
@@ -839,11 +842,14 @@ fn apply_op(
 /// the member's own write, or overwrite a file of theirs, for a key the
 /// write never named. Both are logged, as reconcile logs them. A record the
 /// pod already holds as the base does is not rewritten, so a Solid client
-/// sees no ETag change where nothing changed.
+/// sees no ETag change where nothing changed. With one profile on, the
+/// owner's profile/self lands through `ingest_profile`, so a Bluesky edit an
+/// old-path copy skipped reaches the WebID (part e, P3).
 fn catch_up_in(
     w: &mut PodWrite<'_>,
     places: &Places,
     catch_up: &CatchUp,
+    profile_sync: bool,
 ) -> Result<(), IngestError> {
     if let Some(keep) = &catch_up.prune_except {
         for (path, resource) in resync::record_resources(&*w, &places.root)? {
@@ -877,7 +883,12 @@ fn catch_up_in(
         {
             continue;
         }
-        apply_op(w, places, op, false)?;
+        match op {
+            PodOp::Put { path, value, .. } if profile_sync && path == profile::SELF_PATH => {
+                ingest::ingest_profile(w, value, &resource, &places.webid, &places.profile)?;
+            }
+            _ => apply_op(w, places, op, profile_sync)?,
+        }
     }
     Ok(())
 }
@@ -1523,5 +1534,46 @@ mod tests {
             body["message"],
             "this repository could not be read; try again later"
         );
+    }
+
+    #[test]
+    fn a_catch_up_lands_the_profile_when_one_profile_is_on() {
+        // Part e, P3: the sequence's catch-up applies a Bluesky edit an
+        // old-path copy skipped.
+        for (profile_sync, expected) in [(true, "Alicia"), (false, "")] {
+            let (_dir, _stores, pod, places) = alices_pod();
+            let plan = PodPlan {
+                profile_sync,
+                expected: (None, false),
+                catch_up: CatchUp {
+                    ops: vec![PodOp::Put {
+                        path: profile::SELF_PATH.to_string(),
+                        value: serde_json::json!({
+                            "$type": "app.bsky.actor.profile",
+                            "displayName": "Alicia",
+                        }),
+                        canonical: false,
+                    }],
+                    prune_except: None,
+                },
+                ops: vec![],
+                root: "bafyreiexample".into(),
+                rev: rev(),
+            };
+            assert_eq!(
+                land_in_pod(&pod, &places, &plan).unwrap(),
+                PodOutcome::Written
+            );
+            let seen = pod
+                .read(|r| {
+                    Ok(brolly_solid::profile::read(
+                        r,
+                        &places.webid,
+                        &places.profile,
+                    ))
+                })
+                .unwrap();
+            assert_eq!(seen.display_name, expected, "profile_sync = {profile_sync}");
+        }
     }
 }

@@ -12041,3 +12041,84 @@ async fn with_the_switch_off_a_profile_write_still_inserts() {
     assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Alice", "Alicia"]);
     assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["First", "Second"]);
 }
+
+#[tokio::test]
+async fn a_bluesky_edit_whose_old_path_copy_was_skipped_reaches_the_webid_through_the_pass() {
+    // P3: the pass's repair applies a Bluesky edit a lost pod copy skipped.
+    // Old path only: it alone leaves a pod behind.
+    let h = harness_with_switches(false, true).await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Alice", "First")).await;
+    // The next copy finds the pod behind its base and lands nothing.
+    lose_the_pod_head(&h, user_id);
+    put_profile(&h, &cookie, profile_of("Alicia", "Second")).await;
+    assert_eq!(
+        webid_values(&h, user_id, FOAF_NAME),
+        ["Alice"],
+        "the copy was skipped"
+    );
+    assert!(is_dirty(&h, user_id).await);
+
+    recovery::pass(&h.state).await;
+
+    assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Alicia"]);
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Second"]);
+    assert!(!is_dirty(&h, user_id).await);
+}
+
+#[tokio::test]
+async fn a_bluesky_edit_whose_copy_was_skipped_reaches_the_webid_through_a_later_sequence_write() {
+    // †'s sequence half (SPEC CONFLICT 7): a lost copy built by hand, the
+    // mirror moved and the pod not; the next write's catch-up lands it.
+    let h = harness_with_switches(true, true).await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Alice", "First")).await;
+    let edit = brolly_atproto::repo::PlannedWrite::put(
+        PROFILE_NSID,
+        "self",
+        &profile_of("Alicia", "Second"),
+        brolly_atproto::repo::RecordSwap::Any,
+        Validate::Optimistic,
+    )
+    .unwrap();
+    let (base, applied) = a_commit_nobody_landed(&h, user_id, vec![edit]).await;
+    advance_and_announce(&h.db.pool, user_id, &base, &applied).await;
+    assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Alice"]);
+
+    create(&h, &cookie, POST, &tid(1), post("after the lost copy")).await;
+
+    assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Alicia"]);
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Second"]);
+}
+
+#[tokio::test]
+async fn admin_resync_never_touches_the_webid() {
+    // P3's table: admin resync rewrites records, never the WebID.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Alicia", "From Bluesky")).await;
+    set_webid(&h, user_id, "Alice", "From Brolly");
+    // Make resync rewrite the record: its resource is gone from the pod.
+    let pod = h.stores.pod(user_id).unwrap();
+    let root = brolly_identity::routing::storage_root("alice", BASE);
+    brolly_atproto::ingest::in_one_write(&pod, |w| {
+        brolly_atproto::ingest::remove_resource(w, &root, &resource(PROFILE_NSID, "self"))
+    })
+    .unwrap();
+
+    let user = db::find_by_id(&h.db.pool, user_id).await.unwrap().unwrap();
+    let report = brolly_atproto::resync::resync(&h.db.pool, &h.stores, &user, BASE)
+        .await
+        .unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+
+    assert_eq!(
+        record_value(&h, PROFILE_NSID, "self").await["displayName"],
+        "Alicia"
+    );
+    assert!(
+        brolly_atproto::ingest::read(&pod.read_store(), &resource(PROFILE_NSID, "self")).is_some()
+    );
+    assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Alice"]);
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["From Brolly"]);
+}

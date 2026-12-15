@@ -542,6 +542,9 @@ async fn repair_into(
             &user,
             &state.base_domain,
             &current,
+            // One profile (part e, P3): the repair lands a skipped Bluesky
+            // edit on the WebID.
+            state.profile_sync,
         )
         .await
         {
