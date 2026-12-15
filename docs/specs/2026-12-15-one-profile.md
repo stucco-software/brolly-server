@@ -488,6 +488,10 @@ Each item is test-first. Items marked † run under both
    confirm that no pod is unrelocated (`atproto_repos.relocated_at IS
    NULL` matches nothing), because relocation lands records without
    `land_profile`.
+   A member who signs up between step 1 and the flip gets no heal row. If
+   they edit their profile in a Bluesky app in that window, the old insert
+   still gives them duplicate values. Their next edit after the flip, from
+   either side, fixes it, because both sides then replace.
 3. **Flip in production** soon after step 1 (see P6): a one-line commit,
    with the operator's go-ahead, backups first, and the same relocation
    check. Afterwards:
