@@ -11879,3 +11879,165 @@ async fn a_clean_admin_resync_deletes_its_row_only_when_nothing_is_unannounced()
     assert_eq!((pass.synced, pass.cleared), (1, 1), "{pass:?}");
     assert!(!is_dirty(&h, user_id).await);
 }
+
+// --- one profile (stage 4c, part e) ------------------------------------------------
+
+const PROFILE_NSID: &str = brolly_atproto::profile::COLLECTION;
+const ALICE_WEBID: &str = "https://alice.brolly.test/profile#me";
+const ALICE_PROFILE: &str = "https://alice.brolly.test/profile";
+const FOAF_NAME: &str = brolly_domain::vocab::FOAF_NAME;
+const VCARD_NOTE: &str = brolly_domain::vocab::VCARD_NOTE;
+const AVATAR_LINK: &str = "bafkreiccldh766hwcnuxnf2wh6jgzepf2nlu2lvcllt63eww5p6chi4ity";
+
+/// Both switches named.
+async fn harness_with_switches(one_write_path: bool, profile_sync: bool) -> Harness {
+    harness_built(None, None, one_write_path, profile_sync).await
+}
+
+/// One profile on, on whichever write path the run names (†).
+async fn harness_with_profile_sync() -> Harness {
+    harness_with_switches(brolly_test_support::one_write_path(), true).await
+}
+
+/// One profile off, on whichever write path the run names.
+async fn harness_without_profile_sync() -> Harness {
+    harness_with_switches(brolly_test_support::one_write_path(), false).await
+}
+
+fn avatar() -> serde_json::Value {
+    json!({"$type": "blob", "ref": {"$link": AVATAR_LINK}, "mimeType": "image/jpeg", "size": 10000})
+}
+
+/// Alice's WebID values for `predicate`, sorted.
+fn webid_values(h: &Harness, user_id: uuid::Uuid, predicate: &str) -> Vec<String> {
+    let pod = h.stores.pod(user_id).unwrap();
+    let mut values: Vec<String> = brolly_atproto::ingest::profile_literals(
+        &pod.read_store(),
+        ALICE_WEBID,
+        predicate,
+        ALICE_PROFILE,
+    )
+    .unwrap()
+    .iter()
+    .map(|q| brolly_atproto::ingest::lexical(q).to_string())
+    .collect();
+    values.sort();
+    values
+}
+
+/// Alice's WebID name and bio set as a Brolly-side writer sets them,
+/// without publishing anything.
+fn set_webid(h: &Harness, user_id: uuid::Uuid, name: &str, bio: &str) {
+    let pod = h.stores.pod(user_id).unwrap();
+    pod.write(|w| {
+        let existing = brolly_solid::profile::read(&*w, ALICE_WEBID, ALICE_PROFILE);
+        brolly_solid::profile::write(
+            w,
+            ALICE_WEBID,
+            ALICE_PROFILE,
+            &brolly_solid::profile::Profile {
+                display_name: name.into(),
+                bio: bio.into(),
+                ..existing
+            },
+        )
+    })
+    .unwrap();
+}
+
+/// `putRecord` of alice's `profile/self`, asserting it landed.
+async fn put_profile(h: &Harness, cookie: &str, record: serde_json::Value) -> Reply {
+    let r = post_json(
+        h,
+        "/xrpc/com.atproto.repo.putRecord",
+        json!({"collection": PROFILE_NSID, "rkey": "self", "record": record}),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r
+}
+
+fn profile_of(name: &str, bio: &str) -> serde_json::Value {
+    json!({"$type": PROFILE_NSID, "displayName": name, "description": bio})
+}
+
+#[tokio::test]
+async fn a_bluesky_profile_write_replaces_name_and_bio() {
+    // †, P3 step 3: no duplicates, ever.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Alice", "First")).await;
+    put_profile(&h, &cookie, profile_of("Alicia", "Second")).await;
+    assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Alicia"]);
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Second"]);
+}
+
+#[tokio::test]
+async fn an_avatar_only_rewrite_with_the_shortened_bio_keeps_the_full_one() {
+    // †, P3 step 2b (Decision B): a 400-character bio stays whole.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let full = "x".repeat(400);
+    set_webid(&h, user_id, "Alice", &full);
+    let shortened =
+        brolly_atproto::profile::project_field(&full, brolly_atproto::profile::Field::Description)
+            .unwrap();
+    let mut record = profile_of("Alice", &shortened);
+    record["avatar"] = avatar();
+    put_profile(&h, &cookie, record).await;
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), [full]);
+}
+
+#[tokio::test]
+async fn an_avatar_only_rewrite_with_the_records_old_bio_keeps_a_newer_brolly_edit() {
+    // †, P3 step 2a: the Brolly edit is pending; the app writes back what it read.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Alice", "Old bio")).await;
+    set_webid(&h, user_id, "Alice", "Newer bio");
+    let mut record = profile_of("Alice", "Old bio");
+    record["avatar"] = avatar();
+    put_profile(&h, &cookie, record).await;
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Newer bio"]);
+}
+
+#[tokio::test]
+async fn a_blank_description_clears_the_bio() {
+    // †, P3 step 3.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Alice", "Bio")).await;
+    put_profile(&h, &cookie, profile_of("Alice", "")).await;
+    assert!(webid_values(&h, user_id, VCARD_NOTE).is_empty());
+    assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Alice"]);
+}
+
+#[tokio::test]
+async fn deleting_the_profile_record_leaves_the_webid_alone() {
+    // †, Decision C: the WebID is the truth.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Alice", "Bio")).await;
+    let deleted = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"collection": PROFILE_NSID, "rkey": "self"}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Alice"]);
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Bio"]);
+}
+
+#[tokio::test]
+async fn with_the_switch_off_a_profile_write_still_inserts() {
+    // P7: today's behaviour, exactly.
+    let h = harness_without_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Alice", "First")).await;
+    put_profile(&h, &cookie, profile_of("Alicia", "Second")).await;
+    assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Alice", "Alicia"]);
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["First", "Second"]);
+}

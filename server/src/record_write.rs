@@ -40,6 +40,7 @@ use brolly_atproto::firehose::{Action, NewCommit, NewOp};
 use brolly_atproto::head::{self, Current, PodHead};
 use brolly_atproto::ingest::{self, IngestError};
 use brolly_atproto::keys::SigningKey;
+use brolly_atproto::profile;
 use brolly_atproto::relocate::{self, RelocateError};
 use brolly_atproto::repo::{self, Applied, Change, PlannedWrite, RepoError};
 use brolly_atproto::tid::Tid;
@@ -312,6 +313,7 @@ async fn attempts(
         seam::run(user.id).await;
         // 6. One pod write.
         let plan = PodPlan {
+            profile_sync: state.profile_sync,
             expected: base.pod_head.clone(),
             catch_up,
             ops,
@@ -601,10 +603,6 @@ async fn signing_key(state: &AppState, user: &User) -> Result<SigningKey, Refuse
         .map_err(|e| Refused::Internal(format!("the signing key is unreadable: {e}")))
 }
 
-/// The one record whose owner-authored writes also assert onto the WebID
-/// (H7, Decision K).
-const PROFILE_SELF: &str = "app.bsky.actor.profile/self";
-
 /// One resource change inside step 6, named by its repo path.
 enum PodOp {
     /// Put the record JSON as `collection/rkey`'s resource. `canonical` also
@@ -631,7 +629,7 @@ fn own_ops(applied: &Applied, author: Author) -> Result<Vec<PodOp>, Refused> {
             (_, Some(record)) => Ok(PodOp::Put {
                 path: op.path.clone(),
                 value: data_model::to_json(record),
-                canonical: author == Author::Owner && op.path == PROFILE_SELF,
+                canonical: author == Author::Owner && op.path == profile::SELF_PATH,
             }),
             (_, None) => Err(Refused::Internal(format!(
                 "{}: a create or update landed without its record",
@@ -663,6 +661,9 @@ impl Places {
 
 /// Everything step 6 writes.
 struct PodPlan {
+    /// One profile's switch (part e, P3): the owner's profile/self lands
+    /// through `ingest::ingest_profile` instead of `ingest::ingest`.
+    profile_sync: bool,
     /// The pod head graph exactly as step 3 read it.
     expected: HeadSeen,
     /// Written first, as resync would write it (H10).
@@ -727,7 +728,11 @@ fn land_in_pod(pod: &Pod, places: &Places, plan: &PodPlan) -> Result<PodOutcome,
             aborted = Some(Abort::CatchUp(e));
             return Err(StoreError::Invalid(reason));
         }
-        if let Err(e) = plan.ops.iter().try_for_each(|op| apply_op(w, places, op)) {
+        if let Err(e) = plan
+            .ops
+            .iter()
+            .try_for_each(|op| apply_op(w, places, op, plan.profile_sync))
+        {
             let reason = e.to_string();
             aborted = Some(Abort::Refused(e));
             return Err(StoreError::Invalid(reason));
@@ -783,9 +788,16 @@ fn catch_up_refused(e: IngestError) -> Refused {
     }
 }
 
-/// One record resource. `write_resource` and `ingest` create a new
-/// collection's `.acl`, and `/~/at/.acl` when `/~/at/` has none (H0).
-fn apply_op(w: &mut PodWrite<'_>, places: &Places, op: &PodOp) -> Result<(), IngestError> {
+/// One record resource. `write_resource`, `ingest` and `ingest_profile`
+/// create a new collection's `.acl`, and `/~/at/.acl` when `/~/at/` has
+/// none (H0). With one profile on, the owner's profile/self replaces the
+/// WebID's name and bio (part e, P3).
+fn apply_op(
+    w: &mut PodWrite<'_>,
+    places: &Places,
+    op: &PodOp,
+    profile_sync: bool,
+) -> Result<(), IngestError> {
     let path = match op {
         PodOp::Put { path, .. } | PodOp::Remove { path } => path,
     };
@@ -794,6 +806,13 @@ fn apply_op(w: &mut PodWrite<'_>, places: &Places, op: &PodOp) -> Result<(), Ing
         .ok_or_else(|| IngestError::NotARecordResource(path.clone()))?;
     let resource = ingest::resource_iri(&places.root, collection, rkey);
     match op {
+        PodOp::Put {
+            value,
+            canonical: true,
+            ..
+        } if profile_sync => {
+            ingest::ingest_profile(w, value, &resource, &places.webid, &places.profile)?;
+        }
         PodOp::Put {
             value,
             canonical: true,
@@ -858,7 +877,7 @@ fn catch_up_in(
         {
             continue;
         }
-        apply_op(w, places, op)?;
+        apply_op(w, places, op, false)?;
     }
     Ok(())
 }
@@ -1094,6 +1113,7 @@ mod tests {
         // guard that disagree reach here, and the whole pod write aborts.
         let (_dir, _stores, pod, places) = alices_pod();
         let plan = PodPlan {
+            profile_sync: false,
             expected: (None, false),
             catch_up: CatchUp::default(),
             ops: vec![
@@ -1181,6 +1201,7 @@ mod tests {
         pod.write(|w| head::write(w, "bafyreimoved", &rev()))
             .unwrap();
         let plan = PodPlan {
+            profile_sync: false,
             expected: (None, false),
             catch_up: CatchUp::default(),
             ops: vec![a_put("com.example.thing/fine")],
@@ -1231,6 +1252,7 @@ mod tests {
             "com.example.thing/old.acl",
         ];
         let plan = PodPlan {
+            profile_sync: false,
             expected: (None, false),
             catch_up: CatchUp {
                 ops: vec![
@@ -1289,6 +1311,7 @@ mod tests {
         })
         .unwrap();
         let plan = PodPlan {
+            profile_sync: false,
             expected: (None, false),
             catch_up: CatchUp {
                 ops: vec![a_put("com.example.thing/caught-up")],
@@ -1337,6 +1360,7 @@ mod tests {
         })
         .unwrap();
         let plan = PodPlan {
+            profile_sync: false,
             expected: (None, false),
             catch_up: CatchUp {
                 ops: vec![a_put("com.example.thing/kept")],
@@ -1374,6 +1398,7 @@ mod tests {
         .unwrap();
         let version = pod.read(|r| r.meta(&same)).unwrap().unwrap().version;
         let plan = PodPlan {
+            profile_sync: false,
             expected: (None, false),
             catch_up: CatchUp {
                 ops: vec![a_put("com.example.thing/same")],
@@ -1398,6 +1423,7 @@ mod tests {
     fn a_catch_up_whose_record_has_no_type_is_unreadable_not_the_requests_400() {
         let (_dir, _stores, pod, places) = alices_pod();
         let plan = PodPlan {
+            profile_sync: false,
             expected: (None, false),
             catch_up: CatchUp {
                 ops: vec![PodOp::Put {

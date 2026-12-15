@@ -1823,7 +1823,14 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> bool 
                 }
                 (_, Some(committed)) => {
                     let record = brolly_atproto::data_model::to_json(committed);
-                    ingest::ingest(w, &record, &resource, &webid, &document)?;
+                    // One profile (part e, P3): with the switch on, the
+                    // owner's profile/self replaces the WebID's name and bio
+                    // rather than adding beside them.
+                    if state.profile_sync && op.path == brolly_atproto::profile::SELF_PATH {
+                        ingest::ingest_profile(w, &record, &resource, &webid, &document)?;
+                    } else {
+                        ingest::ingest(w, &record, &resource, &webid, &document)?;
+                    }
                 }
                 // Unreachable through the `PlannedWrite` constructors; refused
                 // rather than skipped, so the head never claims it.
