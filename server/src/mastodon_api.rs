@@ -1463,11 +1463,22 @@ pub async fn update_credentials(
     let id = webid::webid(&user.username, &state.base_domain);
     let document = webid::profile_document(&user.username, &state.base_domain);
 
+    // One profile (stage 4c, part e, P2): a pending row before the pod
+    // write. A flag-only call changes nothing Bluesky shows and publishes
+    // nothing.
+    let ensured = match crate::profile_sync::before_edit(&state, &user).await {
+        Ok(ensured) => ensured,
+        Err(e) => {
+            tracing::error!(error = %e, user = %user.id, "a profile edit's pending row could not be made; the edit is refused");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
+        }
+    };
     let written = pod.write(|w| {
         // Merge onto what is stored, so an absent field is untouched rather
         // than reset. The predecessor's version of this is where `locked` went
         // to die. Read in the same write, so nothing lands in between.
-        let mut profile = brolly_solid::profile::read(&*w, &id, &document);
+        let before = brolly_solid::profile::read(&*w, &id, &document);
+        let mut profile = before.clone();
         if let Some(name) = update.display_name {
             profile.display_name = name;
         }
@@ -1483,12 +1494,18 @@ pub async fn update_credentials(
         if let Some(discoverable) = update.discoverable {
             profile.discoverable = discoverable;
         }
-        brolly_solid::profile::write(w, &id, &document, &profile)
+        brolly_solid::profile::write(w, &id, &document, &profile)?;
+        Ok((before, brolly_solid::profile::read(&*w, &id, &document)))
     });
-    if let Err(e) = written {
-        tracing::error!(error = %e, "profile update failed");
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
-    }
+    let (before, after) = match written {
+        Ok(read) => read,
+        Err(e) => {
+            crate::profile_sync::abandon(&state, &user, ensured).await;
+            tracing::error!(error = %e, "profile update failed");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
+        }
+    };
+    crate::profile_sync::after_edit(&state, &user, ensured, &before, &after).await;
 
     let author = author_for(&state, &user).await;
     Json(translate::account(&author, &state.base_domain)).into_response()

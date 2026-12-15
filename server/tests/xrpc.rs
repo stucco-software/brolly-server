@@ -12639,3 +12639,77 @@ async fn with_the_switch_off_a_dashboard_save_publishes_nothing() {
     assert!(commits(&h.db.pool).await.is_empty());
     assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Off"]);
 }
+
+/// A Mastodon client's token for `user_id`.
+async fn mastodon_token(h: &Harness, user_id: uuid::Uuid) -> String {
+    let app = brolly_mastodon::oauth::register_app(
+        &h.db.pool,
+        "Phanpy",
+        &["https://app.example/cb".into()],
+        "read write follow",
+        None,
+    )
+    .await
+    .unwrap();
+    brolly_mastodon::oauth::issue_token(
+        &h.db.pool,
+        &app.app.client_id,
+        user_id,
+        "read write follow",
+    )
+    .await
+    .unwrap()
+}
+
+async fn update_credentials(h: &Harness, token: &str, form: &str) -> Reply {
+    let r = send(
+        h,
+        Request::builder()
+            .method("PATCH")
+            .uri("/api/v1/accounts/update_credentials")
+            .header(header::HOST, BASE)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r
+}
+
+#[tokio::test]
+async fn update_credentials_reaches_bluesky() {
+    // †, P2's callers.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, a_bluesky_profile()).await;
+    let token = mastodon_token(&h, user_id).await;
+    update_credentials(&h, &token, "display_name=Alice&note=From+Phanpy").await;
+    until_published(&h, user_id).await;
+    assert_published(&h, user_id, "Alice", "From Phanpy").await;
+}
+
+#[tokio::test]
+async fn a_flag_only_update_credentials_publishes_nothing_and_leaves_a_heal_row() {
+    // †, P2 and Marks.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, a_bluesky_profile()).await;
+    let token = mastodon_token(&h, user_id).await;
+    let before = commits(&h.db.pool).await.len();
+
+    update_credentials(&h, &token, "locked=true").await;
+    assert_eq!(pending_row(&h, user_id).await, None, "its own row went");
+
+    a_heal_row(&h, user_id).await;
+    let heal = pending_row(&h, user_id).await;
+    update_credentials(&h, &token, "bot=true").await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        pending_row(&h, user_id).await,
+        heal,
+        "the heal row stays as it was"
+    );
+    assert_eq!(commits(&h.db.pool).await.len(), before, "nothing published");
+}
