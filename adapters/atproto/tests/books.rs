@@ -688,3 +688,14 @@ async fn a_deleted_members_mark_goes_with_them() {
         .unwrap();
     assert!(books::dirty(&pool, 10).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn is_dirty_says_whether_a_member_is_marked() {
+    let (_db, pool) = fresh().await;
+    let (user, _) = a_repo(&pool).await;
+    assert!(!books::is_dirty(&pool, user).await.unwrap());
+    books::mark_dirty(&pool, user).await.unwrap();
+    assert!(books::is_dirty(&pool, user).await.unwrap());
+    books::clear_dirty(&pool, user).await.unwrap();
+    assert!(!books::is_dirty(&pool, user).await.unwrap());
+}

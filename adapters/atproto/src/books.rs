@@ -216,6 +216,17 @@ pub async fn dirty(pool: &PgPool, limit: u32) -> Result<Vec<Uuid>, DbError> {
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// Whether `user_id` has a dirty row: a member whose pod may be missing a
+/// commit (one-profile spec, P2: a publish defers for them).
+pub async fn is_dirty(pool: &PgPool, user_id: Uuid) -> Result<bool, DbError> {
+    let (dirty,): (bool,) =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM atproto_dirty_repos WHERE user_id = $1)")
+            .bind(user_id)
+            .fetch_one(pool)
+            .await?;
+    Ok(dirty)
+}
+
 /// Announce a commit inside the caller's transaction (H4 steps 1–3).
 ///
 /// Reads the mirror row `FOR UPDATE`; if `announced_rev` equals the commit's

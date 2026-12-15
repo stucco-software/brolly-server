@@ -23,6 +23,7 @@ pub mod oauth;
 pub mod plc;
 pub mod preferences;
 pub mod profile;
+pub mod profile_pending;
 pub mod record;
 pub mod relocate;
 pub mod repo;
