@@ -208,7 +208,7 @@ pub async fn put_document(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let (_user, pod, id) = match member(&state, &headers).await {
+    let (user, pod, id) = match member(&state, &headers).await {
         Ok(member) => member,
         Err(response) => return response,
     };
@@ -230,13 +230,28 @@ pub async fn put_document(
         return refusal;
     }
 
+    // One profile (stage 4c, part e, P2): a pending row before the write;
+    // `graph::put` answers the profile before and after, read inside it.
+    let ensured = match crate::profile_sync::before_edit(&state, &user).await {
+        Ok(ensured) => ensured,
+        Err(e) => {
+            tracing::error!(error = %e, user = %user.id, "a profile edit's pending row could not be made; the edit is refused");
+            return server_error();
+        }
+    };
     match graph::put(&pod, &id.webid, &id.document, &body, content_type) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok((before, after)) => {
+            crate::profile_sync::after_edit(&state, &user, ensured, &before, &after).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         // The same table the pod's writes answer from. Only a syntax refusal
         // (`415`), `NotRdf` (`415`) and a store failure (`500`) can arise here;
         // the rest of the table is the write path's, and this is its
         // [`graph::put`] call.
-        Err(e) => crate::pod::ldp_error(e, caller.authenticated, &apex),
+        Err(e) => {
+            crate::profile_sync::abandon(&state, &user, ensured).await;
+            crate::pod::ldp_error(e, caller.authenticated, &apex)
+        }
     }
 }
 
@@ -256,7 +271,7 @@ pub async fn patch_document(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let (_user, pod, id) = match member(&state, &headers).await {
+    let (user, pod, id) = match member(&state, &headers).await {
         Ok(member) => member,
         Err(response) => return response,
     };
@@ -277,9 +292,23 @@ pub async fn patch_document(
         return refusal;
     }
 
+    // One profile (stage 4c, part e, P2), as `put_document`.
+    let ensured = match crate::profile_sync::before_edit(&state, &user).await {
+        Ok(ensured) => ensured,
+        Err(e) => {
+            tracing::error!(error = %e, user = %user.id, "a profile edit's pending row could not be made; the edit is refused");
+            return server_error();
+        }
+    };
     match graph::patch(&pod, &id.webid, &id.document, body) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => crate::pod::patch_error(e, caller.authenticated, &apex),
+        Ok((before, after)) => {
+            crate::profile_sync::after_edit(&state, &user, ensured, &before, &after).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => {
+            crate::profile_sync::abandon(&state, &user, ensured).await;
+            crate::pod::patch_error(e, caller.authenticated, &apex)
+        }
     }
 }
 

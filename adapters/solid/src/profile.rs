@@ -426,13 +426,17 @@ fn unreserved(quads: Vec<Quad>, webid: &str, document: &str) -> Vec<Quad> {
 /// The reserved positions — H1's five, H2's three settings links and BR4's
 /// account link — are dropped on the way in; the graph holds the member's
 /// triples and nothing the projection derives.
+///
+/// Answers the profile before and after, read in the same write, for one
+/// profile's comparison (stage 4c, part e, P2): read outside it, the pair
+/// could straddle another writer.
 pub fn put(
     pod: &Pod,
     webid: &str,
     document: &str,
     body: &[u8],
     content_type: &str,
-) -> Result<(), LdpError> {
+) -> Result<(Profile, Profile), LdpError> {
     // The same refusals a pod `PUT` makes before it takes the lock, in the
     // same order (`Target::prepare`): RDF/XML is served and never parsed
     // (ADR 0007), and this resource takes RDF only.
@@ -447,8 +451,9 @@ pub fn put(
     // graph — the same family `write` above uses — rather than as a recorded
     // resource with metadata and containment.
     ldp::in_write(pod, move |w| {
+        let before = read(&*w, webid, document);
         w.replace_graph(document, &kept)?;
-        Ok(())
+        Ok((before, read(&*w, webid, document)))
     })
 }
 
@@ -462,17 +467,20 @@ pub fn put(
 /// authorized Write; it is part of the same path, and the parse that produces
 /// it is what refuses a malformed patch or a SPARQL Update in a form a `PATCH`
 /// may not take, exactly as on the pod surface.
+///
+/// Answers the profile before and after, as [`put`] does.
 pub fn patch(
     pod: &Pod,
     webid: &str,
     document: &str,
     body: PatchBody<'_>,
-) -> Result<(), PatchError> {
+) -> Result<(Profile, Profile), PatchError> {
     ldp::in_write(pod, |w| {
+        let before = read(&*w, webid, document);
         let prepared = patch::prepare(body, document)?;
         let patched = prepared.solve(w, document)?;
         let kept = unreserved(patched, webid, document);
         w.replace_graph(document, &kept)?;
-        Ok(())
+        Ok((before, read(&*w, webid, document)))
     })
 }

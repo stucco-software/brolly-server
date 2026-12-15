@@ -12713,3 +12713,97 @@ async fn a_flag_only_update_credentials_publishes_nothing_and_leaves_a_heal_row(
     );
     assert_eq!(commits(&h.db.pool).await.len(), before, "nothing published");
 }
+
+#[tokio::test]
+async fn a_solid_put_of_the_profile_reaches_bluesky() {
+    // †, P2's callers.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, a_bluesky_profile()).await;
+    let body = "@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+@prefix vcard: <http://www.w3.org/2006/vcard/ns#> .
+<#me> foaf:name \"Alice\" ; vcard:note \"From a Solid app\" .";
+    let r = pod_request(
+        &h,
+        "PUT",
+        "/profile",
+        Some(&cookie),
+        &[],
+        Some(("text/turtle", body)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    until_published(&h, user_id).await;
+    assert_published(&h, user_id, "Alice", "From a Solid app").await;
+}
+
+#[tokio::test]
+async fn a_solid_patch_of_the_profile_reaches_bluesky() {
+    // †, P2's callers.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, a_bluesky_profile()).await;
+    set_webid(&h, user_id, "Alice", "Bio");
+    // The set above is unpublished; publish it so the PATCH is the change.
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Written));
+    let patch = format!(
+        "@prefix solid: <http://www.w3.org/ns/solid/terms#> .
+@prefix vcard: <http://www.w3.org/2006/vcard/ns#> .
+_:p a solid:InsertDeletePatch ;
+  solid:deletes {{ <{ALICE_WEBID}> vcard:note \"Bio\" . }} ;
+  solid:inserts {{ <{ALICE_WEBID}> vcard:note \"Patched\" . }} ."
+    );
+    let r = pod_request(
+        &h,
+        "PATCH",
+        "/profile",
+        Some(&cookie),
+        &[],
+        Some(("text/n3", patch.as_str())),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    until_published(&h, user_id).await;
+    assert_published(&h, user_id, "Alice", "Patched").await;
+}
+
+#[tokio::test]
+async fn a_failed_solid_patch_abandons_only_its_own_row() {
+    // †, Marks: a pod write that fails gives up the row it made, and leaves
+    // one that was there as it was. Deleting an absent triple is the 409
+    // every patch answers (`pod_http.rs`, the profile patch test).
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let absent = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .
+_:p a solid:InsertDeletePatch ;
+  solid:deletes { <#me> <http://xmlns.com/foaf/0.1/nick> \"Never there\" . } .";
+    let r = pod_request(
+        &h,
+        "PATCH",
+        "/profile",
+        Some(&cookie),
+        &[],
+        Some(("text/n3", absent)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert_eq!(pending_row(&h, user_id).await, None, "its own row went");
+
+    a_heal_row(&h, user_id).await;
+    let heal = pending_row(&h, user_id).await;
+    let r = pod_request(
+        &h,
+        "PATCH",
+        "/profile",
+        Some(&cookie),
+        &[],
+        Some(("text/n3", absent)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert_eq!(
+        pending_row(&h, user_id).await,
+        heal,
+        "the heal row stays as it was"
+    );
+}
