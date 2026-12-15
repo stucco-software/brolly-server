@@ -308,6 +308,9 @@ struct ProfilePage<'a> {
     display_name: String,
     bio: String,
     saved: bool,
+    /// The save changed what Bluesky shows, and is on its way there
+    /// (stage 4c, part e).
+    bluesky: bool,
 }
 
 #[derive(Deserialize)]
@@ -320,6 +323,10 @@ pub struct ProfileForm {
 pub struct Saved {
     #[serde(default)]
     saved: bool,
+    /// The save changed what Bluesky shows, and is on its way there
+    /// (stage 4c, part e).
+    #[serde(default)]
+    bluesky: bool,
 }
 
 /// `GET /account/profile`
@@ -350,6 +357,7 @@ pub async fn profile_form(
         display_name: current.display_name,
         bio: current.bio,
         saved: query.saved,
+        bluesky: query.bluesky,
     })
 }
 
@@ -377,12 +385,23 @@ pub async fn profile_submit(
     let id = webid::webid(&session.user.username, &state.base_domain);
     let document = webid::profile_document(&session.user.username, &state.base_domain);
 
+    // One profile (stage 4c, part e, P2): a pending row before the pod
+    // write, so a publish racing this save can't lose it.
+    let ensured = match crate::profile_sync::before_edit(&state, &session.user).await {
+        Ok(ensured) => ensured,
+        Err(e) => {
+            tracing::error!(error = %e, user = %session.user.id, "a profile edit's pending row could not be made; the edit is refused");
+            return server_error();
+        }
+    };
+
     // Read before writing, in the same write, so this form edits only the two
     // fields it owns. `profile::write` replaces every predicate it manages, so
     // passing defaults for the flags would silently unlock a locked account
-    // from a page that never mentions locking.
+    // from a page that never mentions locking. What it reads back is what
+    // the save left, for the comparison.
     let written = pod.write(|w| {
-        let existing = profile::read(&*w, &id, &document);
+        let before = profile::read(&*w, &id, &document);
         profile::write(
             w,
             &id,
@@ -390,13 +409,25 @@ pub async fn profile_submit(
             &Profile {
                 display_name: form.display_name,
                 bio: form.bio,
-                ..existing
+                ..before.clone()
             },
-        )
+        )?;
+        Ok((before, profile::read(&*w, &id, &document)))
     });
     match written {
-        Ok(()) => Redirect::to("/account/profile?saved=true").into_response(),
+        Ok((before, after)) => {
+            let bluesky =
+                crate::profile_sync::after_edit(&state, &session.user, ensured, &before, &after)
+                    .await;
+            Redirect::to(if bluesky {
+                "/account/profile?saved=true&bluesky=true"
+            } else {
+                "/account/profile?saved=true"
+            })
+            .into_response()
+        }
         Err(e) => {
+            crate::profile_sync::abandon(&state, &session.user, ensured).await;
             tracing::error!(error = %e, "profile write failed");
             server_error()
         }

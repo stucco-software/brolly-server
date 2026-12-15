@@ -15,9 +15,10 @@ use brolly_atproto::profile::{self as bsky, Field, Projected};
 use brolly_atproto::profile_pending;
 use brolly_atproto::record::Validate;
 use brolly_atproto::repo::{PlannedWrite, RecordSwap, RepoError};
-use brolly_identity::db::User;
+use brolly_identity::db::{DbError, User};
 use brolly_solid::profile::Profile;
 use serde_json::{Map, Value};
+use time::OffsetDateTime;
 
 use crate::AppState;
 use crate::xrpc::{self, Built, BuiltError, Current, Seen};
@@ -76,6 +77,77 @@ pub async fn publish(state: &AppState, user: &User) -> Result<Published, SyncErr
             mark_again(state, user).await;
             Err(SyncError::Failed(why))
         }
+    }
+}
+
+/// What a caller found before its pod write (P2's callers, step 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ensured {
+    /// One profile is off: nothing was touched, and nothing will be.
+    Off,
+    /// This caller's insert made the row, at this `marked_at`.
+    Created(OffsetDateTime),
+    /// A row was there already: a heal row, an earlier failed publish, or
+    /// another edit in flight. It is left for its owner or the pass.
+    Existing,
+}
+
+/// Before a pod write that may change the WebID's name or bio: make sure a
+/// pending row exists. An error refuses the edit with a 500 before anything
+/// is written, as a failed dirty mark does.
+pub async fn before_edit(state: &AppState, user: &User) -> Result<Ensured, DbError> {
+    if !state.profile_sync {
+        return Ok(Ensured::Off);
+    }
+    Ok(match profile_pending::ensure(&state.pool, user.id).await? {
+        Some(at) => Ensured::Created(at),
+        None => Ensured::Existing,
+    })
+}
+
+/// Whether an edit changed what Bluesky shows of the WebID.
+pub fn changed(before: &Profile, after: &Profile) -> bool {
+    before.display_name != after.display_name || before.bio != after.bio
+}
+
+/// After the pod write stands (P2's callers, step 3). A change marks the
+/// member again and starts `publish` in a detached task, so a client
+/// disconnecting can't cancel it; `true` then. No change gives up the row
+/// only if this caller made it. A failed mark is logged: the edit then
+/// reaches Bluesky only if its own publish succeeds.
+pub async fn after_edit(
+    state: &AppState,
+    user: &User,
+    ensured: Ensured,
+    before: &Profile,
+    after: &Profile,
+) -> bool {
+    if ensured == Ensured::Off {
+        return false;
+    }
+    if !changed(before, after) {
+        abandon(state, user, ensured).await;
+        return false;
+    }
+    if let Err(e) = profile_pending::mark(&state.pool, user.id).await {
+        tracing::error!(error = %e, user = %user.id, username = %user.username, "marking a profile edit pending failed; it reaches Bluesky only if its own publish succeeds");
+    }
+    let (state, user) = (state.clone(), user.clone());
+    tokio::spawn(async move {
+        if let Err(e) = publish(&state, &user).await {
+            tracing::warn!(error = ?e, user = %user.id, username = %user.username, "publishing a profile edit to Bluesky failed; the recovery pass retries it");
+        }
+    });
+    true
+}
+
+/// An edit that changed nothing, or whose pod write failed: delete the row
+/// only if this caller made it, and only as it made it.
+pub async fn abandon(state: &AppState, user: &User, ensured: Ensured) {
+    if let Ensured::Created(at) = ensured
+        && let Err(e) = profile_pending::clear_seen(&state.pool, user.id, at).await
+    {
+        tracing::warn!(error = %e, user = %user.id, "an unchanged profile edit's pending row was not deleted; the pass publishes nothing and clears it");
     }
 }
 

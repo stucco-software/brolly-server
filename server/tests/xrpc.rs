@@ -12441,3 +12441,201 @@ async fn the_sequence_never_defers_itself_after_a_head_moved_retry() {
         "Alice"
     );
 }
+
+// --- one profile: the callers (part e, P2) ------------------------------------------
+
+/// The dashboard's profile form, posted as alice's browser posts it.
+fn dashboard_request(cookie: &str, name: &str, bio: &str) -> Request<Body> {
+    let form = form_urlencoded::Serializer::new(String::new())
+        .append_pair("display_name", name)
+        .append_pair("bio", bio)
+        .finish();
+    Request::builder()
+        .method("POST")
+        .uri("/account/profile")
+        .header(header::HOST, BASE)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(form))
+        .unwrap()
+}
+
+async fn dashboard_save(h: &Harness, cookie: &str, name: &str, bio: &str) -> Reply {
+    let r = send(h, dashboard_request(cookie, name, bio)).await;
+    assert!(r.status.is_redirection(), "{}: {}", r.status, r.text());
+    r
+}
+
+/// Wait for the detached publish: the pending row goes when it lands.
+async fn until_published(h: &Harness, user_id: uuid::Uuid) {
+    for _ in 0..600 {
+        if pending_row(h, user_id).await.is_none() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("no publish cleared the pending row within fifteen seconds");
+}
+
+/// The record says `name` and `bio` over `a_bluesky_profile`'s other
+/// fields, the last commit wrote it, and the WebID says exactly what the
+/// writer left.
+async fn assert_published(h: &Harness, user_id: uuid::Uuid, name: &str, bio: &str) {
+    let mut expected = a_bluesky_profile();
+    expected["displayName"] = json!(name);
+    expected["description"] = json!(bio);
+    assert_eq!(record_value(h, PROFILE_NSID, "self").await, expected);
+    let last = commits(&h.db.pool).await.pop().unwrap();
+    assert_eq!(last.ops.len(), 1);
+    assert_eq!(last.ops[0].path, brolly_atproto::profile::SELF_PATH);
+    assert_eq!(webid_values(h, user_id, FOAF_NAME), [name]);
+    assert_eq!(webid_values(h, user_id, VCARD_NOTE), [bio]);
+}
+
+#[tokio::test]
+async fn a_dashboard_save_reaches_bluesky() {
+    // †, P2's callers.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, a_bluesky_profile()).await;
+    let saved = dashboard_save(&h, &cookie, "Alice", "Dashboard bio").await;
+    assert_eq!(
+        saved.header("location"),
+        Some("/account/profile?saved=true&bluesky=true")
+    );
+    until_published(&h, user_id).await;
+    assert_published(&h, user_id, "Alice", "Dashboard bio").await;
+
+    let page = send(
+        &h,
+        Request::builder()
+            .uri("/account/profile?saved=true&bluesky=true")
+            .header(header::HOST, BASE)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        page.text()
+            .contains("Saved. Bluesky will catch up within a minute."),
+        "{}",
+        page.text()
+    );
+}
+
+#[tokio::test]
+async fn a_save_that_lands_during_a_publish_ends_up_on_bluesky() {
+    // †, "The race": the save lands between the publish's read and its
+    // commit. The publish commits the old value; its clear misses the
+    // save's mark; the save's own publish then commits the save.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, a_bluesky_profile()).await;
+    set_webid(&h, user_id, "Alice", "Before the race");
+    brolly_atproto::profile_pending::mark(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    let (router, racing) = (h.router.clone(), cookie.clone());
+    during_the_next_publish(&h, user_id, move || {
+        let (router, cookie) = (router.clone(), racing.clone());
+        async move {
+            let r = router
+                .oneshot(dashboard_request(&cookie, "Alice", "Saved mid-publish"))
+                .await
+                .unwrap();
+            assert!(r.status().is_redirection());
+        }
+    });
+
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Written));
+    until_published(&h, user_id).await;
+
+    assert_published(&h, user_id, "Alice", "Saved mid-publish").await;
+}
+
+#[tokio::test]
+async fn a_member_with_no_repo_still_saves_their_profile() {
+    // †, P2: unaffected; the publish answers NoRepo and the row goes.
+    let h = harness_with_profile_sync().await;
+    let user = db::create_user(&h.db.pool, "nora", None, "correct-horse-battery", "member")
+        .await
+        .unwrap();
+    brolly_server::provision::pod(&h.stores.pod(user.id).unwrap(), "nora", BASE).unwrap();
+    let session = db::create_session(&h.db.pool, user.id, time::Duration::hours(1), None)
+        .await
+        .unwrap();
+    dashboard_save(
+        &h,
+        &format!("{SESSION_COOKIE}={session}"),
+        "Nora",
+        "No repo yet",
+    )
+    .await;
+    until_published(&h, user.id).await;
+    let saved = brolly_solid::profile::read(
+        &h.stores.pod(user.id).unwrap().read_store(),
+        &brolly_identity::webid::webid("nora", BASE),
+        &brolly_identity::webid::profile_document("nora", BASE),
+    );
+    assert_eq!(
+        (saved.display_name.as_str(), saved.bio.as_str()),
+        ("Nora", "No repo yet")
+    );
+    assert!(
+        commits(&h.db.pool).await.is_empty(),
+        "no commit for a member with no repo"
+    );
+}
+
+#[tokio::test]
+async fn a_dashboard_save_at_quota_still_reaches_bluesky() {
+    // †, P2: no quota check on the projected write.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, a_bluesky_profile()).await;
+    // Through the admin call, which also sets `quota_set_at` (the
+    // `users_quota_set_at_with_quota` CHECK), as the quota test does.
+    db::set_quota(&h.db.pool, user_id, Some(1), None)
+        .await
+        .unwrap();
+    dashboard_save(&h, &cookie, "Alice", "At quota").await;
+    until_published(&h, user_id).await;
+    assert_published(&h, user_id, "Alice", "At quota").await;
+}
+
+#[tokio::test]
+async fn a_save_that_changes_nothing_deletes_only_the_row_it_made() {
+    // †, Marks: a row it created goes; one that was there stays, as it was.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    set_webid(&h, user_id, "Alice", "Bio");
+    let saved = dashboard_save(&h, &cookie, "Alice", "Bio").await;
+    assert_eq!(
+        saved.header("location"),
+        Some("/account/profile?saved=true")
+    );
+    assert_eq!(pending_row(&h, user_id).await, None);
+
+    a_heal_row(&h, user_id).await;
+    let before = pending_row(&h, user_id).await;
+    dashboard_save(&h, &cookie, "Alice", "Bio").await;
+    assert_eq!(pending_row(&h, user_id).await, before);
+    assert!(commits(&h.db.pool).await.is_empty(), "nothing published");
+}
+
+#[tokio::test]
+async fn with_the_switch_off_a_dashboard_save_publishes_nothing() {
+    // P7: today's behaviour, exactly; the table isn't touched.
+    let h = harness_without_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    let saved = dashboard_save(&h, &cookie, "Alice", "Off").await;
+    assert_eq!(
+        saved.header("location"),
+        Some("/account/profile?saved=true")
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(pending_row(&h, user_id).await, None);
+    assert!(commits(&h.db.pool).await.is_empty());
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Off"]);
+}

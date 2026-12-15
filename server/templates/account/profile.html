@@ -10,7 +10,7 @@
     <h1>Profile</h1>
     {% include "account/_tabs.html" %}
     <section class="dashboard-card">
-      {% if saved %}<p class="notice" role="status">Profile saved.</p>{% endif %}
+      {% if bluesky %}<p class="notice" role="status">Saved. Bluesky will catch up within a minute.</p>{% else if saved %}<p class="notice" role="status">Profile saved.</p>{% endif %}
 
       <p class="lede">
         This is stored in your pod and asserted onto
