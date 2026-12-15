@@ -820,7 +820,10 @@ pub(crate) async fn load_signing_key(
 ) -> Result<SigningKey, WriteError> {
     let stored = db::load_key(&state.pool, user.id, brolly_atproto::keys::ATPROTO_SIGNING)
         .await
-        .map_err(|e| WriteError::KeyStore(e.to_string()))?;
+        .map_err(|e| {
+            tracing::warn!(error = %e, user = %user.id, "the key store could not say whether there is a signing key");
+            WriteError::KeyStore(e.to_string())
+        })?;
     let Some((private, _)) = stored else {
         return Err(WriteError::NoKey);
     };
@@ -1542,11 +1545,10 @@ impl WriteError {
                 "InternalServerError",
                 "the stored repo root is unreadable",
             ),
-            WriteError::NoKey => not_found("this repository has no signing key"),
-            // Read here, not only through `Debug`, which dead-code analysis
-            // ignores.
-            WriteError::KeyStore(why) => {
-                tracing::warn!(%why, "the key store could not say whether there is a signing key");
+            // A key store that couldn't say is answered as no key, as it
+            // was before these were typed; `load_signing_key` logged it,
+            // naming the member.
+            WriteError::NoKey | WriteError::KeyStore(_) => {
                 not_found("this repository has no signing key")
             }
             WriteError::KeyUnreadable => xrpc_error(
@@ -1578,6 +1580,10 @@ impl WriteError {
     fn into_built(self) -> BuiltError {
         match self {
             WriteError::NoRepo | WriteError::NoKey => BuiltError::NoRepo,
+            // Transient (SPEC CONFLICT 4): a retry may find the key.
+            WriteError::KeyStore(why) => BuiltError::Failed(format!(
+                "the key store could not say whether there is a signing key: {why}"
+            )),
             WriteError::Refused(brolly_atproto::repo::RepoError::InvalidRecord(why)) => {
                 BuiltError::Invalid(why)
             }

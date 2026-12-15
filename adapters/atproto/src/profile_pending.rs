@@ -8,6 +8,10 @@
 //! - A publish **clears** it only if `marked_at` is what it read, under the
 //!   member lock, before it read the WebID ([`clear_seen`]); a caller's
 //!   publish never clears a heal row, the pass's does ([`clear_healed`]).
+//!
+//! `seen` must always be a `marked_at` read from this table ([`marked_at`],
+//! [`ensure`]), never `OffsetDateTime::now_utc()`: the clears compare it
+//! for exact equality with what the database wrote.
 
 use brolly_identity::db::DbError;
 use sqlx::PgPool;
@@ -105,10 +109,12 @@ pub async fn delete(pool: &PgPool, user_id: Uuid) -> Result<(), DbError> {
 /// Send the row to the back of the queue, so members that keep failing
 /// can't starve the rest (as `books::requeue` does).
 pub async fn requeue(pool: &PgPool, user_id: Uuid) -> Result<(), DbError> {
-    sqlx::query("UPDATE atproto_profile_pending SET marked_at = now() WHERE user_id = $1")
-        .bind(user_id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE atproto_profile_pending SET marked_at = clock_timestamp() WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

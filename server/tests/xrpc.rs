@@ -11973,6 +11973,29 @@ async fn a_bluesky_profile_write_replaces_name_and_bio() {
     assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Second"]);
 }
 
+/// A Bluesky profile write replaces the WebID's name and bio on the given
+/// write path: the sequence's step 6 or the old path's pod copy.
+async fn a_profile_write_replaces_on(one_write_path: bool) {
+    let h = harness_with_switches(one_write_path, true).await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, profile_of("Alice", "First")).await;
+    put_profile(&h, &cookie, profile_of("Alicia", "Second")).await;
+    assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Alicia"]);
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["Second"]);
+}
+
+#[tokio::test]
+async fn the_sequence_replaces_name_and_bio_whatever_the_run_names() {
+    // P3, pinned: step 6's `ingest_profile` arm.
+    a_profile_write_replaces_on(true).await;
+}
+
+#[tokio::test]
+async fn the_old_path_replaces_name_and_bio_whatever_the_run_names() {
+    // P3, pinned: the old path's pod copy.
+    a_profile_write_replaces_on(false).await;
+}
+
 #[tokio::test]
 async fn an_avatar_only_rewrite_with_the_shortened_bio_keeps_the_full_one() {
     // †, P3 step 2b (Decision B): a 400-character bio stays whole.
