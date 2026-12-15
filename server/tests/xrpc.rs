@@ -12122,3 +12122,322 @@ async fn admin_resync_never_touches_the_webid() {
     assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Alice"]);
     assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["From Brolly"]);
 }
+
+// --- one profile: the projected write (part e, P2) ----------------------------------
+
+use brolly_server::profile_sync::{Published, SyncError};
+
+async fn user_of(h: &Harness, user_id: uuid::Uuid) -> db::User {
+    db::find_by_id(&h.db.pool, user_id).await.unwrap().unwrap()
+}
+
+async fn publish(h: &Harness, user_id: uuid::Uuid) -> Result<Published, SyncError> {
+    brolly_server::profile_sync::publish(&h.state, &user_of(h, user_id).await).await
+}
+
+/// The pending row: its `marked_at`, as text so equality is exact, and `heal`.
+async fn pending_row(h: &Harness, user_id: uuid::Uuid) -> Option<(String, bool)> {
+    sqlx::query_as("SELECT marked_at::text, heal FROM atproto_profile_pending WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_optional(&h.db.pool)
+        .await
+        .unwrap()
+}
+
+/// A heal row, as the migration leaves one.
+async fn a_heal_row(h: &Harness, user_id: uuid::Uuid) {
+    sqlx::query("INSERT INTO atproto_profile_pending (user_id, heal) VALUES ($1, true)")
+        .bind(user_id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+}
+
+/// Run `hook` inside alice's next publish, after it read the WebID and
+/// built the record, before the commit lands: the sequence's
+/// `before_pod_write`, the old path's `after_build`.
+fn during_the_next_publish<F, Fut>(h: &Harness, user_id: uuid::Uuid, hook: F)
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    if h.state.one_write_path {
+        brolly_server::record_write::seam::before_pod_write(user_id, 1, hook);
+    } else {
+        brolly_server::record_write::seam::after_build(user_id, 1, hook);
+    }
+}
+
+/// Alice's profile record as she left it in a Bluesky app.
+fn a_bluesky_profile() -> serde_json::Value {
+    json!({
+        "$type": PROFILE_NSID,
+        "displayName": "From Bluesky",
+        "description": "Bluesky bio",
+        "pronouns": "she/her",
+        "avatar": avatar(),
+        "createdAt": CREATED_AT,
+    })
+}
+
+#[tokio::test]
+async fn publish_projects_the_webid_onto_the_record_and_keeps_its_other_fields() {
+    // †, P2: rewrites the record, keeps its other fields, is on the
+    // firehose, and never flows back into the WebID.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    put_profile(&h, &cookie, a_bluesky_profile()).await;
+    let full = "a long bio ".repeat(40).trim_end().to_string();
+    set_webid(&h, user_id, "Alice", &full);
+
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Written));
+
+    let record = record_value(&h, PROFILE_NSID, "self").await;
+    let mut expected = a_bluesky_profile();
+    expected["displayName"] = json!("Alice");
+    expected["description"] = json!(
+        brolly_atproto::profile::project_field(&full, brolly_atproto::profile::Field::Description)
+            .unwrap()
+    );
+    assert_eq!(record, expected);
+    let last = commits(&h.db.pool).await.pop().unwrap();
+    assert_eq!(last.ops.len(), 1);
+    assert_eq!(last.ops[0].path, brolly_atproto::profile::SELF_PATH);
+    assert_eq!(webid_values(&h, user_id, FOAF_NAME), ["Alice"]);
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), [full]);
+}
+
+#[tokio::test]
+async fn a_blank_member_with_no_record_publishes_nothing() {
+    // †, P2 step 4 amended (SPEC CONFLICT 12): no empty record, and the
+    // row is cleared as for any unchanged publish.
+    let h = harness_with_profile_sync().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    brolly_atproto::profile_pending::mark(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Unchanged));
+    assert!(commits(&h.db.pool).await.is_empty(), "no commit");
+    assert_eq!(pending_row(&h, user_id).await, None);
+}
+
+#[tokio::test]
+async fn a_second_publish_answers_unchanged() {
+    // †, "No loop".
+    let h = harness_with_profile_sync().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    set_webid(&h, user_id, "Alice", "Bio");
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Written));
+    let before = commits(&h.db.pool).await.len();
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Unchanged));
+    assert_eq!(commits(&h.db.pool).await.len(), before, "nothing committed");
+    assert!(!is_dirty(&h, user_id).await, "nothing marked");
+}
+
+#[tokio::test]
+async fn a_member_with_no_repo_answers_no_repo_and_their_row_goes() {
+    // †, P2 and P4.
+    let h = harness_with_profile_sync().await;
+    let user = db::create_user(&h.db.pool, "nora", None, "correct-horse-battery", "member")
+        .await
+        .unwrap();
+    brolly_server::provision::pod(&h.stores.pod(user.id).unwrap(), "nora", BASE).unwrap();
+    brolly_atproto::profile_pending::mark(&h.db.pool, user.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        brolly_server::profile_sync::publish(&h.state, &user).await,
+        Ok(Published::NoRepo)
+    );
+    assert_eq!(pending_row(&h, user.id).await, None);
+}
+
+#[tokio::test]
+async fn a_member_at_quota_is_still_published() {
+    // †, P2: the record copies what the pod already holds.
+    let h = harness_with_profile_sync().await;
+    let (user_id, cookie) = a_member(&h, "alice").await;
+    // Through the admin call, which also sets `quota_set_at` (the
+    // `users_quota_set_at_with_quota` CHECK), as the quota test does.
+    db::set_quota(&h.db.pool, user_id, Some(1), None)
+        .await
+        .unwrap();
+    let refused = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"collection": POST, "rkey": tid(1), "record": post("over quota")}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "at quota: {}",
+        refused.text()
+    );
+    set_webid(&h, user_id, "Alice", "Bio");
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Written));
+    assert_eq!(
+        record_value(&h, PROFILE_NSID, "self").await["displayName"],
+        "Alice"
+    );
+}
+
+#[tokio::test]
+async fn publish_defers_for_a_member_a_write_left_dirty_while_it_waited_for_the_lock() {
+    // †, P2 step 1: the dirty row is read under the lock.
+    let h = harness_with_profile_sync().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    set_webid(&h, user_id, "Alice", "Bio");
+    let held = h.state.member_locks.lock(user_id).await;
+    let (state, user) = (h.state.clone(), user_of(&h, user_id).await);
+    let publishing =
+        tokio::spawn(async move { brolly_server::profile_sync::publish(&state, &user).await });
+    // Let it reach the lock, then leave a dirty row as a write holding it would.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    brolly_atproto::books::mark_dirty(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    drop(held);
+    assert_eq!(publishing.await.unwrap(), Ok(Published::Deferred));
+    assert!(
+        pending_row(&h, user_id).await.is_some(),
+        "deferred: marked again"
+    );
+    assert!(commits(&h.db.pool).await.is_empty(), "nothing written");
+}
+
+#[tokio::test]
+async fn a_mark_made_during_a_publish_survives_its_clear() {
+    // †, P4: the clear matches only the mark the publish saw.
+    let h = harness_with_profile_sync().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    set_webid(&h, user_id, "Alice", "Bio");
+    brolly_atproto::profile_pending::mark(&h.db.pool, user_id)
+        .await
+        .unwrap();
+    let pool = h.db.pool.clone();
+    during_the_next_publish(&h, user_id, move || {
+        let pool = pool.clone();
+        async move {
+            brolly_atproto::profile_pending::mark(&pool, user_id)
+                .await
+                .unwrap();
+        }
+    });
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Written));
+    assert!(
+        pending_row(&h, user_id).await.is_some(),
+        "the later mark survives"
+    );
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Unchanged));
+    assert_eq!(
+        pending_row(&h, user_id).await,
+        None,
+        "and the next publish clears it"
+    );
+}
+
+#[tokio::test]
+async fn the_projected_write_never_reaches_the_webid() {
+    // †, P2 and Decision D: a WebID edit landing between the publish's build
+    // and its commit survives the publish's copy of the older value; were
+    // the copy re-read into the WebID (land_profile), "Before" would replace
+    // "After".
+    let h = harness_with_profile_sync().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    set_webid(&h, user_id, "Alice", "Before");
+    let stores = std::sync::Arc::clone(&h.stores);
+    during_the_next_publish(&h, user_id, move || {
+        let stores = std::sync::Arc::clone(&stores);
+        async move {
+            stores
+                .pod(user_id)
+                .unwrap()
+                .write(|w| {
+                    let existing = brolly_solid::profile::read(&*w, ALICE_WEBID, ALICE_PROFILE);
+                    brolly_solid::profile::write(
+                        w,
+                        ALICE_WEBID,
+                        ALICE_PROFILE,
+                        &brolly_solid::profile::Profile {
+                            bio: "After".into(),
+                            ..existing
+                        },
+                    )
+                })
+                .unwrap();
+        }
+    });
+
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Written));
+    assert_eq!(webid_values(&h, user_id, VCARD_NOTE), ["After"]);
+    assert_eq!(
+        record_value(&h, PROFILE_NSID, "self").await["description"],
+        "Before"
+    );
+
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Written));
+    assert_eq!(
+        record_value(&h, PROFILE_NSID, "self").await["description"],
+        "After"
+    );
+}
+
+#[tokio::test]
+async fn a_publish_that_does_not_succeed_marks_again() {
+    // †, P2: a failure never leaves an edit unrecorded.
+    let h = harness_with_profile_sync().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    set_webid(&h, user_id, "Alice", "Bio");
+    refuse_inserts_into(&h, "atproto_dirty_repos").await;
+    assert!(matches!(
+        publish(&h, user_id).await,
+        Err(SyncError::Failed(_))
+    ));
+    allow_inserts_into(&h, "atproto_dirty_repos").await;
+    assert!(
+        pending_row(&h, user_id).await.is_some(),
+        "marked, though no row was there"
+    );
+}
+
+#[tokio::test]
+async fn a_callers_publish_never_clears_a_heal_row() {
+    // †, P2: only the pass clears a heal row, after it has healed.
+    let h = harness_with_profile_sync().await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    a_heal_row(&h, user_id).await;
+    set_webid(&h, user_id, "Alice", "Bio");
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Written));
+    assert!(matches!(pending_row(&h, user_id).await, Some((_, true))));
+}
+
+#[tokio::test]
+async fn the_sequence_never_defers_itself_after_a_head_moved_retry() {
+    // P2 step 1 (sequence only, SPEC CONFLICT 7): the first attempt's own
+    // dirty mark must not defer the retry.
+    let h = harness_with_switches(true, true).await;
+    let (user_id, _) = a_member(&h, "alice").await;
+    set_webid(&h, user_id, "Alice", "Bio");
+    let (_, competitor) =
+        a_commit_nobody_landed(&h, user_id, vec![planned_post(&tid(2), "the competitor")]).await;
+    let moves = a_counter();
+    {
+        let (stores, moves) = (
+            std::sync::Arc::clone(&h.stores),
+            std::sync::Arc::clone(&moves),
+        );
+        brolly_server::record_write::seam::before_pod_write(user_id, 1, move || {
+            land_in_the_pod_only(&stores, user_id, &competitor);
+            moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async {}
+        });
+    }
+    assert_eq!(publish(&h, user_id).await, Ok(Published::Written));
+    assert_eq!(count(&moves), 1, "the head moved once");
+    assert_eq!(
+        record_value(&h, PROFILE_NSID, "self").await["displayName"],
+        "Alice"
+    );
+}

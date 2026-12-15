@@ -1526,6 +1526,9 @@ pub(crate) enum WriteError {
     Concurrent,
     /// The advance failed after the mark: the write may have landed.
     MayHaveLanded,
+    /// What a projected write reads could not be read: the pending row,
+    /// the WebID or the record (one profile, P2).
+    Unreadable(String),
 }
 
 impl WriteError {
@@ -1562,6 +1565,23 @@ impl WriteError {
                 "InternalServerError",
                 "the write did not finish and may have landed: check with getRecord before retrying",
             ),
+            WriteError::Unreadable(why) => {
+                tracing::error!(%why, "a projected write could not read what it builds from");
+                storage_unavailable()
+            }
+        }
+    }
+
+    /// What `commit_built` makes of a refusal: no repo and no key are one
+    /// outcome (P2); a record the gate refuses is permanent; the rest is
+    /// transient.
+    fn into_built(self) -> BuiltError {
+        match self {
+            WriteError::NoRepo | WriteError::NoKey => BuiltError::NoRepo,
+            WriteError::Refused(brolly_atproto::repo::RepoError::InvalidRecord(why)) => {
+                BuiltError::Invalid(why)
+            }
+            other => BuiltError::Failed(format!("{other:?}")),
         }
     }
 }
@@ -1605,9 +1625,9 @@ struct Landed {
 async fn perform_write(
     state: &AppState,
     user: &User,
-    writes: Vec<brolly_atproto::repo::PlannedWrite>,
+    source: &Source,
     head: HeadSwap,
-) -> Result<Landed, WriteError> {
+) -> Result<Performed, WriteError> {
     for attempt in 0..WRITE_ATTEMPTS {
         let handle = open_handle(state, user.clone(), HeadSource::Current).await?;
         if handle.pod_behind {
@@ -1626,10 +1646,34 @@ async fn perform_write(
         let Some(blocks) = handle.blocks() else {
             return Err(WriteError::Storage);
         };
-        let applied =
-            brolly_atproto::repo::apply(blocks, handle.root, &key, writes.clone(), &handle.rev)
-                .await
-                .map_err(WriteError::Refused)?;
+        let (writes, seen) = match source {
+            Source::Planned(writes) => (writes.clone(), None),
+            // One profile (P2 steps 2–4), on this attempt's head: a retry
+            // after a lost race rebuilds. A retry that builds `None` after an
+            // earlier attempt marked the member dirty answers `Unchanged` and
+            // leaves that row for the pass (practically unreachable under the
+            // lock: the race lost is the compare-and-set, and the winner
+            // would have to commit exactly the projection).
+            Source::Built(build) => {
+                let Some(reading_blocks) = handle.blocks() else {
+                    return Err(WriteError::Storage);
+                };
+                let reading = read_current(state, user, reading_blocks, handle.root)
+                    .await
+                    .map_err(WriteError::Unreadable)?;
+                match reading.build(*build).map_err(WriteError::Refused)? {
+                    None => return Ok(Performed::Unchanged(reading.seen)),
+                    Some(write) => {
+                        #[cfg(feature = "test-hooks")]
+                        crate::record_write::seam::run_after_build(user.id).await;
+                        (vec![write], reading.seen)
+                    }
+                }
+            }
+        };
+        let applied = brolly_atproto::repo::apply(blocks, handle.root, &key, writes, &handle.rev)
+            .await
+            .map_err(WriteError::Refused)?;
 
         // The books (stage 4c, H4): the member is marked dirty before the
         // commit, so a commit whose announcement or pod copy is then lost is
@@ -1654,11 +1698,14 @@ async fn perform_write(
         .await
         {
             Ok(_) => {
-                return Ok(Landed {
-                    applied,
-                    prev_cid: handle.root.to_string(),
-                    prev_rev: handle.rev.clone(),
-                });
+                return Ok(Performed::Landed(
+                    Box::new(Landed {
+                        applied,
+                        prev_cid: handle.root.to_string(),
+                        prev_rev: handle.rev.clone(),
+                    }),
+                    seen,
+                ));
             }
             Err(state::AdvanceError::Conflict) => {
                 if matches!(head, HeadSwap::Plain) && attempt + 1 < WRITE_ATTEMPTS {
@@ -1843,7 +1890,10 @@ async fn announce(state: &AppState, user: &User, landed: &Landed) -> bool {
 ///
 /// Answers whether the copy landed: the commit's records and the pod head
 /// together, which is all or nothing.
-async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> bool {
+///
+/// `projection`: a projected write's copy (one profile, part e, P2): its
+/// record is put without the canonical step, so it never reaches the WebID.
+async fn ingest_written(state: &AppState, user: &User, landed: &Landed, projection: bool) -> bool {
     let pod = match state.stores.pod(user.id) {
         Ok(pod) => pod,
         Err(e) => {
@@ -1888,8 +1938,11 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed) -> bool 
                     let record = brolly_atproto::data_model::to_json(committed);
                     // One profile (part e, P3): with the switch on, the
                     // owner's profile/self replaces the WebID's name and bio
-                    // rather than adding beside them.
-                    if state.profile_sync && op.path == brolly_atproto::profile::SELF_PATH {
+                    // rather than adding beside them. A projected write's
+                    // record is the WebID's own copy (P2, Decision D).
+                    if projection {
+                        ingest::write_resource(w, &record, &resource, &webid)?;
+                    } else if state.profile_sync && op.path == brolly_atproto::profile::SELF_PATH {
                         ingest::ingest_profile(w, &record, &resource, &webid, &document)?;
                     } else {
                         ingest::ingest(w, &record, &resource, &webid, &document)?;
@@ -1991,12 +2044,19 @@ async fn commit_write(
     let joined = crate::member_locks::finish_holding(serial, async move {
         // An unrelocated pod moves to /~/at/ first (stage 4c, H10).
         relocate_first(&state, &user).await?;
-        let landed = perform_write(&state, &user, writes, head)
-            .await
-            .map_err(WriteError::into_response)?;
+        let landed = match perform_write(&state, &user, &Source::Planned(writes), head).await {
+            Ok(Performed::Landed(landed, _)) => *landed,
+            // A planned write never builds "unchanged".
+            Ok(Performed::Unchanged(_)) => {
+                return Err(
+                    WriteError::Unreadable("a planned write built nothing".into()).into_response(),
+                );
+            }
+            Err(e) => return Err(e.into_response()),
+        };
         let _ = tell.send(landed.clone());
         let in_order = announce(&state, &user, &landed).await;
-        let copied = ingest_written(&state, &user, &landed).await;
+        let copied = ingest_written(&state, &user, &landed, false).await;
         // The old path announces before its pod copy, so its row comes off
         // only after both, in its own statement, and only when the
         // announcement was the commit's own #commit and the copy moved the
@@ -2053,6 +2113,182 @@ fn settle<T>(
         "InternalServerError",
         "the write did not finish and may have landed: check with getRecord before retrying",
     ))
+}
+
+// --- one profile's projected write (stage 4c, part e, P2) ------------------------
+
+/// What a projected write's builder is shown, under the member lock: the
+/// WebID's profile, and the current `profile/self` record and its CID at
+/// the commit's base.
+pub(crate) struct Current<'a> {
+    pub(crate) profile: &'a brolly_solid::profile::Profile,
+    pub(crate) record: Option<&'a Value>,
+    pub(crate) cid: Option<atrium_repo::Cid>,
+}
+
+/// Builds the write from what is current. `Ok(None)` is "unchanged"; an
+/// error is the lexicon gate refusing the record (SPEC CONFLICT 1).
+pub(crate) type Build =
+    fn(
+        Current<'_>,
+    ) -> Result<Option<brolly_atproto::repo::PlannedWrite>, brolly_atproto::repo::RepoError>;
+
+/// The pending row's `marked_at` as a projected write read it, before it
+/// read the WebID (P4). `None`: there was no row.
+pub(crate) type Seen = Option<time::OffsetDateTime>;
+
+/// How a projected write ended, when nothing refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Built {
+    Unchanged(Seen),
+    Written(Seen),
+    /// The member is dirty: nothing was written (P3, "Why publish defers").
+    Deferred,
+}
+
+/// Why a projected write did not land.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BuiltError {
+    /// No repo row, or no signing key.
+    NoRepo,
+    /// The record no longer validates: no retry fixes it.
+    Invalid(String),
+    /// Anything else; a retry may.
+    Failed(String),
+}
+
+/// P2 steps 2 and 3: the pending mark, then the WebID, then the record and
+/// its CID at `root`.
+pub(crate) struct Reading {
+    pub(crate) seen: Seen,
+    profile: brolly_solid::profile::Profile,
+    record: Option<(atrium_repo::Cid, Value)>,
+}
+
+impl Reading {
+    /// P2 step 4.
+    pub(crate) fn build(
+        &self,
+        build: Build,
+    ) -> Result<Option<brolly_atproto::repo::PlannedWrite>, brolly_atproto::repo::RepoError> {
+        build(Current {
+            profile: &self.profile,
+            record: self.record.as_ref().map(|(_, value)| value),
+            cid: self.record.as_ref().map(|(cid, _)| *cid),
+        })
+    }
+}
+
+/// Read what a projected write builds from, in P2's order. Both write
+/// paths call it under the member lock.
+pub(crate) async fn read_current(
+    state: &AppState,
+    user: &User,
+    blocks: PodBlocks,
+    root: atrium_repo::Cid,
+) -> Result<Reading, String> {
+    let seen = brolly_atproto::profile_pending::marked_at(&state.pool, user.id)
+        .await
+        .map_err(|e| format!("the pending row did not read: {e}"))?;
+    let id = webid::webid(&user.username, &state.base_domain);
+    let document = webid::profile_document(&user.username, &state.base_domain);
+    let profile = state
+        .stores
+        .pod(user.id)
+        .and_then(|pod| pod.read(|r| Ok(brolly_solid::profile::read(r, &id, &document))))
+        .map_err(|e| format!("the WebID did not read: {e}"))?;
+    let record = brolly_atproto::repo::get_record_entry(
+        blocks,
+        root,
+        brolly_atproto::profile::COLLECTION,
+        brolly_atproto::profile::RKEY,
+    )
+    .await
+    .map_err(|e| format!("the profile record did not read: {e}"))?;
+    Ok(Reading {
+        seen,
+        profile,
+        record,
+    })
+}
+
+/// What the old path writes: the request's writes, or a builder run on
+/// each attempt's head.
+enum Source {
+    Planned(Vec<brolly_atproto::repo::PlannedWrite>),
+    Built(Build),
+}
+
+/// How `perform_write` ended, when nothing refused it.
+enum Performed {
+    /// Boxed for `clippy::large_enum_variant`, as `record_write::Outcome`.
+    Landed(Box<Landed>, Seen),
+    Unchanged(Seen),
+}
+
+/// A projected write of `profile/self` (P2): one entry, both write paths.
+/// It takes the member lock as `commit_write` does; under it the dirty row
+/// is read once (after `relocate_first` on the old path), then on every
+/// attempt the pending mark, the WebID and the record, then `build`. No
+/// quota check: the record copies data the pod already holds. The copy's
+/// canonical step is off, so the record is never re-read into the WebID.
+pub(crate) async fn commit_built(
+    state: &AppState,
+    user: &User,
+    build: Build,
+) -> Result<Built, BuiltError> {
+    if state.one_write_path {
+        return crate::record_write::projected(state, user, build).await;
+    }
+    let serial = state.member_locks.lock(user.id).await;
+    let (tell, mut committed) = tokio::sync::oneshot::channel::<Seen>();
+    let (state, user) = (state.clone(), user.clone());
+    let joined = crate::member_locks::finish_holding(serial, async move {
+        if relocate_first(&state, &user).await.is_err() {
+            return Err(BuiltError::Failed(
+                "the pod could not be relocated first".into(),
+            ));
+        }
+        match brolly_atproto::books::is_dirty(&state.pool, user.id).await {
+            Ok(true) => return Ok(Built::Deferred),
+            Ok(false) => {}
+            Err(e) => {
+                return Err(BuiltError::Failed(format!(
+                    "the dirty row did not read: {e}"
+                )));
+            }
+        }
+        let (landed, seen) =
+            match perform_write(&state, &user, &Source::Built(build), HeadSwap::Plain).await {
+                Ok(Performed::Unchanged(seen)) => return Ok(Built::Unchanged(seen)),
+                Ok(Performed::Landed(landed, seen)) => (*landed, seen),
+                Err(e) => return Err(e.into_built()),
+            };
+        let _ = tell.send(seen);
+        let in_order = announce(&state, &user, &landed).await;
+        let copied = ingest_written(&state, &user, &landed, true).await;
+        // As commit_write clears its row.
+        if in_order
+            && copied
+            && let Err(e) = brolly_atproto::books::clear_dirty(&state.pool, user.id).await
+        {
+            tracing::warn!(error = %e, user = %user.id, "clearing a projected write's dirty mark failed; the recovery pass clears it");
+        }
+        Ok(Built::Written(seen))
+    })
+    .await;
+    match joined {
+        Ok(answer) => answer,
+        Err(failure) => match committed.try_recv() {
+            Ok(seen) => {
+                tracing::error!(error = %failure, "a committed projected write's follow-through did not finish; the recovery pass repairs it");
+                Ok(Built::Written(seen))
+            }
+            Err(_) => Err(BuiltError::Failed(format!(
+                "the projected write's task did not finish: {failure}"
+            ))),
+        },
+    }
 }
 
 #[derive(Deserialize)]

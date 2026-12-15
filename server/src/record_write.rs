@@ -74,13 +74,44 @@ pub struct Written {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Author {
     Owner,
+    /// One profile's projected write (part e, P2): the record Brolly
+    /// builds from the WebID. Its `profile/self` is never re-read into the
+    /// WebID (Decision D).
+    Projection,
+}
+
+/// What a batch writes: the request's planned writes, or (one profile,
+/// part e, P2) a builder run under the lock on each attempt's snapshot.
+pub(crate) enum Writes {
+    Planned(Vec<PlannedWrite>),
+    Built(xrpc::Build),
+}
+
+/// How a batch ended, when nothing refused it.
+#[derive(Debug, Clone)]
+pub(crate) enum Outcome {
+    /// Boxed: a `Written` holds several `Cid`s (96 bytes each), and
+    /// `clippy::large_enum_variant` refuses the unboxed enum.
+    Written(Box<Written>),
+    /// The builder answered "unchanged": no commit, no mark, nothing announced.
+    Unchanged,
+    /// The member was dirty before the first attempt; nothing was written.
+    Deferred,
+}
+
+/// An ended batch and the pending mark its build saw (`None` for planned
+/// writes, and for a member with no pending row).
+#[derive(Debug, Clone)]
+pub(crate) struct Ran {
+    pub(crate) outcome: Outcome,
+    pub(crate) seen: xrpc::Seen,
 }
 
 /// One batch for the sequence (H2's entry point). Plan (b) adds per-op LDP
 /// preconditions beside `writes`, and a Solid entry that builds one.
 pub(crate) struct Batch {
     pub(crate) author: Author,
-    pub(crate) writes: Vec<PlannedWrite>,
+    pub(crate) writes: Writes,
     pub(crate) swap_commit: Option<String>,
 }
 
@@ -142,10 +173,16 @@ pub async fn write(
 ) -> Result<Written, Response> {
     let batch = Batch {
         author: Author::Owner,
-        writes,
+        writes: Writes::Planned(writes),
         swap_commit,
     };
-    run(state, user, batch).await.map_err(answer)
+    match run(state, user, batch).await.map_err(answer)?.outcome {
+        Outcome::Written(written) => Ok(*written),
+        // Only a built batch can be unchanged or deferred.
+        Outcome::Unchanged | Outcome::Deferred => Err(answer(Refused::Internal(
+            "a planned write built nothing".into(),
+        ))),
+    }
 }
 
 /// A refusal in XRPC's shape. What the old path answered, it still answers
@@ -202,7 +239,7 @@ const NO_STORAGE_ROOT: &str = "this repository's pod has no storage root, so it 
 /// A refusal settles the dirty row before the lock goes (H3 step 7,
 /// [`after_refusal`]). Not an unfinished pod write: nobody knows what it
 /// left, so its row stays for the pass to judge.
-pub(crate) async fn run(state: &AppState, user: &User, batch: Batch) -> Result<Written, Refused> {
+pub(crate) async fn run(state: &AppState, user: &User, batch: Batch) -> Result<Ran, Refused> {
     let serial = state.member_locks.lock(user.id).await;
     let (tell, committed) = tokio::sync::oneshot::channel();
     let (task_state, task_user) = (state.clone(), user.clone());
@@ -283,13 +320,32 @@ async fn attempts(
     state: &AppState,
     user: &User,
     batch: Batch,
-    tell: tokio::sync::oneshot::Sender<Written>,
-) -> Result<Written, Refused> {
+    tell: tokio::sync::oneshot::Sender<Ran>,
+) -> Result<Ran, Refused> {
     let pod = state
         .stores
         .pod(user.id)
         .map_err(|e| Refused::Internal(format!("the pod did not open: {e}")))?;
     let places = Places::of(user, &state.base_domain);
+    // One profile (part e, P2 step 1): a projected write reads the dirty
+    // row once, under the lock, before its first attempt. A HeadMoved
+    // retry would otherwise see the mark its own first attempt made.
+    if matches!(batch.writes, Writes::Built(_)) {
+        match books::is_dirty(&state.pool, user.id).await {
+            Ok(true) => {
+                return Ok(Ran {
+                    outcome: Outcome::Deferred,
+                    seen: None,
+                });
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return Err(Refused::Internal(format!(
+                    "the dirty row did not read: {e}"
+                )));
+            }
+        }
+    }
     for _ in 0..WRITE_ATTEMPTS {
         // 3. One snapshot.
         let base = snapshot(state, user, &pod).await?;
@@ -299,11 +355,29 @@ async fn attempts(
         {
             return Err(Refused::SwapCommit);
         }
+        // One profile (P2 steps 2–4): built on this attempt's snapshot, so
+        // a HeadMoved retry rebuilds from the new one. A retry that builds
+        // `None` after an earlier attempt marked the member dirty answers
+        // `Unchanged` and leaves that row for the pass (practically
+        // unreachable: the competing writer would have to land exactly the
+        // projection).
+        let (writes, seen) = match &batch.writes {
+            Writes::Planned(writes) => (writes.clone(), None),
+            Writes::Built(build) => match build_in(state, user, &base, *build).await? {
+                (seen, None) => {
+                    return Ok(Ran {
+                        outcome: Outcome::Unchanged,
+                        seen,
+                    });
+                }
+                (seen, Some(write)) => (vec![write], seen),
+            },
+        };
         let Prepared {
             applied,
             catch_up,
             ops,
-        } = prepare(state, user, &base, batch.writes.clone(), batch.author).await?;
+        } = prepare(state, user, &base, writes, batch.author).await?;
         // 5. The dirty mark, before the pod is touched (H4).
         if let Err(e) = books::mark_dirty(&state.pool, user.id).await {
             tracing::error!(error = %e, user = %user.id, "marking a member dirty failed; the write is refused");
@@ -342,12 +416,68 @@ async fn attempts(
             applied,
             prev_cid: base.current.root.clone(),
         };
-        let _ = tell.send(written.clone());
+        let ran = Ran {
+            outcome: Outcome::Written(Box::new(written.clone())),
+            seen,
+        };
+        let _ = tell.send(ran.clone());
         // 8. Announce.
         announce(state, user, &base.current.rev, &written).await;
-        return Ok(written);
+        return Ok(ran);
     }
     Err(Refused::Concurrent)
+}
+
+/// One profile's projected write on the sequence (part e, P2): the
+/// sequence with a builder, as `Author::Projection`, so step 6 never
+/// re-reads the record into the WebID.
+pub(crate) async fn projected(
+    state: &AppState,
+    user: &User,
+    build: xrpc::Build,
+) -> Result<xrpc::Built, xrpc::BuiltError> {
+    let batch = Batch {
+        author: Author::Projection,
+        writes: Writes::Built(build),
+        swap_commit: None,
+    };
+    match run(state, user, batch).await {
+        Ok(Ran {
+            outcome: Outcome::Written(_),
+            seen,
+        }) => Ok(xrpc::Built::Written(seen)),
+        Ok(Ran {
+            outcome: Outcome::Unchanged,
+            seen,
+        }) => Ok(xrpc::Built::Unchanged(seen)),
+        Ok(Ran {
+            outcome: Outcome::Deferred,
+            ..
+        }) => Ok(xrpc::Built::Deferred),
+        Err(Refused::NoRepo | Refused::NoKey) => Err(xrpc::BuiltError::NoRepo),
+        Err(Refused::Repo(RepoError::InvalidRecord(why))) => Err(xrpc::BuiltError::Invalid(why)),
+        Err(other) => Err(xrpc::BuiltError::Failed(format!("{other:?}"))),
+    }
+}
+
+/// P2 steps 2–4 on the sequence: the pending mark, the WebID, and the
+/// record at the snapshot's head, then the builder.
+async fn build_in(
+    state: &AppState,
+    user: &User,
+    base: &Snapshot,
+    build: xrpc::Build,
+) -> Result<(xrpc::Seen, Option<PlannedWrite>), Refused> {
+    let root: Cid = base
+        .current
+        .root
+        .parse()
+        .map_err(|e| Refused::Internal(format!("the base root is not a CID: {e}")))?;
+    let reading = xrpc::read_current(state, user, repo_blocks(state, user)?, root)
+        .await
+        .map_err(Refused::Internal)?;
+    let write = reading.build(build).map_err(Refused::Repo)?;
+    Ok((reading.seen, write))
 }
 
 /// The pod head graph as step 6 compares it: the head's root and rev, if
@@ -1025,10 +1155,42 @@ pub mod seam {
 
     type Hook = Box<dyn FnMut() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
-    static BEFORE_POD_WRITE: Mutex<BTreeMap<Uuid, (usize, Hook)>> = Mutex::new(BTreeMap::new());
+    type Hooks = Mutex<BTreeMap<Uuid, (usize, Hook)>>;
+
+    static BEFORE_POD_WRITE: Hooks = Mutex::new(BTreeMap::new());
+    static AFTER_BUILD: Hooks = Mutex::new(BTreeMap::new());
 
     /// Run `hook` before each of `member`'s next `times` step-6 pod writes.
-    pub fn before_pod_write<F, Fut>(member: Uuid, times: usize, mut hook: F)
+    pub fn before_pod_write<F, Fut>(member: Uuid, times: usize, hook: F)
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        arm(&BEFORE_POD_WRITE, member, times, hook);
+    }
+
+    /// The seam itself. The map's lock is never held across the hook.
+    pub(super) async fn run(member: Uuid) {
+        fire(&BEFORE_POD_WRITE, member).await;
+    }
+
+    /// Run `hook` in each of `member`'s next `times` old-path projected
+    /// writes, between the build and the commit (one profile, part e: the
+    /// race the sequence's `before_pod_write` stands in for).
+    pub fn after_build<F, Fut>(member: Uuid, times: usize, hook: F)
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        arm(&AFTER_BUILD, member, times, hook);
+    }
+
+    /// The old path's seam. The map's lock is never held across the hook.
+    pub(crate) async fn run_after_build(member: Uuid) {
+        fire(&AFTER_BUILD, member).await;
+    }
+
+    fn arm<F, Fut>(map: &'static Hooks, member: Uuid, times: usize, mut hook: F)
     where
         F: FnMut() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
@@ -1037,15 +1199,13 @@ pub mod seam {
             return;
         }
         let hook: Hook = Box::new(move || Box::pin(hook()));
-        BEFORE_POD_WRITE
-            .lock()
+        map.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(member, (times, hook));
     }
 
-    /// The seam itself. The map's lock is never held across the hook.
-    pub(super) async fn run(member: Uuid) {
-        let taken = BEFORE_POD_WRITE
+    async fn fire(map: &'static Hooks, member: Uuid) {
+        let taken = map
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&member);
@@ -1054,8 +1214,7 @@ pub mod seam {
         };
         hook().await;
         if times > 1 {
-            BEFORE_POD_WRITE
-                .lock()
+            map.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(member, (times - 1, hook));
         }

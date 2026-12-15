@@ -4,10 +4,10 @@
 //! compare-and-set, so two writes from one member could reach the pod out of
 //! order: a create committed at rev 1 and a delete at rev 2 whose `remove`
 //! runs before the `put` leave a deleted post public, with nothing to repair
-//! it. `xrpc::commit_write` — the only caller of `perform_write` — holds this
-//! member's lock from before the commit until the pod write is done. RocksDB
-//! lets one process open a pod, so in-process is enough. Members never wait
-//! on each other.
+//! it. `xrpc::commit_write` and `xrpc::commit_built` — the only callers of
+//! `perform_write` — hold this member's lock from before the commit until
+//! the pod write is done. RocksDB lets one process open a pod, so
+//! in-process is enough. Members never wait on each other.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};

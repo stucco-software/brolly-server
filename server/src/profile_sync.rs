@@ -10,3 +10,219 @@
 /// [`crate::AppState::profile_sync`]; everything else reads the field, so
 /// the test harnesses can run either way (`BROLLY_TEST_PROFILE_SYNC=1`).
 pub const PROFILE_SYNC: bool = false;
+
+use brolly_atproto::profile::{self as bsky, Field, Projected};
+use brolly_atproto::profile_pending;
+use brolly_atproto::record::Validate;
+use brolly_atproto::repo::{PlannedWrite, RecordSwap, RepoError};
+use brolly_identity::db::User;
+use brolly_solid::profile::Profile;
+use serde_json::{Map, Value};
+
+use crate::AppState;
+use crate::xrpc::{self, Built, BuiltError, Current, Seen};
+
+/// How a publish ended, when nothing refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Published {
+    /// The record already said what the WebID says.
+    Unchanged,
+    Written,
+    /// No repo row, or no signing key. The pending row is deleted.
+    NoRepo,
+    /// The member is dirty; the repair goes first. Marked again.
+    Deferred,
+}
+
+/// Why a publish did not land. Marked again either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncError {
+    /// The record no longer validates (`InvalidRecord`): no retry fixes it.
+    Invalid(String),
+    /// Anything else.
+    Failed(String),
+}
+
+/// Publish `user`'s WebID name and bio to `profile/self` (P2), and keep
+/// the pending books: an unchanged or written record clears the row if it
+/// is still the mark this publish saw and not a heal row; no repo deletes
+/// it; anything else marks the member again, so a failure never leaves an
+/// edit unrecorded.
+pub async fn publish(state: &AppState, user: &User) -> Result<Published, SyncError> {
+    match xrpc::commit_built(state, user, build).await {
+        Ok(Built::Unchanged(seen)) => {
+            clear(state, user, seen).await;
+            Ok(Published::Unchanged)
+        }
+        Ok(Built::Written(seen)) => {
+            clear(state, user, seen).await;
+            Ok(Published::Written)
+        }
+        Ok(Built::Deferred) => {
+            mark_again(state, user).await;
+            Ok(Published::Deferred)
+        }
+        Err(BuiltError::NoRepo) => {
+            if let Err(e) = profile_pending::delete(&state.pool, user.id).await {
+                tracing::warn!(error = %e, user = %user.id, username = %user.username, "a member with no repo kept their pending profile row");
+            }
+            Ok(Published::NoRepo)
+        }
+        Err(BuiltError::Invalid(why)) => {
+            mark_again(state, user).await;
+            Err(SyncError::Invalid(why))
+        }
+        Err(BuiltError::Failed(why)) => {
+            mark_again(state, user).await;
+            Err(SyncError::Failed(why))
+        }
+    }
+}
+
+/// A caller's clear. No row when the WebID was read: nothing to clear, and
+/// a row made since must survive.
+async fn clear(state: &AppState, user: &User, seen: Seen) {
+    let Some(seen) = seen else {
+        return;
+    };
+    if let Err(e) = profile_pending::clear_seen(&state.pool, user.id, seen).await {
+        tracing::warn!(error = %e, user = %user.id, username = %user.username, "a published profile's pending row was not cleared; the pass will");
+    }
+}
+
+async fn mark_again(state: &AppState, user: &User) {
+    if let Err(e) = profile_pending::mark(&state.pool, user.id).await {
+        tracing::error!(error = %e, user = %user.id, username = %user.username, "a profile that was not published could not be marked pending; it reaches Bluesky with the member's next edit");
+    }
+}
+
+/// P2's builder: the current record (or a new one) with `displayName` and
+/// `description` from the projection and every other field as it was,
+/// written with the current CID as `swapRecord`; `None` when that is the
+/// record already.
+fn build(current: Current<'_>) -> Result<Option<PlannedWrite>, RepoError> {
+    let Some(record) = projected_record(current.profile, current.record) else {
+        return Ok(None);
+    };
+    let swap = match current.cid {
+        Some(cid) => RecordSwap::MustBe(cid),
+        None => RecordSwap::MustNotExist,
+    };
+    PlannedWrite::put(
+        bsky::COLLECTION,
+        bsky::RKEY,
+        &record,
+        swap,
+        Validate::Optimistic,
+    )
+    .map(Some)
+}
+
+/// The record `profile` projects onto `record`, or `None` when they are
+/// equal. A missing record (or one that isn't an object) starts from
+/// `{"$type": "app.bsky.actor.profile"}`, except that a blank profile with
+/// no record is unchanged: there is nothing to publish, and an empty
+/// record would be noise on the firehose (the spec's P2 step 4, amended;
+/// SPEC CONFLICT 12).
+pub(crate) fn projected_record(profile: &Profile, record: Option<&Value>) -> Option<Value> {
+    let projected = bsky::project(&profile.display_name, &profile.bio);
+    if record.is_none() && projected == Projected::default() {
+        return None;
+    }
+    let mut fields = match record {
+        Some(Value::Object(fields)) => fields.clone(),
+        _ => {
+            let mut fresh = Map::new();
+            fresh.insert("$type".into(), Value::String(bsky::COLLECTION.into()));
+            fresh
+        }
+    };
+    for (field, value) in [
+        (Field::DisplayName, projected.display_name),
+        (Field::Description, projected.description),
+    ] {
+        match value {
+            Some(text) => {
+                fields.insert(field.key().into(), Value::String(text));
+            }
+            None => {
+                fields.remove(field.key());
+            }
+        }
+    }
+    let result = Value::Object(fields);
+    (record != Some(&result)).then_some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn alice(name: &str, bio: &str) -> Profile {
+        Profile {
+            display_name: name.into(),
+            bio: bio.into(),
+            ..Profile::default()
+        }
+    }
+
+    #[test]
+    fn the_projection_replaces_name_and_bio_and_keeps_every_other_field() {
+        let current = json!({
+            "$type": "app.bsky.actor.profile",
+            "displayName": "Old",
+            "description": "Old bio",
+            "pronouns": "she/her",
+            "avatar": {"$type": "blob", "ref": {"$link": "bafkreiccldh766hwcnuxnf2wh6jgzepf2nlu2lvcllt63eww5p6chi4ity"}, "mimeType": "image/jpeg", "size": 10},
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "somethingNew": [1, 2, 3],
+        });
+        let mut expected = current.clone();
+        expected["displayName"] = json!("Alice");
+        expected["description"] = json!("New bio");
+        assert_eq!(
+            projected_record(&alice("Alice", "New bio"), Some(&current)),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn a_blank_field_is_removed_from_the_record() {
+        let current = json!({"$type": "app.bsky.actor.profile", "displayName": "Alice", "description": "Bio"});
+        assert_eq!(
+            projected_record(&alice("Alice", " "), Some(&current)),
+            Some(json!({"$type": "app.bsky.actor.profile", "displayName": "Alice"}))
+        );
+    }
+
+    #[test]
+    fn an_equal_record_is_unchanged() {
+        let current = json!({"$type": "app.bsky.actor.profile", "displayName": "Alice", "pronouns": "she/her"});
+        assert_eq!(projected_record(&alice("Alice", ""), Some(&current)), None);
+    }
+
+    #[test]
+    fn with_no_record_one_is_started_from_the_type() {
+        assert_eq!(
+            projected_record(&alice("Alice", &"x".repeat(300)), None),
+            Some(json!({
+                "$type": "app.bsky.actor.profile",
+                "displayName": "Alice",
+                "description": format!("{}…", "x".repeat(255)),
+            }))
+        );
+    }
+
+    #[test]
+    fn a_blank_profile_with_no_record_publishes_nothing() {
+        // P2 step 4, amended (SPEC CONFLICT 12).
+        assert_eq!(projected_record(&alice("", "  "), None), None);
+        // With a record, a blank profile still clears its two fields.
+        let current = json!({"$type": "app.bsky.actor.profile", "displayName": "Alice", "pronouns": "she/her"});
+        assert_eq!(
+            projected_record(&alice("", ""), Some(&current)),
+            Some(json!({"$type": "app.bsky.actor.profile", "pronouns": "she/her"}))
+        );
+    }
+}
