@@ -241,3 +241,57 @@ pub async fn store_protocol_upload(
         digest,
     })
 }
+
+// --- verification (P7) -----------------------------------------------------------
+
+/// P7 for one attempt's writes, under the member lock: gather (b) and (c),
+/// then `blob::verify` over one pod snapshot.
+pub async fn verify_writes(
+    state: &crate::AppState,
+    user: &brolly_identity::db::User,
+    writes: &[brolly_atproto::repo::PlannedWrite],
+) -> Result<(), brolly_atproto::repo::RepoError> {
+    use brolly_atproto::blob::{self, BlobRef, VerifyCtx};
+    use brolly_atproto::profile as bsky;
+    use brolly_atproto::repo::{PlannedWrite, RepoError};
+
+    let mut refs: Vec<BlobRef> = writes
+        .iter()
+        .filter_map(PlannedWrite::record_json)
+        .flat_map(|record| blob::refs(&record))
+        .collect();
+    refs.sort_by(|a, b| a.cid.cmp(&b.cid));
+    refs.dedup_by(|a, b| a.cid == b.cid);
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let cids: Vec<String> = refs.iter().map(|r| r.cid.clone()).collect();
+    let referenced = brolly_atproto::blob_index::referenced_any(&state.pool, user.id, &cids)
+        .await
+        .map_err(|e| RepoError::Repo(format!("the blob index did not read: {e}")))?;
+    let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
+    let webid = brolly_identity::webid::webid(&user.username, &state.base_domain);
+    let document = brolly_identity::webid::profile_document(&user.username, &state.base_domain);
+    let pod = state
+        .stores
+        .pod(user.id)
+        .map_err(|e| RepoError::Repo(e.to_string()))?;
+    pod.read(|r| {
+        let targets = bsky::media_targets(r, &webid, &document)?;
+        let profile_refs: Vec<BlobRef> = [targets.avatar, targets.banner]
+            .into_iter()
+            .flatten()
+            .filter_map(|t| bsky::media_ref(r, &t, &root).ok())
+            .collect();
+        Ok(blob::verify(
+            r,
+            &refs,
+            &VerifyCtx {
+                root: &root,
+                profile_refs: &profile_refs,
+                referenced: &referenced,
+            },
+        ))
+    })
+    .map_err(|e| RepoError::Repo(e.to_string()))?
+}

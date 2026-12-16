@@ -12,12 +12,18 @@
 //! covers small disagreements. A record the PDS still rejects shows up as a
 //! refusal at sync time.
 
+use brolly_authz::wac::{self, AccessMode, Agent};
+use brolly_domain::syntax::media_type_of;
+use brolly_domain::vocab;
 use brolly_store::StoreError;
-use brolly_store::resources::PodWrite;
-use oxigraph::model::{GraphName, Literal, NamedNode, Quad};
+use brolly_store::resources::{Kind, PodRead, PodWrite};
+use oxigraph::model::{
+    GraphName, GraphNameRef, Literal, NamedNode, NamedNodeRef, NamedOrBlankNodeRef, Quad, Term,
+};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::blob::BlobRef;
 use crate::ingest::{PROFILE_FIELDS, lexical, profile_literals};
 
 /// The profile record's collection.
@@ -231,6 +237,110 @@ pub fn heal(
         });
     }
     Ok(healed)
+}
+
+// --- avatar and banner (stage 4d, P8) -------------------------------------------
+
+/// The profile lexicon's avatar/banner `accept` and `maxSize`.
+pub const AVATAR_TYPES: [&str; 2] = ["image/png", "image/jpeg"];
+pub const AVATAR_MAX_BYTES: u64 = 1_000_000;
+
+/// The WebID's current profile pictures: `foaf:depiction` (avatar) and
+/// `as:image` (banner).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MediaTargets {
+    pub avatar: Option<String>,
+    pub banner: Option<String>,
+}
+
+/// The first IRI object of `<webid> predicate ?o` in the profile document, in
+/// index order.
+fn first_iri(
+    r: &impl PodRead,
+    webid: &str,
+    predicate: &str,
+    document: &str,
+) -> Result<Option<String>, StoreError> {
+    for found in r.quads_for_pattern(
+        Some(NamedOrBlankNodeRef::NamedNode(NamedNodeRef::new_unchecked(
+            webid,
+        ))),
+        Some(NamedNodeRef::new_unchecked(predicate)),
+        None,
+        Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
+            document,
+        ))),
+    ) {
+        let quad = found.map_err(|e| StoreError::Backend(e.to_string()))?;
+        if let Term::NamedNode(node) = quad.object {
+            return Ok(Some(node.into_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// `<webid> foaf:depiction ?o` and `as:image ?o` in the profile document,
+/// IRI objects only, the first in index order: the reader `brolly_solid`'s
+/// `profile::media` must agree with.
+pub fn media_targets(
+    r: &impl PodRead,
+    webid: &str,
+    document: &str,
+) -> Result<MediaTargets, StoreError> {
+    Ok(MediaTargets {
+        avatar: first_iri(r, webid, vocab::FOAF_DEPICTION, document)?,
+        banner: first_iri(r, webid, vocab::AS2_IMAGE, document)?,
+    })
+}
+
+/// Why a profile picture projects to nothing (P8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ineligible {
+    OtherPod,
+    NotABinary,
+    NotAnAvatarType(String),
+    TooLarge(u64),
+    NotPublic,
+    Store(String),
+}
+
+/// The blob ref a target projects to (P8), or why it projects to nothing:
+/// a binary in the member's own pod (`root` is their storage root), a PNG or
+/// JPEG of at most [`AVATAR_MAX_BYTES`], that an anonymous agent may read.
+pub fn media_ref(r: &impl PodRead, target: &str, root: &str) -> Result<BlobRef, Ineligible> {
+    let path = target
+        .strip_prefix(root)
+        .map(|rest| format!("/~/{rest}"))
+        .ok_or(Ineligible::OtherPod)?;
+    let base = root.strip_suffix("/~/").ok_or(Ineligible::OtherPod)?;
+    let blob = r
+        .meta(target)
+        .map_err(|e| Ineligible::Store(e.to_string()))?
+        .filter(|m| m.kind == Kind::NonRdfSource)
+        .and_then(|m| m.blob)
+        .ok_or(Ineligible::NotABinary)?;
+    let bare = media_type_of(&blob.media_type).to_string();
+    if !AVATAR_TYPES.contains(&bare.as_str()) {
+        return Err(Ineligible::NotAnAvatarType(bare));
+    }
+    if blob.byte_size > AVATAR_MAX_BYTES {
+        return Err(Ineligible::TooLarge(blob.byte_size));
+    }
+    let acl = wac::effective_acl(r, base, &path)
+        .map_err(|e| Ineligible::Store(e.to_string()))?
+        .ok_or(Ineligible::NotPublic)?;
+    if !wac::authorize(r, &acl, &Agent::Anonymous, AccessMode::Read)
+        .map_err(|e| Ineligible::Store(e.to_string()))?
+    {
+        return Err(Ineligible::NotPublic);
+    }
+    let cid = crate::blob::cid_of(&blob.digest).ok_or(Ineligible::NotABinary)?;
+    Ok(BlobRef {
+        cid,
+        digest: blob.digest,
+        mime_type: bare,
+        size: blob.byte_size,
+    })
 }
 
 #[cfg(test)]

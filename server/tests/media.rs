@@ -1494,3 +1494,295 @@ async fn with_media_off_a_record_naming_a_file_a_solid_app_marked_grants_nothing
     post(&h, &cookie, "3kaaaaaaaaaaa", &[blob]).await;
     assert!(!anonymous_reads(&h, &path).await);
 }
+
+/// The instance's commits, as the firehose has them.
+async fn commits(pool: &sqlx::PgPool) -> Vec<brolly_atproto::firehose::CommitEvent> {
+    brolly_atproto::firehose::since(pool, None, 1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            brolly_atproto::firehose::Event::Commit(commit) => Some(commit),
+            _ => None,
+        })
+        .collect()
+}
+
+/// PNG bytes distinct per `seed`.
+fn png_of(seed: u8) -> Vec<u8> {
+    let mut bytes = png();
+    bytes.push(seed);
+    bytes
+}
+
+/// The member's index rows.
+async fn index_rows(h: &Harness, user: uuid::Uuid) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT record_path, cid FROM atproto_record_blobs WHERE user_id = $1 ORDER BY 1, 2",
+    )
+    .bind(user)
+    .fetch_all(&h.db.pool)
+    .await
+    .unwrap()
+}
+
+fn cid_in(blob: &serde_json::Value) -> String {
+    blob["ref"]["$link"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn upload_post_read_round_trip() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let (blob, iri) = uploaded(&h, user, &cookie, bytes.clone()).await;
+    let cid = cid_in(&blob);
+    let before = commits(&h.db.pool).await.len();
+    post(&h, &cookie, "3kaaaaaaaaaaa", &[blob]).await;
+    assert_eq!(
+        commits(&h.db.pool).await.len(),
+        before + 1,
+        "on the firehose"
+    );
+
+    let got = get(
+        &h,
+        &format!("/xrpc/com.atproto.sync.getBlob?did=alice.{BASE}&cid={cid}"),
+    )
+    .await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+    assert_eq!(got.body, bytes);
+    assert_eq!(got.content_type.as_deref(), Some("image/png"));
+    assert_eq!(got.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(
+        got.header("content-security-policy"),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(
+        got.header("content-disposition"),
+        Some(format!("attachment; filename=\"{cid}\"").as_str())
+    );
+    assert_eq!(got.header("accept-ranges"), Some("bytes"));
+
+    let listed = get(
+        &h,
+        &format!("/xrpc/com.atproto.sync.listBlobs?did=alice.{BASE}"),
+    )
+    .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    assert_eq!(listed.json()["cids"], json!([cid]));
+    assert!(anonymous_reads(&h, &path_in_pod(&iri)).await);
+}
+
+#[tokio::test]
+async fn get_blob_answers_a_range_and_head() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let (blob, _) = uploaded(&h, user, &cookie, bytes.clone()).await;
+    let cid = cid_in(&blob);
+    post(&h, &cookie, "3kaaaaaaaaaaa", &[blob]).await;
+    let uri = format!("/xrpc/com.atproto.sync.getBlob?did=alice.{BASE}&cid={cid}");
+
+    let ranged = send(
+        &h,
+        Request::builder()
+            .uri(&uri)
+            .header(header::HOST, BASE)
+            .header(header::RANGE, "bytes=0-3")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ranged.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(ranged.body, bytes[..4].to_vec());
+
+    let head = call(&h, "HEAD", &uri).await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert_eq!(
+        head.header("content-length"),
+        Some(bytes.len().to_string().as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_never_uploaded_cid_is_blob_not_found_and_nothing_lands() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let cid = brolly_atproto::blob::cid_of(&digest_of(&bytes)).unwrap();
+    let blob = json!({"$type": "blob", "ref": {"$link": cid}, "mimeType": "image/png", "size": bytes.len()});
+    let before = commits(&h.db.pool).await.len();
+
+    let reply = create_record(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        "3kaaaaaaaaaaa",
+        post_with(&[blob]),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(
+        reply.json(),
+        json!({"error": "BlobNotFound", "message": format!("Could not find blob: {cid}")})
+    );
+    assert_eq!(commits(&h.db.pool).await.len(), before, "no firehose event");
+    assert!(index_rows(&h, user).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_solid_files_cid_that_is_not_the_eligible_depiction_is_blob_not_found() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let put = pod(
+        &h,
+        "PUT",
+        "/~/photos/a.png",
+        Some(&cookie),
+        Some(("image/png", bytes.clone())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+    let blob = json!({
+        "$type": "blob",
+        "ref": {"$link": brolly_atproto::blob::cid_of(&digest_of(&bytes)).unwrap()},
+        "mimeType": "image/png",
+        "size": bytes.len(),
+    });
+    let reply = create_record(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        "3kaaaaaaaaaaa",
+        post_with(&[blob]),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "BlobNotFound");
+}
+
+#[tokio::test]
+async fn a_ref_with_the_wrong_mime_type_is_invalid_mime_type() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (mut blob, _) = uploaded(&h, user, &cookie, png()).await;
+    blob["mimeType"] = json!("image/jpeg");
+    let reply = create_record(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        "3kaaaaaaaaaaa",
+        post_with(&[blob]),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(
+        reply.json(),
+        json!({
+            "error": "InvalidMimeType",
+            "message": "Referenced Mimetype does not match stored blob. Expected: image/png, Got: image/jpeg",
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_ref_with_the_wrong_size_is_invalid_size() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let (mut blob, _) = uploaded(&h, user, &cookie, bytes.clone()).await;
+    blob["size"] = json!(bytes.len() + 1);
+    let reply = create_record(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        "3kaaaaaaaaaaa",
+        post_with(&[blob]),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "InvalidSize");
+}
+
+#[tokio::test]
+async fn a_cid_already_referenced_is_accepted_by_c() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (blob, iri) = uploaded(&h, user, &cookie, png()).await;
+    post(&h, &cookie, "3kaaaaaaaaaaa", std::slice::from_ref(&blob)).await;
+    // Strip the mark, so only the index (c) can vouch for it now.
+    h.stores
+        .pod(user)
+        .unwrap()
+        .write(|w| w.set_description(&iri, &[]))
+        .unwrap();
+    post(&h, &cookie, "3kbbbbbbbbbbb", &[blob]).await;
+}
+
+#[tokio::test]
+async fn a_3mb_post_image_is_refused_by_the_lexicon() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let mut bytes = png();
+    bytes.resize(3 * 1024 * 1024, 7);
+    let (blob, _) = uploaded(&h, user, &cookie, bytes).await;
+    let reply = create_record(
+        &h,
+        &cookie,
+        "app.bsky.feed.post",
+        "3kaaaaaaaaaaa",
+        post_with(&[blob]),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "InvalidRequest");
+    assert!(
+        reply.json()["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Invalid app.bsky.feed.post record: "),
+        "{}",
+        reply.text()
+    );
+}
+
+#[tokio::test]
+async fn list_blobs_paginates_and_filters_since() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let mut cids = Vec::new();
+    let mut first_rev = String::new();
+    for (i, rkey) in ["3kaaaaaaaaaaa", "3kbbbbbbbbbbb", "3kccccccccccc"]
+        .into_iter()
+        .enumerate()
+    {
+        let (blob, _) = uploaded(&h, user, &cookie, png_of(i as u8)).await;
+        cids.push(cid_in(&blob));
+        let reply = post(&h, &cookie, rkey, &[blob]).await;
+        if i == 0 {
+            first_rev = reply.json()["commit"]["rev"].as_str().unwrap().to_string();
+        }
+    }
+    let mut sorted = cids.clone();
+    sorted.sort();
+    let base = format!("/xrpc/com.atproto.sync.listBlobs?did=alice.{BASE}");
+
+    let page = get(&h, &format!("{base}&limit=2")).await.json();
+    assert_eq!(page["cids"], json!(sorted[..2]));
+    let cursor = page["cursor"].as_str().expect("a cursor").to_string();
+    let next = get(&h, &format!("{base}&limit=2&cursor={cursor}"))
+        .await
+        .json();
+    assert_eq!(next["cids"], json!(sorted[2..]));
+    let past = get(&h, &format!("{base}&limit=2&cursor={}", sorted[2]))
+        .await
+        .json();
+    assert_eq!(past["cids"], json!([]));
+
+    let since = get(&h, &format!("{base}&since={first_rev}")).await.json();
+    let listed: Vec<String> = serde_json::from_value(since["cids"].clone()).unwrap();
+    assert!(!listed.contains(&cids[0]), "{listed:?}");
+    assert_eq!(listed.len(), 2);
+}

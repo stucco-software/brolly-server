@@ -1677,6 +1677,13 @@ async fn perform_write(
                 }
             }
         };
+        // Media (stage 4d, P7): every blob ref names a blob the pod holds
+        // for it, checked under the lock, before anything is committed.
+        if state.media_sync {
+            crate::media::verify_writes(state, user, &writes)
+                .await
+                .map_err(WriteError::Refused)?;
+        }
         let applied = brolly_atproto::repo::apply(blocks, handle.root, &key, writes, &handle.rev)
             .await
             .map_err(WriteError::Refused)?;

@@ -5,8 +5,16 @@
 //! are one 32-byte value spelled two ways: [`cid_of`] and [`digest_of`]
 //! convert, and nothing else is a blob CID.
 
+use std::collections::HashSet;
+
+use brolly_domain::syntax::media_type_of;
+use brolly_store::StoreError;
+use brolly_store::media;
+use brolly_store::resources::{Kind, PodRead};
 use ipld_core::cid::{Cid, Version, multihash::Multihash};
 use serde_json::Value;
+
+use crate::repo::RepoError;
 
 const RAW: u64 = 0x55;
 const SHA2_256: u64 = 0x12;
@@ -153,6 +161,71 @@ fn blob_ref(map: &serde_json::Map<String, Value>) -> Option<BlobRef> {
     })
 }
 
+/// What [`verify`] checks a write's refs against, besides the pod.
+pub struct VerifyCtx<'a> {
+    /// The member's storage root.
+    pub root: &'a str,
+    /// `media_ref` of the WebID's current depiction and `as:image`, eligible only (b).
+    pub profile_refs: &'a [BlobRef],
+    /// Which of the refs' CIDs `atproto_record_blobs` already holds (c).
+    pub referenced: &'a HashSet<String>,
+}
+
+fn store(e: StoreError) -> RepoError {
+    RepoError::Repo(e.to_string())
+}
+
+/// P7: every ref a write names must be (a) a protocol upload, a marked file
+/// directly in `/~/media/`; (b) the WebID's eligible profile picture; or (c)
+/// a CID the member's records already name. Its type and size must match
+/// what the pod holds. Run over one pod snapshot, under the member lock.
+pub fn verify(pod: &impl PodRead, refs: &[BlobRef], ctx: &VerifyCtx<'_>) -> Result<(), RepoError> {
+    for r in refs {
+        let mut binaries = Vec::new();
+        for iri in pod.resources_with_digest(&r.digest).map_err(store)? {
+            if let Some(meta) = pod.meta(&iri).map_err(store)?
+                && meta.kind == Kind::NonRdfSource
+                && let Some(blob) = meta.blob
+            {
+                binaries.push((iri, blob));
+            }
+        }
+        let not_found = || RepoError::Blob(BlobRefused::NotFound { cid: r.cid.clone() });
+        let Some((_, first)) = binaries.first() else {
+            return Err(not_found());
+        };
+        let marked = binaries.iter().find(|(iri, _)| {
+            media::in_media(ctx.root, iri) && media::mark(pod, iri).ok().flatten().is_some()
+        });
+        // (a) a marked upload; (b) the eligible profile target; (c) already referenced.
+        let (stored_type, stored_size) = if let Some((_, blob)) = marked {
+            (media_type_of(&blob.media_type).to_string(), blob.byte_size)
+        } else if let Some(p) = ctx.profile_refs.iter().find(|p| p.cid == r.cid) {
+            (p.mime_type.clone(), p.size)
+        } else if ctx.referenced.contains(&r.cid) {
+            (
+                media_type_of(&first.media_type).to_string(),
+                first.byte_size,
+            )
+        } else {
+            return Err(not_found());
+        };
+        if r.mime_type != stored_type {
+            return Err(RepoError::Blob(BlobRefused::MimeType {
+                stored: stored_type,
+                got: r.mime_type.clone(),
+            }));
+        }
+        if r.size != stored_size {
+            return Err(RepoError::Blob(BlobRefused::Size {
+                stored: stored_size,
+                got: r.size,
+            }));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +317,151 @@ mod tests {
         let found = refs(&blob(&a));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].to_value(), blob(&a));
+    }
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+    use brolly_store::media::{Mark, Via, description};
+    use brolly_store::resources::{BlobMeta, Content, Pod};
+
+    const ROOT: &str = "https://alice.brolly.test/~/";
+    const BYTES: &[u8] = b"\x89PNG\r\n\x1a\nnot really a picture";
+
+    fn a_pod() -> (tempfile::TempDir, std::sync::Arc<Pod>) {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = brolly_store::StoreManager::open(dir.path(), 4, 60)
+            .unwrap()
+            .with_reserved(std::sync::Arc::new(crate::layout::AtLayout));
+        let pod = manager.pod(uuid::Uuid::new_v4()).unwrap();
+        pod.write(|w| w.create_root(ROOT)).unwrap();
+        (dir, pod)
+    }
+
+    /// `BYTES` as a PNG at `{ROOT}{path}`, marked if asked; its ref.
+    fn binary(pod: &Pod, path: &str, marked: bool) -> BlobRef {
+        let digest = pod.blobs().put(BYTES).unwrap();
+        let iri = format!("{ROOT}{path}");
+        pod.write(|w| {
+            w.put(
+                &iri,
+                Content::Binary(BlobMeta {
+                    digest: digest.clone(),
+                    media_type: "image/png".into(),
+                    byte_size: BYTES.len() as u64,
+                }),
+            )?;
+            if marked {
+                let quads = description(&*w, &iri, None, Some(&Mark::now(Via::ATProto)))?;
+                w.set_description(&iri, &quads)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        BlobRef {
+            cid: cid_of(&digest).unwrap(),
+            digest,
+            mime_type: "image/png".into(),
+            size: BYTES.len() as u64,
+        }
+    }
+
+    fn check(
+        pod: &Pod,
+        r: &BlobRef,
+        profile: &[BlobRef],
+        referenced: &[&str],
+    ) -> Result<(), RepoError> {
+        let referenced: HashSet<String> = referenced.iter().map(|s| s.to_string()).collect();
+        pod.read(|p| {
+            Ok(verify(
+                p,
+                std::slice::from_ref(r),
+                &VerifyCtx {
+                    root: ROOT,
+                    profile_refs: profile,
+                    referenced: &referenced,
+                },
+            ))
+        })
+        .unwrap()
+    }
+
+    fn refused(result: Result<(), RepoError>) -> BlobRefused {
+        match result {
+            Err(RepoError::Blob(why)) => why,
+            other => panic!("expected a blob refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_marked_upload_verifies() {
+        let (_dir, pod) = a_pod();
+        let r = binary(&pod, "media/01JAAAAAAAAAAAAAAAAAAAAAAA", true);
+        check(&pod, &r, &[], &[]).unwrap();
+    }
+
+    #[test]
+    fn an_unmarked_file_is_not_found_unless_eligible_or_referenced() {
+        let (_dir, pod) = a_pod();
+        let r = binary(&pod, "photos/a.png", false);
+        assert_eq!(
+            refused(check(&pod, &r, &[], &[])),
+            BlobRefused::NotFound { cid: r.cid.clone() }
+        );
+        // Marked but not in /~/media/ is no upload either.
+        let (_dir2, other) = a_pod();
+        let elsewhere = binary(&other, "photos/b.png", true);
+        assert_eq!(
+            refused(check(&other, &elsewhere, &[], &[])).error(),
+            "BlobNotFound"
+        );
+        // Nothing at all.
+        let (_dir3, empty) = a_pod();
+        assert_eq!(refused(check(&empty, &r, &[], &[])).error(), "BlobNotFound");
+    }
+
+    #[test]
+    fn the_eligible_profile_target_verifies_by_b() {
+        let (_dir, pod) = a_pod();
+        let r = binary(&pod, "photos/a.png", false);
+        check(&pod, &r, std::slice::from_ref(&r), &[]).unwrap();
+    }
+
+    #[test]
+    fn an_already_referenced_cid_verifies_by_c() {
+        let (_dir, pod) = a_pod();
+        let r = binary(&pod, "photos/a.png", false);
+        check(&pod, &r, &[], &[r.cid.as_str()]).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_mime_type_is_invalid_mime_type_with_the_reference_message() {
+        let (_dir, pod) = a_pod();
+        let mut r = binary(&pod, "media/01JAAAAAAAAAAAAAAAAAAAAAAA", true);
+        r.mime_type = "image/jpeg".into();
+        let why = refused(check(&pod, &r, &[], &[]));
+        assert_eq!(why.error(), "InvalidMimeType");
+        assert_eq!(
+            why.to_string(),
+            "Referenced Mimetype does not match stored blob. Expected: image/png, Got: image/jpeg"
+        );
+    }
+
+    #[test]
+    fn a_wrong_size_is_invalid_size() {
+        let (_dir, pod) = a_pod();
+        let mut r = binary(&pod, "media/01JAAAAAAAAAAAAAAAAAAAAAAA", true);
+        r.size += 1;
+        let why = refused(check(&pod, &r, &[], &[]));
+        assert_eq!(why.error(), "InvalidSize");
+        assert_eq!(
+            why,
+            BlobRefused::Size {
+                stored: BYTES.len() as u64,
+                got: BYTES.len() as u64 + 1
+            }
+        );
     }
 }

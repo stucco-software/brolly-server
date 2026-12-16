@@ -373,6 +373,13 @@ async fn attempts(
                 (seen, Some(write)) => (vec![write], seen),
             },
         };
+        // Media (stage 4d, P7): every blob ref names a blob the pod holds
+        // for it, checked under the lock, before anything is committed.
+        if state.media_sync {
+            crate::media::verify_writes(state, user, &writes)
+                .await
+                .map_err(Refused::Repo)?;
+        }
         let Prepared {
             applied,
             catch_up,
