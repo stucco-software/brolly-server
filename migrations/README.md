@@ -12,6 +12,7 @@ tracks what applied.
 | `atproto_*` | `brolly-atproto` |
 | `ap_*` | `brolly-activitypub` |
 | `mastodon_*` | `brolly-mastodon` |
+| `media_*` | `brolly-server` |
 
 ## Rules
 
