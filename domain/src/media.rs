@@ -253,6 +253,63 @@ pub fn is_storable_type(media_type: &str) -> bool {
     is_allowed_media_type(media_type) || ALLOWED_DOCUMENT_TYPES.contains(&media_type)
 }
 
+/// What `uploadBlob` takes beyond the media list (stage 4d, spec P4, D24).
+pub const BLOB_EXTRA_TYPES: &[&str] = &["video/quicktime", "text/vtt"];
+
+/// What `uploadBlob` alone accepts (stage 4d, spec P4, D24): the media list
+/// plus [`BLOB_EXTRA_TYPES`]. [`ALLOWED_MEDIA_TYPES`] is unchanged, so Solid,
+/// Mastodon and the advertised configuration don't move.
+pub fn is_blob_type(media_type: &str) -> bool {
+    is_allowed_media_type(media_type) || BLOB_EXTRA_TYPES.contains(&media_type)
+}
+
+/// The type a prefix's magic bytes name (stage 4d, P4), from a fixed table.
+/// `None` when the prefix names nothing this table knows, or is too short
+/// to tell.
+pub fn sniff(prefix: &[u8]) -> Option<&'static str> {
+    // `&b"…"[..]`, not `b"…"`: `get` gives `Option<&[u8]>`, and
+    // `Option<&[u8; 4]>` is a different type that `==` won't compare with it.
+    let ftyp = prefix.get(4..8) == Some(&b"ftyp"[..]);
+    let brand = prefix.get(8..12);
+    let text = prefix.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(prefix);
+    match prefix {
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some("image/png"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
+        [0x1A, 0x45, 0xDF, 0xA3, ..] => Some("video/webm"),
+        _ if ftyp && matches!(brand, Some(b"avif" | b"avis")) => Some("image/avif"),
+        _ if ftyp && brand == Some(&b"qt  "[..]) => Some("video/quicktime"),
+        // HEIF stills (an iPhone photo) are ISO-BMFF too. They are no video:
+        // leave them to the declared type, which the blob list then judges.
+        _ if ftyp
+            && matches!(
+                brand,
+                Some(b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"mif1" | b"msf1")
+            ) =>
+        {
+            None
+        }
+        _ if ftyp => Some("video/mp4"),
+        _ if text.starts_with(b"WEBVTT") => Some("text/vtt"),
+        _ => None,
+    }
+}
+
 /// The type a binary is recorded and served with, from the `Content-Type` it
 /// was sent with: the bare type, plus `; charset=…` when the type is textual
 /// and one was sent (ADR 0018). A page's charset is part of what it is — a
@@ -533,6 +590,66 @@ mod tests {
             Some("MiB") => 1 << 20,
             Some("KiB") => 1 << 10,
             _ => 1,
+        }
+    }
+
+    // --- stage 4d: uploadBlob's list and the sniff table ---------------------
+
+    #[test]
+    fn sniff_knows_each_table_entry() {
+        let iso = |brand: &[u8; 4]| {
+            let mut prefix = vec![0, 0, 0, 0x18];
+            prefix.extend_from_slice(b"ftyp");
+            prefix.extend_from_slice(brand);
+            prefix.extend_from_slice(&[0; 8]);
+            prefix
+        };
+        let cases: Vec<(Vec<u8>, Option<&str>)> = vec![
+            (vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10], Some("image/jpeg")),
+            (b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec(), Some("image/png")),
+            (b"GIF87a....".to_vec(), Some("image/gif")),
+            (b"GIF89a....".to_vec(), Some("image/gif")),
+            (b"RIFF\x24\0\0\0WEBPVP8 ".to_vec(), Some("image/webp")),
+            (vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F], Some("video/webm")),
+            (iso(b"avif"), Some("image/avif")),
+            (iso(b"avis"), Some("image/avif")),
+            (iso(b"qt  "), Some("video/quicktime")),
+            (iso(b"isom"), Some("video/mp4")),
+            (iso(b"mp42"), Some("video/mp4")),
+            (iso(b"heic"), None),
+            (iso(b"mif1"), None),
+            (
+                b"WEBVTT\n\n00:00.000 --> 00:01.000".to_vec(),
+                Some("text/vtt"),
+            ),
+            (b"\xEF\xBB\xBFWEBVTT\n".to_vec(), Some("text/vtt")),
+            (b"plain text".to_vec(), None),
+        ];
+        for (prefix, expected) in cases {
+            assert_eq!(sniff(&prefix), expected, "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn a_prefix_too_short_to_decide_sniffs_nothing() {
+        assert_eq!(sniff(&[0xFF, 0xD8]), None);
+        assert_eq!(sniff(b"RIFF"), None);
+        assert_eq!(sniff(b""), None);
+    }
+
+    #[test]
+    fn blob_types_are_the_media_list_plus_exactly_quicktime_and_vtt() {
+        let extra = ["video/quicktime", "text/vtt"];
+        for t in ALLOWED_MEDIA_TYPES
+            .iter()
+            .chain(ALLOWED_DOCUMENT_TYPES)
+            .chain(&["video/quicktime", "text/vtt", "application/x-msdownload"])
+        {
+            assert_eq!(
+                is_blob_type(t),
+                ALLOWED_MEDIA_TYPES.contains(t) || extra.contains(t),
+                "{t}"
+            );
         }
     }
 }

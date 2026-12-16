@@ -49,6 +49,8 @@ pub const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
 /// to render a lock on a profile — so it federates without translation.
 pub const AS2_MANUALLY_APPROVES: &str =
     "https://www.w3.org/ns/activitystreams#manuallyApprovesFollowers";
+/// An actor's header image (stage 4d, P8), beside `as:icon`.
+pub const AS2_IMAGE: &str = "https://www.w3.org/ns/activitystreams#image";
 
 /// Mastodon's own extensions, in their namespace rather than ours. Inventing
 /// private terms for things the ecosystem already names is how a profile stops
@@ -105,6 +107,15 @@ pub const BROLLY_LAYOUT: &str = "https://brolly.id/ns#layout";
 pub const BROLLY_BLOB_DIGEST: &str = "https://brolly.id/ns#blobDigest";
 pub const BROLLY_MEDIA_TYPE: &str = "https://brolly.id/ns#mediaType";
 pub const BROLLY_BYTE_SIZE: &str = "https://brolly.id/ns#byteSize";
+
+/// An upload's alt text, in its `.meta` (Mastodon's description).
+pub const BROLLY_ALT_TEXT: &str = "https://brolly.id/ns#altText";
+/// A protocol upload's mark, in its `.meta` (stage 4d, P3): which protocol
+/// uploaded it, and when.
+pub const BROLLY_UPLOADED_VIA: &str = "https://brolly.id/ns#uploadedVia";
+pub const BROLLY_UPLOADED_AT: &str = "https://brolly.id/ns#uploadedAt";
+pub const BROLLY_VIA_ATPROTO: &str = "https://brolly.id/ns#ATProto";
+pub const BROLLY_VIA_MASTODON: &str = "https://brolly.id/ns#Mastodon";
 
 // --- contained resource metadata (stage 5b, H13) ---------------------------
 
@@ -251,6 +262,11 @@ mod tests {
             BROLLY_BLOB_DIGEST,
             BROLLY_MEDIA_TYPE,
             BROLLY_BYTE_SIZE,
+            BROLLY_ALT_TEXT,
+            BROLLY_UPLOADED_VIA,
+            BROLLY_UPLOADED_AT,
+            BROLLY_VIA_ATPROTO,
+            BROLLY_VIA_MASTODON,
         ] {
             assert!(term.starts_with(BROLLY), "{term}");
         }

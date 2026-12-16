@@ -1288,3 +1288,103 @@ fn a_put_into_a_large_container_keeps_every_member() {
         Kind::Container
     );
 }
+
+// --- stage 4d: lookup by digest, and links ---------------------------------------
+
+#[test]
+fn resources_with_digest_finds_every_binary_naming_it() {
+    let (_dir, stores) = manager(60);
+    let pod = provisioned(&stores);
+    let same = blob(&pod, b"the same bytes");
+    let other = blob(&pod, b"other bytes");
+    pod.write(|w| {
+        w.put(&at("b.png"), Content::Binary(same.clone()))?;
+        w.put(&at("a.png"), Content::Binary(same.clone()))?;
+        w.put(&at("c.png"), Content::Binary(other.clone()))?;
+        Ok(())
+    })
+    .unwrap();
+    let found = pod.read(|r| r.resources_with_digest(&same.digest)).unwrap();
+    assert_eq!(found, [at("a.png"), at("b.png")]);
+    assert!(
+        pod.read(|r| r.resources_with_digest(&"0".repeat(64)))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// `<doc> ex:says <object>` (or the literal), in `doc`'s graph.
+fn names(doc: &str, object: Term) -> Quad {
+    Quad::new(
+        NamedOrBlankNode::NamedNode(node(doc)),
+        node(SAYS),
+        object,
+        GraphName::NamedNode(node(doc)),
+    )
+}
+
+fn a_binary(pod: &Pod, path: &str) -> String {
+    let meta = blob(pod, path.as_bytes());
+    pod.write(|w| w.put(&at(path), Content::Binary(meta)).map(|_| ()))
+        .unwrap();
+    at(path)
+}
+
+#[test]
+fn is_linked_sees_an_iri_object_in_a_document() {
+    let (_dir, stores) = manager(60);
+    let pod = provisioned(&stores);
+    let file = a_binary(&pod, "media/x");
+    assert!(!pod.read(|r| r.is_linked(&file)).unwrap());
+    let doc = at("post");
+    pod.write(|w| {
+        w.put(
+            &doc,
+            Content::Rdf(&[names(&doc, Term::NamedNode(node(&file)))]),
+        )
+        .map(|_| ())
+    })
+    .unwrap();
+    assert!(pod.read(|r| r.is_linked(&file)).unwrap());
+}
+
+#[test]
+fn is_linked_sees_a_plain_literal_naming_the_iri() {
+    let (_dir, stores) = manager(60);
+    let pod = provisioned(&stores);
+    let file = a_binary(&pod, "media/y");
+    let doc = at("note");
+    pod.write(|w| {
+        w.put(
+            &doc,
+            Content::Rdf(&[names(
+                &doc,
+                Term::Literal(Literal::new_simple_literal(&file)),
+            )]),
+        )
+        .map(|_| ())
+    })
+    .unwrap();
+    assert!(pod.read(|r| r.is_linked(&file)).unwrap());
+}
+
+#[test]
+fn contains_its_own_acl_and_its_own_meta_do_not_link() {
+    let (_dir, stores) = manager(60);
+    let pod = provisioned(&stores);
+    let file = a_binary(&pod, "media/z");
+    let acl = format!("{file}.acl");
+    let grant = Quad::new(
+        NamedOrBlankNode::NamedNode(node(&format!("{acl}#owner"))),
+        node("http://www.w3.org/ns/auth/acl#accessTo"),
+        Term::NamedNode(node(&file)),
+        GraphName::NamedNode(node(&acl)),
+    );
+    pod.write(|w| {
+        w.put(&acl, Content::Auxiliary(&[grant]))?;
+        w.set_description(&file, &[describes(&file, "alt text")])?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!pod.read(|r| r.is_linked(&file)).unwrap());
+}

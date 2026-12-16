@@ -826,13 +826,6 @@ fn media_iri(username: &str, base_domain: &str, id: &str) -> String {
     format!("https://{username}.{base_domain}/~/media/{id}")
 }
 
-/// Alt text, stored on the media resource itself.
-///
-/// It has to live somewhere the resource can be read back from *before* it is
-/// attached, because `PUT /api/v1/media/{id}` is how clients set a description
-/// while the composer is still open.
-const ALT_TEXT: &str = "https://brolly.id/ns#altText";
-
 /// The `Subject` a member's own API call acts as.
 ///
 /// Built so media writes go through the same WAC evaluation as every other
@@ -1091,14 +1084,10 @@ fn alt_text_quad(iri: &str, text: &str) -> oxigraph_model::Quad {
     use oxigraph_model::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
     Quad::new(
         NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(iri)),
-        NamedNode::new_unchecked(ALT_TEXT),
+        NamedNode::new_unchecked(brolly_domain::vocab::BROLLY_ALT_TEXT),
         Term::Literal(Literal::new_simple_literal(text)),
         GraphName::NamedNode(NamedNode::new_unchecked(format!("{iri}.meta"))),
     )
-}
-
-fn alt_text(pod: &impl PodRead, iri: &str) -> Option<String> {
-    brolly_store::collection::literal_in(pod, iri, ALT_TEXT, &format!("{iri}.meta"))
 }
 
 /// True when a stored binary's type is one an attachment may be. The
@@ -1138,7 +1127,7 @@ fn media(pod: &Pod, iri: &str) -> Result<Option<Media>, StoreError> {
             // Bare: an attachment's type is what federates, and a charset
             // is the pod's business, not the post's.
             media_type: brolly_domain::syntax::media_type_of(&blob.media_type).to_string(),
-            description: alt_text(r, iri),
+            description: brolly_store::media::alt(r, iri),
         }))
     })
 }

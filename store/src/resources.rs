@@ -125,6 +125,53 @@ pub trait PodRead: sealed::Sealed {
         Ok(members)
     }
 
+    /// Every resource whose record names `digest` (stage 4d, spec P2),
+    /// sorted. An indexed pattern on `brolly:blobDigest` in the metadata
+    /// graph.
+    fn resources_with_digest(&self, digest: &str) -> Result<Vec<String>, StoreError> {
+        let literal = Term::Literal(Literal::new_simple_literal(digest));
+        let mut found = Vec::new();
+        for quad in self.quads_for_pattern(
+            None,
+            Some(iri(vocab::BROLLY_BLOB_DIGEST).as_ref()),
+            Some(literal.as_ref()),
+            Some(metadata_graph().as_ref()),
+        ) {
+            if let NamedOrBlankNode::NamedNode(subject) = quad?.subject {
+                found.push(subject.into_string());
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    /// Whether any quad names `resource` as its object, as an IRI or a plain
+    /// literal, in any graph but the metadata graph (where its container's
+    /// `ldp:contains` names every resource) and its own `.acl` and `.meta`
+    /// (stage 4d, spec P9). Indexed patterns, object bound.
+    fn is_linked(&self, resource: &str) -> Result<bool, StoreError> {
+        let skip = [
+            METADATA_GRAPH.to_string(),
+            format!("{resource}.acl"),
+            format!("{resource}.meta"),
+        ];
+        let node = Term::NamedNode(iri(resource));
+        let text = Term::Literal(Literal::new_simple_literal(resource));
+        for object in [&node, &text] {
+            for quad in self.quads_for_pattern(None, None, Some(object.as_ref()), None) {
+                let quad = quad?;
+                let elsewhere = match &quad.graph_name {
+                    GraphName::NamedNode(g) => !skip.iter().any(|s| s == g.as_str()),
+                    _ => true,
+                };
+                if elsewhere {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// The pod's storage root, from `<root> a pim:Storage` in the metadata.
     fn storage_root(&self) -> Result<Option<String>, StoreError> {
         let first = self

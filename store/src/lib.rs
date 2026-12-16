@@ -19,6 +19,7 @@ pub mod blobs;
 pub mod collection;
 pub mod index;
 pub mod manager;
+pub mod media;
 pub mod reserved;
 pub mod resources;
 pub mod write;
