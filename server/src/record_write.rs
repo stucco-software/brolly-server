@@ -1190,6 +1190,42 @@ pub mod seam {
         fire(&AFTER_BUILD, member).await;
     }
 
+    type SyncHook = Box<dyn FnMut() + Send>;
+
+    static AFTER_PLACE: Mutex<BTreeMap<Uuid, (usize, SyncHook)>> = Mutex::new(BTreeMap::new());
+
+    /// Run `hook` in each of `member`'s next `times` streamed writes, between
+    /// the first `place` and the first pod write (stage 4d, P1): the one
+    /// window where a concurrent release turns into `BlobMissing`.
+    /// Synchronous, because it fires on the blocking pool.
+    pub fn after_place(member: Uuid, times: usize, hook: impl FnMut() + Send + 'static) {
+        if times == 0 {
+            return;
+        }
+        AFTER_PLACE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(member, (times, Box::new(hook)));
+    }
+
+    /// The upload helper's seam. The map's lock is never held across the hook.
+    pub(crate) fn run_after_place(member: Uuid) {
+        let taken = AFTER_PLACE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&member);
+        let Some((times, mut hook)) = taken else {
+            return;
+        };
+        hook();
+        if times > 1 {
+            AFTER_PLACE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(member, (times - 1, hook));
+        }
+    }
+
     fn arm<F, Fut>(map: &'static Hooks, member: Uuid, times: usize, mut hook: F)
     where
         F: FnMut() -> Fut + Send + 'static,

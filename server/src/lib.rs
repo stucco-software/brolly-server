@@ -42,6 +42,7 @@ pub mod relay;
 pub mod social;
 pub mod solid_oidc;
 pub mod tls;
+pub mod upload;
 pub mod xrpc;
 
 /// Everything a handler needs. Composed here because `server` is the only crate

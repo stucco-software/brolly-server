@@ -217,6 +217,21 @@ pub(crate) async fn within_quota(state: &AppState, user: &User, incoming: usize)
     }
 }
 
+/// The room left under the member's quota, measured once (the walk
+/// `within_quota` makes). `None` when the walk failed: fail open, as
+/// `within_quota` does (stage 4d, P1). `pub`: the upload surfaces across the
+/// crate call it.
+pub async fn quota_room(state: &AppState, user: &User) -> Option<u64> {
+    let quota = user.quota(state.pod_quota_bytes);
+    match pod_bytes(state, user.id).await {
+        Ok(used) => Some(quota.saturating_sub(used)),
+        Err(e) => {
+            tracing::error!(error = %e, user = %user.id, "could not measure the pod for its quota");
+            None
+        }
+    }
+}
+
 /// Bytes on disk for each of `members`' pods, in order. The measure is a
 /// directory walk — blocking filesystem I/O — so it runs on the blocking
 /// pool, never on the async worker serving the request; one task for the
