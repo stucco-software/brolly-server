@@ -6225,3 +6225,398 @@ async fn a_range_head_is_206_with_the_ranges_length_and_no_body() {
     assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 10-19/100");
     assert!(body_bytes(response).await.is_empty());
 }
+
+// --- streaming uploads (stage 4d, P1) ----------------------------------------------
+
+const OVER_LIMIT_TEXT: &str = "Failed to buffer the request body: length limit exceeded";
+
+impl Harness {
+    fn blob_dir(&self) -> std::path::PathBuf {
+        self._dir
+            .path()
+            .join("users")
+            .join(self.user.to_string())
+            .join("blobs")
+    }
+
+    /// Every upload temp left in `incoming/`.
+    fn upload_temps(&self) -> Vec<String> {
+        match std::fs::read_dir(self.blob_dir().join("incoming")) {
+            Ok(entries) => entries
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Every digest placed in the blob fanout.
+    fn placed_digests(&self) -> Vec<String> {
+        let mut digests = Vec::new();
+        let Ok(fanouts) = std::fs::read_dir(self.blob_dir()) else {
+            return digests;
+        };
+        for fanout in fanouts {
+            let fanout = fanout.unwrap();
+            let prefix = fanout.file_name().to_string_lossy().into_owned();
+            if prefix == "incoming" || !fanout.file_type().unwrap().is_dir() {
+                continue;
+            }
+            for file in std::fs::read_dir(fanout.path()).unwrap() {
+                let name = file.unwrap().file_name().to_string_lossy().into_owned();
+                if !name.contains(".tmp-") {
+                    digests.push(format!("{prefix}{name}"));
+                }
+            }
+        }
+        digests.sort();
+        digests
+    }
+}
+
+/// A body that fails the test if anything reads it.
+fn untouchable_body() -> Body {
+    Body::from_stream(futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+            panic!("the body was read")
+        },
+    ))
+}
+
+/// A body in several chunks, so a cutoff can fall mid-stream.
+fn chunked_body(bytes: &[u8], chunk: usize) -> Body {
+    let parts: Vec<Result<axum::body::Bytes, std::io::Error>> = bytes
+        .chunks(chunk)
+        .map(|c| Ok(axum::body::Bytes::copy_from_slice(c)))
+        .collect();
+    Body::from_stream(futures_util::stream::iter(parts))
+}
+
+fn upload(
+    method: &str,
+    path: &str,
+    session: Option<&str>,
+    content_type: &str,
+    extra: &[(&str, &str)],
+    body: Body,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, HOST)
+        .header(header::CONTENT_TYPE, content_type);
+    if let Some(session) = session {
+        builder = builder.header(header::COOKIE, format!("{SESSION_COOKIE}={session}"));
+    }
+    for (name, value) in extra {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(body).unwrap()
+}
+
+#[tokio::test]
+async fn a_declared_length_over_the_limit_is_413_before_the_pod_is_resolved() {
+    let h = harness_with(1024).await;
+    let anonymous = upload(
+        "PUT",
+        "/~/big.png",
+        None,
+        "image/png",
+        &[("content-length", "1025")],
+        untouchable_body(),
+    );
+    let (status, body, _) = run(h.router.clone(), anonymous).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body, OVER_LIMIT_TEXT);
+
+    let mut nobody = upload(
+        "PUT",
+        "/~/big.png",
+        Some(&h.session),
+        "image/png",
+        &[("content-length", "1025")],
+        untouchable_body(),
+    );
+    nobody
+        .headers_mut()
+        .insert(header::HOST, "nobody.brolly.test".parse().unwrap());
+    let (status, body, _) = run(h.router.clone(), nobody).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body, OVER_LIMIT_TEXT);
+}
+
+#[tokio::test]
+async fn a_streamed_put_over_the_upload_limit_is_413_with_no_temp_left() {
+    let h = harness_with(1024).await;
+    let request = upload(
+        "PUT",
+        "/~/big.png",
+        Some(&h.session),
+        "image/png",
+        &[],
+        Body::from(vec![7u8; 1025]),
+    );
+    let (status, body, _) = run(h.router.clone(), request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body, OVER_LIMIT_TEXT);
+    assert!(h.upload_temps().is_empty());
+    assert!(h.placed_digests().is_empty());
+}
+
+#[tokio::test]
+async fn a_streamed_put_without_content_length_over_the_limit_is_413() {
+    let h = harness_with(1024).await;
+    let request = upload(
+        "PUT",
+        "/~/big.png",
+        Some(&h.session),
+        "image/png",
+        &[],
+        chunked_body(&[7u8; 2000], 100),
+    );
+    let (status, body, _) = run(h.router.clone(), request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body, OVER_LIMIT_TEXT);
+    assert!(h.upload_temps().is_empty());
+}
+
+#[tokio::test]
+async fn a_declared_over_quota_binary_is_507_even_to_a_stranger() {
+    let h = harness_sized(brolly_domain::media::MAX_UPLOAD_BYTES, 2 * 1024 * 1024).await;
+    let stranger = member_session(&h, "mallory").await;
+    let length = (2 * 1024 * 1024).to_string();
+    let request = upload(
+        "PUT",
+        "/~/big.png",
+        Some(&stranger),
+        "image/png",
+        &[("content-length", &length)],
+        untouchable_body(),
+    );
+    let (status, _, _) = run(h.router.clone(), request).await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+}
+
+#[tokio::test]
+async fn a_streamed_put_that_crosses_the_quota_is_507_with_no_temp_left() {
+    let h = harness_sized(brolly_domain::media::MAX_UPLOAD_BYTES, 2 * 1024 * 1024).await;
+    let request = upload(
+        "PUT",
+        "/~/big.png",
+        Some(&h.session),
+        "image/png",
+        &[],
+        chunked_body(&vec![7u8; 2 * 1024 * 1024], 64 * 1024),
+    );
+    let (status, _, _) = run(h.router.clone(), request).await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    assert!(h.upload_temps().is_empty());
+    assert!(h.placed_digests().is_empty());
+}
+
+#[tokio::test]
+async fn a_disallowed_binary_is_415_before_any_byte_is_stored() {
+    let h = harness().await;
+    let request = upload(
+        "PUT",
+        "/~/tool.exe",
+        Some(&h.session),
+        "application/x-msdownload",
+        &[],
+        untouchable_body(),
+    );
+    let (status, _, _) = run(h.router.clone(), request).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(h.placed_digests().is_empty());
+    assert!(h.upload_temps().is_empty());
+}
+
+#[tokio::test]
+async fn a_put_without_write_is_refused_with_nothing_on_disk() {
+    let h = harness().await;
+    let stranger = member_session(&h, "mallory").await;
+    let request = upload(
+        "PUT",
+        "/~/theirs.png",
+        Some(&stranger),
+        "image/png",
+        &[],
+        untouchable_body(),
+    );
+    let (status, _, _) = run(h.router.clone(), request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(h.placed_digests().is_empty());
+}
+
+#[tokio::test]
+async fn a_client_that_disconnects_mid_body_leaves_only_earlier_blobs() {
+    let h = harness().await;
+    put_binary(&h, "/~/kept.pdf", "application/pdf", patterned(100)).await;
+    let before = h.placed_digests();
+    let parts: Vec<Result<axum::body::Bytes, std::io::Error>> = vec![
+        Ok(axum::body::Bytes::from_static(b"0123456789")),
+        Err(std::io::Error::other("connection reset")),
+    ];
+    let request = upload(
+        "PUT",
+        "/~/cut.png",
+        Some(&h.session),
+        "image/png",
+        &[],
+        Body::from_stream(futures_util::stream::iter(parts)),
+    );
+    let (status, body, _) = run(h.router.clone(), request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.starts_with("Failed to buffer the request body: "),
+        "{body}"
+    );
+    assert_eq!(h.placed_digests(), before);
+    assert!(h.upload_temps().is_empty());
+}
+
+#[tokio::test]
+async fn a_put_whose_future_is_dropped_mid_body_leaves_no_temp() {
+    let h = harness().await;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    }));
+    let request = upload(
+        "PUT",
+        "/~/dropped.png",
+        Some(&h.session),
+        "image/png",
+        &[],
+        body,
+    );
+    let router = h.router.clone();
+    let task = tokio::spawn(async move { router.oneshot(request).await });
+    tx.send(Ok(axum::body::Bytes::from_static(b"0123456789")))
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while h.upload_temps().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the upload never began"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    task.abort();
+    let _ = task.await;
+    assert!(h.upload_temps().is_empty());
+    assert!(h.placed_digests().is_empty());
+    drop(tx);
+}
+
+#[tokio::test]
+async fn a_streamed_put_retries_once_when_identical_bytes_are_released_under_it() {
+    let h = harness().await;
+    let bytes = patterned(500);
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let placed = h.blob_dir().join(&digest[..2]).join(&digest[2..]);
+    // What a concurrent release does, in the one window it can.
+    brolly_server::record_write::seam::after_place(h.user, 1, move || {
+        std::fs::remove_file(&placed).unwrap();
+    });
+    let request = upload(
+        "PUT",
+        "/~/retried.png",
+        Some(&h.session),
+        "image/png",
+        &[],
+        Body::from(bytes.clone()),
+    );
+    let (status, body, _) = run(h.router.clone(), request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let response = owner_response(&h, "GET", "/~/retried.png", true, &[]).await;
+    assert_eq!(body_bytes(response).await, bytes);
+}
+
+#[tokio::test]
+async fn a_streamed_post_into_a_container_mints_a_binary_member() {
+    let h = harness().await;
+    let bytes = patterned(300);
+    let request = upload(
+        "POST",
+        "/~/",
+        Some(&h.session),
+        "image/png",
+        &[("slug", "picture")],
+        chunked_body(&bytes, 64),
+    );
+    let (status, body, headers) = run(h.router.clone(), request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let location = headers[header::LOCATION].to_str().unwrap().to_owned();
+    let path = location.strip_prefix(BASE).unwrap().to_owned();
+    let response = owner_response(&h, "GET", &path, true, &[]).await;
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(body_bytes(response).await, bytes);
+}
+
+#[tokio::test]
+async fn a_binary_post_to_a_document_is_still_405() {
+    let h = harness().await;
+    let (status, _, _) = h
+        .send("PUT", "/~/note", Some(("text/turtle", NOTE)), true)
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let request = upload(
+        "POST",
+        "/~/note",
+        Some(&h.session),
+        "image/png",
+        &[],
+        Body::from(patterned(10)),
+    );
+    let (status, _, headers) = run(h.router.clone(), request).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(headers.contains_key(header::ALLOW));
+    assert!(h.placed_digests().is_empty());
+}
+
+#[tokio::test]
+async fn rdf_put_patch_and_no_content_type_answer_exactly_as_before() {
+    let h = harness_with(1024).await;
+    let (status, _, _) = h
+        .send("PUT", "/~/doc", Some(("text/turtle", NOTE)), true)
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = h
+        .send("PUT", "/~/doc", Some(("text/turtle", NOTE)), true)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // RDF over the limit: axum's own 413, for an anonymous caller too,
+    // because it is buffered before the pod is resolved.
+    let big = format!("# {}\n", "x".repeat(2000));
+    for authed in [true, false] {
+        let (status, body, _) = h
+            .send("PUT", "/~/big", Some(("text/turtle", &big)), authed)
+            .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "authed: {authed}");
+        assert_eq!(body, OVER_LIMIT_TEXT);
+    }
+
+    let (status, _, _) = h
+        .send(
+            "PATCH",
+            "/~/doc",
+            Some((
+                "application/sparql-update",
+                "INSERT DATA { <#a> <https://example.org/b> \"c\" . }",
+            )),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _, _) = h.send_untyped("PUT", "/~/empty", "").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body, _) = h.send_untyped("PUT", "/~/untyped", "some bytes").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("Solid Protocol §2.1"), "{body}");
+}

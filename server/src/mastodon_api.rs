@@ -896,7 +896,11 @@ pub async fn upload_media(
         return error(StatusCode::FORBIDDEN, "This action requires write scope");
     }
 
-    let mut bytes: Option<Vec<u8>> = None;
+    let Ok(blobs) = state.stores.blobs(user.id) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "Upload failed");
+    };
+    let mut staged: Option<brolly_store::blobs::Staged> = None;
+    let mut unsupported: Option<String> = None;
     let mut media_type = String::new();
     let mut description: Option<String> = None;
     // The body limit (spec 4, H3) can fail at either multipart read — a
@@ -920,15 +924,60 @@ pub async fn upload_media(
                     .content_type()
                     .unwrap_or("application/octet-stream")
                     .to_string();
-                match field.bytes().await {
-                    Ok(b) => bytes = Some(b.to_vec()),
-                    Err(e) => match over_limit(&e) {
-                        Some(refusal) => {
-                            refused = Some(refusal);
-                            break;
-                        }
-                        None => bytes = None,
-                    },
+                // An attachment is media (ADR 0018, "Two lists, one gate"):
+                // the pod's gate stores documents too, so this is the one path
+                // that checks the media list on its own, now before a byte is
+                // read (stage 4d, P1).
+                let bare = brolly_domain::syntax::media_type_of(&media_type);
+                if !brolly_domain::media::is_allowed_media_type(bare) {
+                    unsupported = Some(bare.to_string());
+                    break;
+                }
+                // The pod's quota, the same one a Solid write is held to: same
+                // pod, same disk, whichever protocol wrote. Enforced as the
+                // bytes arrive, with the upload limit (stage 4d, P1).
+                let limits = crate::upload::Limits {
+                    size: state.max_upload_bytes as u64,
+                    quota_room: crate::pod::quota_room(&state, &user).await,
+                };
+                let chunks = futures_util::stream::unfold(field, |mut field| async move {
+                    field.chunk().await.transpose().map(|chunk| (chunk, field))
+                });
+                match crate::upload::stream_blob(Box::pin(chunks), &blobs, limits, None, |_| Ok(()))
+                    .await
+                {
+                    Ok(s) => staged = Some(s),
+                    Err(crate::upload::UploadError::Interrupted(e)) => {
+                        // Not a limit: "File can't be blank" below, as before.
+                        refused = over_limit(&e);
+                        break;
+                    }
+                    // The route's limit bounds the whole body, so it fires (as
+                    // `Interrupted`, above) before the file alone can pass the
+                    // same number; this is the backstop, answering the same.
+                    Err(crate::upload::UploadError::TooLarge { .. }) => {
+                        refused = Some(error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "Request payload is too large",
+                        ));
+                        break;
+                    }
+                    Err(crate::upload::UploadError::OverQuota) => {
+                        refused = Some(error(
+                            StatusCode::INSUFFICIENT_STORAGE,
+                            "The pod is at its quota",
+                        ));
+                        break;
+                    }
+                    Err(crate::upload::UploadError::Idle) => {
+                        refused = Some(error(StatusCode::REQUEST_TIMEOUT, "Upload stalled"));
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::error!(error = ?e, "media upload failed");
+                        refused = Some(error(StatusCode::INTERNAL_SERVER_ERROR, "Upload failed"));
+                        break;
+                    }
                 }
             }
             "description" => description = field.text().await.ok(),
@@ -938,19 +987,9 @@ pub async fn upload_media(
     if let Some(refused) = refused {
         return refused;
     }
-
-    let Some(bytes) = bytes.filter(|b| !b.is_empty()) else {
-        return error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Validation failed: File can't be blank",
-        );
-    };
-    // An attachment is media (ADR 0018, "Two lists, one gate"): the pod's
-    // gate stores documents too, so this is the one path that checks the
-    // media list on its own, before it. The same 415 the gate used to give,
-    // naming what was sent and what an attachment may be.
-    let bare_type = brolly_domain::syntax::media_type_of(&media_type);
-    if !brolly_domain::media::is_allowed_media_type(bare_type) {
+    // The same 415 the gate used to give, naming what was sent and what an
+    // attachment may be.
+    if let Some(bare_type) = unsupported {
         return error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             &format!(
@@ -959,11 +998,12 @@ pub async fn upload_media(
             ),
         );
     }
-    // The pod's quota, the same one a Solid write is held to: same pod,
-    // same disk, whichever protocol wrote.
-    if !crate::pod::within_quota(&state, &user, bytes.len()).await {
-        return error(StatusCode::INSUFFICIENT_STORAGE, "The pod is at its quota");
-    }
+    let Some(staged) = staged.filter(|s| s.byte_size() > 0) else {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Validation failed: File can't be blank",
+        );
+    };
 
     let id = status_id::mint_note_id();
     let path = format!("/~/media/{id}");
@@ -971,22 +1011,23 @@ pub async fn upload_media(
     let iri = media_iri(&user.username, &state.base_domain, &id);
     let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
     let subject = subject_for(&state, &user, &grant, via);
-    let alt = description.as_deref().filter(|d| !d.trim().is_empty());
+    let alt = description.clone().filter(|d| !d.trim().is_empty());
 
     let Ok(pod) = state.stores.pod(user.id) else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
     };
-    let blobs = state.stores.blobs(user.id).ok();
 
-    // The bytes go into the blob store first, outside the pod's lock, so an
-    // upload doesn't queue behind it on disk I/O. Then the resource and its alt
-    // text commit in one write, so a client never reads back an upload without
-    // the description it was sent with. The multipart awaits are all behind
-    // us, so nothing here holds the lock across one. `prepare` is the same
-    // choke point Solid PUTs pass through; the media-only check above is this
-    // route's own, because the gate stores documents too (ADR 0018).
-    let store_upload = || -> Result<(), brolly_solid::ldp::LdpError> {
-        let body = brolly_solid::ldp::prepare(blobs.as_ref(), &bytes, &media_type)?;
+    // The bytes are already staged; `with_placement` places them and runs the
+    // write in one blocking step. The resource and its alt text commit in one
+    // write, so a client never reads back an upload without the description
+    // it was sent with. The multipart awaits are all behind us, so nothing
+    // here holds the lock across one. A `BlobMissing` (identical bytes
+    // released by a delete between the two) places again and retries, once
+    // (spec 5a, R12).
+    let recorded = brolly_domain::media::recorded_type(&media_type);
+    let write_iri = iri.clone();
+    let stored = crate::upload::with_placement(staged, user.id, move |staged| {
+        let body = brolly_solid::ldp::Body::Binary(staged.meta(recorded.clone()));
         pod.write(|w| {
             // Not an HTTP precondition: this upload is a Mastodon call, not an
             // LDP one.
@@ -1003,18 +1044,20 @@ pub async fn upload_media(
                 brolly_solid::ldp::LdpError::BlobMissing => StoreError::BlobMissing,
                 e => StoreError::Backend(e.to_string()),
             })?;
-            if let Some(text) = alt {
-                w.set_description(&iri, &[alt_text_quad(&iri, text)])?;
+            if let Some(text) = alt.as_deref() {
+                w.set_description(&write_iri, &[alt_text_quad(&write_iri, text)])?;
             }
             Ok(())
         })
         .map_err(brolly_solid::ldp::LdpError::from)
-    };
-    // Identical bytes, released by a delete between the two steps above: write
-    // them again and retry, once (spec 5a, R12).
-    let stored = match store_upload() {
-        Err(brolly_solid::ldp::LdpError::BlobMissing) => store_upload(),
-        other => other,
+    })
+    .await;
+    let stored = match stored {
+        Ok((_staged, stored)) => stored,
+        Err(e) => {
+            tracing::error!(error = %e, "media upload panicked");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Upload failed");
+        }
     };
     if let Err(e) = stored {
         // The allow-list refusal is the client's to fix, not ours to log: the

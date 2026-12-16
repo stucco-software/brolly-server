@@ -734,8 +734,9 @@ async fn put_file(
     State(state): State<AppState>,
     Path((username, path)): Path<(String, String)>,
     headers: axum::http::HeaderMap,
-    body: Result<Bytes, BytesRejection>,
+    request: axum::extract::Request,
 ) -> Response {
+    use axum::extract::FromRequest as _;
     let target = match file_target(&state, &username, &path).await {
         Ok(target) => target,
         Err(response) => return *response,
@@ -743,86 +744,122 @@ async fn put_file(
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    let bare_type = brolly_domain::syntax::media_type_of(content_type);
-    if !FILE_TYPES.contains(&bare_type) {
+        .unwrap_or_default()
+        .to_owned();
+    let bare_type = brolly_domain::syntax::media_type_of(&content_type).to_owned();
+    if !FILE_TYPES.contains(&bare_type.as_str()) {
         return validation(
             "content_type",
             &format!("Content-Type must be one of: {}.", FILE_TYPES.join(", ")),
         );
     }
-    let bytes = match body {
-        Ok(bytes) => bytes,
-        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({ "error": "too_large", "max_bytes": MAX_FILE_BYTES })),
-            )
-                .into_response();
-        }
-        Err(rejection) => return validation("body", &rejection.body_text()),
+    let (Ok(pod), Ok(blobs)) = (
+        state.stores.pod(target.user.id),
+        state.stores.blobs(target.user.id),
+    ) else {
+        return server_error();
     };
-    if bytes.is_empty() {
-        return validation("body", "The body cannot be empty.");
-    }
-    // `put_in` parses RDF and reports a syntax error as a backend failure.
-    // Check here so bad Turtle is a 422, not a 500.
-    if bare_type == "text/turtle" {
+    let write = FileWrite {
+        pod,
+        base: target.base.clone(),
+        path: target.path.clone(),
+        root: target.root.clone(),
+        subject: target.subject.clone(),
+        member: webid::webid(&target.user.username, &state.base_domain),
+    };
+
+    let stored = if bare_type == "text/turtle" {
+        // RDF is parsed whole, as before.
+        let bytes = match Bytes::from_request(request, &state).await {
+            Ok(bytes) => bytes,
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                return too_large();
+            }
+            Err(rejection) => return validation("body", &rejection.body_text()),
+        };
+        if bytes.is_empty() {
+            return validation("body", "The body cannot be empty.");
+        }
+        // `put_in` parses RDF and reports a syntax error as a backend failure.
+        // Check here so bad Turtle is a 422, not a 500.
         let iri = format!("{}{}", target.base, target.path);
         if brolly_domain::syntax::parse(&bytes, brolly_domain::syntax::ReadFormat::Turtle, &iri)
             .is_err()
         {
             return validation("body", "The body must be valid Turtle.");
         }
-    }
-    if !crate::pod::within_quota(&state, &target.user, bytes.len()).await {
-        return (
-            StatusCode::INSUFFICIENT_STORAGE,
-            Json(json!({ "error": "quota_exceeded" })),
+        if !crate::pod::within_quota(&state, &target.user, bytes.len()).await {
+            return quota_exceeded();
+        }
+        let attempt = || -> Result<brolly_solid::ldp::Written, brolly_solid::ldp::LdpError> {
+            let body = brolly_solid::ldp::prepare(Some(&blobs), &bytes, &content_type)?;
+            write.put(&body)
+        };
+        // Identical bytes released by a delete between the two steps: write
+        // them again and retry once (spec 5a, R12).
+        match attempt() {
+            Err(brolly_solid::ldp::LdpError::BlobMissing) => attempt(),
+            other => other,
+        }
+    } else {
+        // A binary streams (stage 4d, P1), bounded by the file limit and the
+        // quota as the bytes arrive. Every type on `FILE_TYPES` is storable
+        // today; the check keeps the list safe to grow.
+        if !brolly_domain::media::is_storable_type(&bare_type) {
+            return validation("content_type", "That content type is not allowed.");
+        }
+        let limits = crate::upload::Limits {
+            size: MAX_FILE_BYTES as u64,
+            quota_room: crate::pod::quota_room(&state, &target.user).await,
+        };
+        let declared = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|v| v.trim().parse().ok());
+        let staged = match crate::upload::stream_blob(
+            request.into_body().into_data_stream(),
+            &blobs,
+            limits,
+            declared,
+            |_| Ok(()),
         )
-            .into_response();
-    }
-
-    let (Ok(pod), blobs) = (
-        state.stores.pod(target.user.id),
-        state.stores.blobs(target.user.id).ok(),
-    ) else {
-        return server_error();
-    };
-    let write = || -> Result<brolly_solid::ldp::Written, brolly_solid::ldp::LdpError> {
-        let body = brolly_solid::ldp::prepare(blobs.as_ref(), &bytes, content_type)?;
-        let container = format!("{}{FILE_ROOT}", target.root);
-        pod.write(|w| {
-            let written = brolly_solid::ldp::put_in(
-                w,
-                &target.base,
-                &target.path,
-                &target.subject,
-                &body,
-                &target.root,
-                &brolly_solid::conditional::Preconditions::NONE,
-            )
-            .map_err(|e| match e {
-                brolly_solid::ldp::LdpError::BlobMissing => StoreError::BlobMissing,
-                e => StoreError::Backend(e.to_string()),
-            })?;
-            // The put has made `bt/` if it was missing. Its ACL is made once
-            // and never overwritten: if the member has one, it stands.
-            let acl = format!("{container}.acl");
-            if w.meta(&acl)?.is_none() {
-                let member = webid::webid(&target.user.username, &state.base_domain);
-                let grant = crate::provision::public_read_container_acl(&container, &member);
-                w.put(&acl, Content::Auxiliary(&grant))?;
+        .await
+        {
+            Ok(staged) => staged,
+            Err(crate::upload::UploadError::TooLarge { .. }) => return too_large(),
+            Err(crate::upload::UploadError::OverQuota) => return quota_exceeded(),
+            Err(crate::upload::UploadError::Interrupted(e)) => {
+                return validation("body", &format!("Failed to buffer the request body: {e}"));
             }
-            Ok(written)
+            Err(crate::upload::UploadError::Idle) => {
+                return (
+                    StatusCode::REQUEST_TIMEOUT,
+                    Json(json!({ "error": "upload_stalled" })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                tracing::error!(error = ?e, "a service file upload could not be staged");
+                return server_error();
+            }
+        };
+        if staged.byte_size() == 0 {
+            return validation("body", "The body cannot be empty.");
+        }
+        let recorded = brolly_domain::media::recorded_type(&content_type);
+        match crate::upload::with_placement(staged, target.user.id, move |staged| {
+            write.put(&brolly_solid::ldp::Body::Binary(
+                staged.meta(recorded.clone()),
+            ))
         })
-        .map_err(brolly_solid::ldp::LdpError::from)
-    };
-    // Identical bytes released by a delete between the two steps: write them
-    // again and retry once (spec 5a, R12).
-    let stored = match write() {
-        Err(brolly_solid::ldp::LdpError::BlobMissing) => write(),
-        other => other,
+        .await
+        {
+            Ok((_staged, stored)) => stored,
+            Err(e) => {
+                tracing::error!(error = %e, "a service file write panicked");
+                return server_error();
+            }
+        }
     };
     match stored {
         Ok(brolly_solid::ldp::Written::Created) => (
@@ -839,6 +876,72 @@ async fn put_file(
             tracing::error!(error = %e, "service file write failed");
             server_error()
         }
+    }
+}
+
+/// A file over [`MAX_FILE_BYTES`].
+fn too_large() -> Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(json!({ "error": "too_large", "max_bytes": MAX_FILE_BYTES })),
+    )
+        .into_response()
+}
+
+/// A file the pod has no room for.
+fn quota_exceeded() -> Response {
+    (
+        StatusCode::INSUFFICIENT_STORAGE,
+        Json(json!({ "error": "quota_exceeded" })),
+    )
+        .into_response()
+}
+
+/// Everything a service file write needs, owned, so it can run on the
+/// blocking pool (stage 4d, P1).
+struct FileWrite {
+    pod: std::sync::Arc<brolly_store::resources::Pod>,
+    base: String,
+    path: String,
+    root: String,
+    subject: brolly_identity::Subject,
+    /// The member's WebID, for `bt/.acl`.
+    member: String,
+}
+
+impl FileWrite {
+    /// The member's own write of `body`, with `bt/`'s ACL made once.
+    fn put(
+        &self,
+        body: &brolly_solid::ldp::Body,
+    ) -> Result<brolly_solid::ldp::Written, brolly_solid::ldp::LdpError> {
+        let container = format!("{}{FILE_ROOT}", self.root);
+        self.pod
+            .write(|w| {
+                let written = brolly_solid::ldp::put_in(
+                    w,
+                    &self.base,
+                    &self.path,
+                    &self.subject,
+                    body,
+                    &self.root,
+                    &brolly_solid::conditional::Preconditions::NONE,
+                )
+                .map_err(|e| match e {
+                    brolly_solid::ldp::LdpError::BlobMissing => StoreError::BlobMissing,
+                    e => StoreError::Backend(e.to_string()),
+                })?;
+                // The put has made `bt/` if it was missing. Its ACL is made
+                // once and never overwritten: if the member has one, it stands.
+                let acl = format!("{container}.acl");
+                if w.meta(&acl)?.is_none() {
+                    let grant =
+                        crate::provision::public_read_container_acl(&container, &self.member);
+                    w.put(&acl, Content::Auxiliary(&grant))?;
+                }
+                Ok(written)
+            })
+            .map_err(brolly_solid::ldp::LdpError::from)
     }
 }
 

@@ -2043,3 +2043,122 @@ async fn writing_the_depiction_triple_grants_nothing_on_the_target() {
         fetched.body
     );
 }
+
+// --- streamed uploads (stage 4d, P1) -------------------------------------------------
+
+/// Every upload temp and placed digest in `user`'s blob directory.
+fn blob_files(h: &Harness, user: uuid::Uuid) -> (Vec<String>, Vec<String>) {
+    let dir = h
+        ._dir
+        .path()
+        .join("users")
+        .join(user.to_string())
+        .join("blobs");
+    let (mut temps, mut digests) = (Vec::new(), Vec::new());
+    let Ok(fanouts) = std::fs::read_dir(&dir) else {
+        return (temps, digests);
+    };
+    for fanout in fanouts {
+        let fanout = fanout.unwrap();
+        if !fanout.file_type().unwrap().is_dir() {
+            continue;
+        }
+        let prefix = fanout.file_name().to_string_lossy().into_owned();
+        for file in std::fs::read_dir(fanout.path()).unwrap() {
+            let name = file.unwrap().file_name().to_string_lossy().into_owned();
+            if prefix == "incoming" {
+                temps.push(name);
+            } else if !name.contains(".tmp-") {
+                digests.push(format!("{prefix}{name}"));
+            }
+        }
+    }
+    (temps, digests)
+}
+
+#[tokio::test]
+async fn a_streamed_upload_lands_with_its_alt_text() {
+    let h = harness().await;
+    let (_, token) = a_member(&h, "alice").await;
+    // The description after the file field: the file streams first, and the
+    // alt text still arrives in the same write.
+    let media_id = upload(&h, &token, Some("a dog, streamed")).await;
+    let got = get_media(&h, &token, &media_id).await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+    assert_eq!(got.json()["description"], "a dog, streamed");
+
+    // And before it.
+    let boundary = "----brollytest";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"description\"\r\n\r\nfirst\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\
+         Content-Type: image/png\r\n\r\nPNG-BYTES\r\n--{boundary}--\r\n"
+    );
+    let reply = send(
+        &h,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v2/media")
+            .header(header::HOST, BASE)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["description"], "first");
+}
+
+#[tokio::test]
+async fn an_upload_over_the_limit_is_413_with_no_temp_left() {
+    let h = harness_with(150).await;
+    let (user, token) = a_member(&h, "alice").await;
+    let reply = upload_typed(&h, &token, "image/png", &"x".repeat(400)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.json()["error"], "Request payload is too large");
+    let (temps, digests) = blob_files(&h, user);
+    assert!(temps.is_empty(), "{temps:?}");
+    assert!(digests.is_empty(), "{digests:?}");
+}
+
+#[tokio::test]
+async fn a_non_media_upload_is_415_before_any_byte_is_stored() {
+    let h = harness().await;
+    let (user, token) = a_member(&h, "alice").await;
+    let reply = upload_typed(&h, &token, "application/pdf", "%PDF-1.4").await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "{}",
+        reply.body
+    );
+    let (temps, digests) = blob_files(&h, user);
+    assert!(temps.is_empty(), "{temps:?}");
+    assert!(digests.is_empty(), "{digests:?}");
+}
+
+#[tokio::test]
+async fn an_empty_file_is_still_422() {
+    let h = harness().await;
+    let (_, token) = a_member(&h, "alice").await;
+    let reply = upload_typed(&h, &token, "image/png", "").await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.body
+    );
+    assert_eq!(
+        reply.json()["error"],
+        "Validation failed: File can't be blank"
+    );
+}

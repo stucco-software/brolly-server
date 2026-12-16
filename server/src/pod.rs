@@ -7,7 +7,7 @@
 //! `404` with no fallback. The catch-all lives *inside* the storage prefix, so
 //! it cannot shadow a protocol endpoint.
 
-use axum::extract::{OriginalUri, Path, State};
+use axum::extract::{FromRequest, OriginalUri, Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use brolly_authz::AccessMode;
@@ -28,6 +28,7 @@ use std::sync::Arc;
 use url::Url;
 
 use crate::AppState;
+use crate::upload::{Limits, UploadError, stream_blob};
 use oxigraph_model::NamedNode;
 
 /// Everything a pod request needs once the host and credential are resolved.
@@ -1680,37 +1681,145 @@ pub async fn put(
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Path(path): Path<String>,
-    body: axum::body::Bytes,
+    raw: axum::extract::Request,
 ) -> Response {
     let path = format!("/~/{path}");
-    let request = match resolve(&state, &headers, &method, &uri, &path).await {
+    // 1. A declared length over the limit: the extractor's 413, before
+    //    anything else, on either path (stage 4d, SPEC CONFLICT 19).
+    if declared_over_limit(&state, &headers) {
+        return over_limit();
+    }
+    if !streams(&headers) {
+        // 2. RDF, RDF/XML (refused inside, as before) or no Content-Type:
+        //    buffered *before* `resolve`, exactly where the extractor buffered
+        //    it, bounded by the route's `DefaultBodyLimit`, rejection and all.
+        let body = match axum::body::Bytes::from_request(raw, &state).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
+        let request = match resolve(&state, &headers, &method, &uri, &path).await {
+            Ok(r) => r,
+            Err(response) => return response,
+        };
+        return put_buffered(&state, &request, &headers, &path, body).await;
+    }
+    // 3. A binary: resolve, then the quota (a declared length over the room
+    //    is the 507 it always was, still before WAC and the type), then
+    //    `admit`, then stream (stage 4d, P1).
+    let target = match resolve(&state, &headers, &method, &uri, &path).await {
         Ok(r) => r,
         Err(response) => return response,
     };
-    // The quota, before the body is parsed or a lock is taken: a write the
-    // pod has no room for is refused as cheaply as a 404.
-    if !within_quota(&state, &request.user, body.len()).await {
+    let room = quota_room(&state, &target.user).await;
+    if let (Some(room), Some(n)) = (room, declared_length(&headers))
+        && n > room
+    {
         return quota_exceeded();
     }
-    let Some(content_type) = content_type(&headers, &body, true) else {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let resource = format!("{}{path}", target.base);
+    let recorded_type = match ldp::admit(
+        &target.pod,
+        &target.base,
+        &path,
+        &target.subject,
+        &target.storage_root,
+        AccessMode::Write,
+        ldp::put_is_rdf_only(&resource),
+        &content_type,
+    ) {
+        Ok(ldp::Admitted::Binary { recorded_type }) => recorded_type,
+        // `streams` ruled RDF out; a disagreement is ours.
+        Ok(ldp::Admitted::Rdf) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => return ldp_error(e, target.authenticated, &target.apex),
+    };
+    let staged = match stream_upload(&state, &target, &headers, room, raw).await {
+        Ok(staged) => staged,
+        Err(refused) => return refused,
+    };
+    let (pod, base, subject) = (
+        Arc::clone(&target.pod),
+        target.base.clone(),
+        target.subject.clone(),
+    );
+    let (root, webid, at) = (
+        target.storage_root.clone(),
+        target.webid.clone(),
+        path.clone(),
+    );
+    let conditions = preconditions(&headers);
+    let placed = crate::upload::with_placement(staged, target.user.id, move |staged| {
+        let finish = |w: &mut PodWrite<'_>, new: &ldp::NewCollection<'_>| {
+            give_a_new_collection_its_acl(w, new, &root, &webid)
+        };
+        ldp::put_prepared_if(
+            &pod,
+            &base,
+            &at,
+            &subject,
+            &ldp::Body::Binary(staged.meta(recorded_type.clone())),
+            &root,
+            &conditions,
+            &finish,
+        )
+    })
+    .await;
+    match placed {
+        Ok((_staged, written)) => put_answer(&target, &path, written),
+        Err(e) => {
+            tracing::error!(error = %e, "a streamed write panicked");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// A `PUT` whose body was buffered: what the handler did before streaming,
+/// from the quota check on, unchanged.
+async fn put_buffered(
+    state: &AppState,
+    request: &PodRequest,
+    headers: &HeaderMap,
+    path: &str,
+    body: axum::body::Bytes,
+) -> Response {
+    // The quota, before the body is parsed or a lock is taken: a write the
+    // pod has no room for is refused as cheaply as a 404.
+    if !within_quota(state, &request.user, body.len()).await {
+        return quota_exceeded();
+    }
+    let Some(content_type) = content_type(headers, &body, true) else {
         return missing_content_type();
     };
     let finish = |w: &mut PodWrite<'_>, new: &ldp::NewCollection<'_>| {
         give_a_new_collection_its_acl(w, new, &request.storage_root, &request.webid)
     };
 
-    match ldp::put_if(
+    let written = ldp::put_if(
         &request.pod,
         Some(&request.blobs),
         &request.base,
-        &path,
+        path,
         &request.subject,
         &body,
         content_type,
         &request.storage_root,
-        &preconditions(&headers),
+        &preconditions(headers),
         &finish,
-    ) {
+    );
+    put_answer(request, path, written)
+}
+
+/// A `PUT`'s answer, streamed or buffered.
+fn put_answer(
+    request: &PodRequest,
+    path: &str,
+    written: Result<ldp::Written, LdpError>,
+) -> Response {
+    match written {
         // LDP's rule, and what every Solid client branches on. The `Link` set
         // is H6's, from the same helper a GET uses, so a client that creates a
         // resource learns its kind without a second request.
@@ -1721,7 +1830,7 @@ pub async fn put(
             // A description that fails to read doesn't undo the write: the 201
             // and its `Location` still go out.
             if let Ok(description) =
-                ldp::describe(&request.pod, &request.base, &path, &request.subject)
+                ldp::describe(&request.pod, &request.base, path, &request.subject)
             {
                 apply(
                     &mut response,
@@ -1744,6 +1853,97 @@ pub async fn put(
     }
 }
 
+/// axum's own text for a body over `DefaultBodyLimit`: what `Bytes`'
+/// `LengthLimitError` rejection says (`axum-core` 0.5, "Failed to buffer the
+/// request body" + ": " + `http_body_util::LengthLimitError`'s Display).
+/// Every pod 413 answers with it, streamed or not, so a client can't tell
+/// the two paths apart (stage 4d, P1).
+const OVER_LIMIT: &str = "Failed to buffer the request body: length limit exceeded";
+
+fn over_limit() -> Response {
+    (StatusCode::PAYLOAD_TOO_LARGE, OVER_LIMIT).into_response()
+}
+
+/// A streamed upload's refusal on the Solid surface (stage 4d, P1).
+pub(crate) fn upload_refused<E: std::fmt::Display>(e: UploadError<E>) -> Response {
+    match e {
+        UploadError::TooLarge { .. } => over_limit(),
+        UploadError::OverQuota => quota_exceeded(),
+        // Unreachable here (`admit` made that refusal already); the same 415.
+        UploadError::Disallowed(t) => ldp_error(LdpError::ContentTypeNotAllowed(t), true, ""),
+        UploadError::Idle => {
+            tracing::debug!("an upload stalled");
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                [(header::CONNECTION, "close")],
+                "upload stalled",
+            )
+                .into_response()
+        }
+        // axum's text for a body that failed mid-read, which the extractor
+        // answered with before.
+        UploadError::Interrupted(e) => {
+            tracing::debug!(error = %e, "an upload was interrupted");
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Failed to buffer the request body: {e}"),
+            )
+                .into_response()
+        }
+        UploadError::Store(e) => {
+            tracing::error!(error = %e, "an upload could not be staged");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// The request's declared `Content-Length`, if it parses.
+fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// A declared `Content-Length` past the pod routes' upload limit.
+fn declared_over_limit(state: &AppState, headers: &HeaderMap) -> bool {
+    declared_length(headers).is_some_and(|n| n > state.max_upload_bytes as u64)
+}
+
+/// Whether a write's body streams: a declared `Content-Type` that is neither
+/// RDF we parse nor RDF/XML (which is refused, not stored). Everything else
+/// is buffered as before.
+fn streams(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|ct| !syntax::is_parseable_rdf(ct) && ldp::refuse_rdf_xml(ct).is_ok())
+}
+
+/// Stream a pod write's binary body into the blob store, bounded by the
+/// upload limit and `room` (stage 4d, P1).
+async fn stream_upload(
+    state: &AppState,
+    target: &PodRequest,
+    headers: &HeaderMap,
+    room: Option<u64>,
+    raw: axum::extract::Request,
+) -> Result<brolly_store::blobs::Staged, Response> {
+    let limits = Limits {
+        size: state.max_upload_bytes as u64,
+        quota_room: room,
+    };
+    stream_blob(
+        raw.into_body().into_data_stream(),
+        &target.blobs,
+        limits,
+        declared_length(headers),
+        |_| Ok(()),
+    )
+    .await
+    .map_err(upload_refused)
+}
+
 /// `POST /~/*path` — create a member of a container (spec 5c, H1–H4).
 ///
 /// `Slug` names the member when it can be made one safe segment; `Link
@@ -1752,54 +1952,169 @@ pub async fn put(
 /// carries the same `Link` set a creating `PUT` sends, so a client that just
 /// made a container learns its kind and its ACL IRI in the response that
 /// minted it.
+///
+/// A binary body to a container streams (stage 4d, P1), in `put`'s order.
+/// A POST to a document is buffered as before, and refused by `append_in`.
 pub async fn post(
     State(state): State<AppState>,
     method: Method,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Path(path): Path<String>,
-    body: axum::body::Bytes,
+    raw: axum::extract::Request,
 ) -> Response {
     let path = format!("/~/{path}");
-    let request = match resolve(&state, &headers, &method, &uri, &path).await {
+    if declared_over_limit(&state, &headers) {
+        return over_limit();
+    }
+    // `storage::is_container` checks exactly the trailing slash, and the
+    // base isn't known before `resolve`.
+    if !(path.ends_with('/') && streams(&headers)) {
+        let body = match axum::body::Bytes::from_request(raw, &state).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
+        let request = match resolve(&state, &headers, &method, &uri, &path).await {
+            Ok(r) => r,
+            Err(response) => return response,
+        };
+        return post_buffered(&state, &request, &headers, &path, body).await;
+    }
+    let target = match resolve(&state, &headers, &method, &uri, &path).await {
         Ok(r) => r,
         Err(response) => return response,
     };
-    // The quota, before the body is parsed or a lock is taken: a write the
-    // pod has no room for is refused as cheaply as a 404.
-    if !within_quota(&state, &request.user, body.len()).await {
+    let room = quota_room(&state, &target.user).await;
+    if let (Some(room), Some(n)) = (room, declared_length(&headers))
+        && n > room
+    {
         return quota_exceeded();
     }
-    let Some(content_type) = content_type(&headers, &body, true) else {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let requested = requested_kind(&headers);
+    let recorded_type = match ldp::admit(
+        &target.pod,
+        &target.base,
+        &path,
+        &target.subject,
+        &target.storage_root,
+        AccessMode::Append,
+        requested == ldp::RequestedKind::Container,
+        &content_type,
+    ) {
+        Ok(ldp::Admitted::Binary { recorded_type }) => recorded_type,
+        Ok(ldp::Admitted::Rdf) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => return ldp_error(e, target.authenticated, &target.apex),
+    };
+    let staged = match stream_upload(&state, &target, &headers, room, raw).await {
+        Ok(staged) => staged,
+        Err(refused) => return refused,
+    };
+    let slug = headers
+        .get("slug")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let (pod, base, subject) = (
+        Arc::clone(&target.pod),
+        target.base.clone(),
+        target.subject.clone(),
+    );
+    let (root, webid, at) = (
+        target.storage_root.clone(),
+        target.webid.clone(),
+        path.clone(),
+    );
+    let conditions = preconditions(&headers);
+    let placed = crate::upload::with_placement(staged, target.user.id, move |staged| {
+        let finish = |w: &mut PodWrite<'_>, new: &ldp::NewCollection<'_>| {
+            give_a_new_collection_its_acl(w, new, &root, &webid)
+        };
+        ldp::append_prepared_if(
+            &pod,
+            &base,
+            &at,
+            &subject,
+            &ldp::Body::Binary(staged.meta(recorded_type.clone())),
+            &root,
+            &conditions,
+            slug.as_deref(),
+            requested,
+            &finish,
+        )
+    })
+    .await;
+    match placed {
+        Ok((_staged, minted)) => post_answer(&target, &path, minted),
+        Err(e) => {
+            tracing::error!(error = %e, "a streamed write panicked");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// What a POST's `Link rel="type"` asked for.
+fn requested_kind(headers: &HeaderMap) -> ldp::RequestedKind {
+    if link_requests_container(headers) {
+        ldp::RequestedKind::Container
+    } else {
+        ldp::RequestedKind::Auto
+    }
+}
+
+/// A `POST` whose body was buffered: what the handler did before
+/// streaming, from the quota check on, unchanged.
+async fn post_buffered(
+    state: &AppState,
+    request: &PodRequest,
+    headers: &HeaderMap,
+    path: &str,
+    body: axum::body::Bytes,
+) -> Response {
+    // The quota, before the body is parsed or a lock is taken: a write the
+    // pod has no room for is refused as cheaply as a 404.
+    if !within_quota(state, &request.user, body.len()).await {
+        return quota_exceeded();
+    }
+    let Some(content_type) = content_type(headers, &body, true) else {
         return missing_content_type();
     };
     // Read before the write; `append_in` refuses a document-shaped target
     // (H3) before it validates either, so an unpostable target is refused
     // whatever the headers say.
     let slug = headers.get("slug").and_then(|value| value.to_str().ok());
-    let requested = if link_requests_container(&headers) {
-        ldp::RequestedKind::Container
-    } else {
-        ldp::RequestedKind::Auto
-    };
+    let requested = requested_kind(headers);
     let finish = |w: &mut PodWrite<'_>, new: &ldp::NewCollection<'_>| {
         give_a_new_collection_its_acl(w, new, &request.storage_root, &request.webid)
     };
 
-    match ldp::append_if(
+    let minted = ldp::append_if(
         &request.pod,
         Some(&request.blobs),
         &request.base,
-        &path,
+        path,
         &request.subject,
         &body,
         content_type,
         &request.storage_root,
-        &preconditions(&headers),
+        &preconditions(headers),
         slug,
         requested,
         &finish,
-    ) {
+    );
+    post_answer(request, path, minted)
+}
+
+/// A `POST`'s answer, streamed or buffered.
+fn post_answer(
+    request: &PodRequest,
+    path: &str,
+    minted: Result<ldp::Minted, LdpError>,
+) -> Response {
+    match minted {
         Ok(ldp::Minted { member, kind }) => {
             let mut response =
                 (StatusCode::CREATED, [(header::LOCATION, member.clone())]).into_response();
@@ -1825,7 +2140,7 @@ pub async fn post(
         // H3: `append_in` already ran the WAC check, so a caller with no mode
         // saw 401 or 403 before this. The `Allow` is the same builder `OPTIONS`
         // uses, and its `POST` line follows the same container-shape rule.
-        Err(LdpError::NotAPostTarget) => refuse_post(&request, &path),
+        Err(LdpError::NotAPostTarget) => refuse_post(request, path),
         Err(e) => ldp_error(e, request.authenticated, &request.apex),
     }
 }
@@ -1955,9 +2270,9 @@ pub async fn post_root(
     method: Method,
     uri: OriginalUri,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    raw: axum::extract::Request,
 ) -> Response {
-    post(state, method, uri, headers, Path(String::new()), body).await
+    post(state, method, uri, headers, Path(String::new()), raw).await
 }
 
 /// `PUT /~/`.
@@ -1973,9 +2288,9 @@ pub async fn put_root(
     method: Method,
     uri: OriginalUri,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    raw: axum::extract::Request,
 ) -> Response {
-    put(state, method, uri, headers, Path(String::new()), body).await
+    put(state, method, uri, headers, Path(String::new()), raw).await
 }
 
 /// `PATCH /~/`. See [`put_root`].

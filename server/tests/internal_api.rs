@@ -2,7 +2,7 @@
 //! runs the account lifecycle through.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode, header};
 use brolly_identity::db;
 use brolly_server::{AppState, FrontEnd, app};
@@ -1842,4 +1842,125 @@ async fn get_file_answers_a_single_range() {
     assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 10-19/100");
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(bytes.to_vec(), &payload[10..20]);
+}
+
+// --- streamed file writes (stage 4d, P1) -------------------------------------------
+
+#[tokio::test]
+async fn a_streamed_file_put_lands_and_reads_back() {
+    let (_db, _dir, router) = with_alice().await;
+    let payload: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+    let parts: Vec<Result<Bytes, std::io::Error>> = payload
+        .chunks(10_000)
+        .map(|c| Ok(Bytes::copy_from_slice(c)))
+        .collect();
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("{FILES}/bt/s/streamed.png"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(Body::from_stream(futures_util::stream::iter(parts)))
+        .unwrap();
+    let (status, _, _) = send(&router, request).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, content_type, bytes) =
+        send_raw(&router, get_file("bt/s/streamed.png", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content_type.as_deref(), Some("image/png"));
+    assert_eq!(bytes, payload);
+}
+
+#[tokio::test]
+async fn a_streamed_file_over_the_limit_is_the_too_large_json() {
+    let (_db, _dir, router) = with_alice().await;
+    let max = brolly_domain::media::MAX_UPLOAD_BYTES;
+    // Declared: refused before a byte is read.
+    let mut declared = file_call(
+        "PUT",
+        &format!("{FILES}/bt/big.png"),
+        Some("image/png"),
+        b"",
+        Some(TOKEN),
+        None,
+    );
+    *declared.body_mut() = Body::from_stream(futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<Bytes, std::io::Error>>> {
+            panic!("the body was read")
+        },
+    ));
+    declared.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        (max + 1).to_string().parse().unwrap(),
+    );
+    let (status, _, body) = send(&router, declared).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(json(&body)["error"], "too_large");
+    assert_eq!(json(&body)["max_bytes"], max);
+
+    // Undeclared, in chunks.
+    let parts: Vec<Result<Bytes, std::io::Error>> = (0..=max / (1024 * 1024))
+        .map(|_| Ok(Bytes::from(vec![0u8; 1024 * 1024])))
+        .collect();
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("{FILES}/bt/big.png"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(Body::from_stream(futures_util::stream::iter(parts)))
+        .unwrap();
+    let (status, _, body) = send(&router, request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(json(&body)["error"], "too_large");
+    let (status, _) = public_get(&router, "/~/bt/big.png").await;
+    assert_ne!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_empty_streamed_file_is_422() {
+    let (_db, _dir, router) = with_alice().await;
+    let (status, _, body) = send(&router, put_file("bt/empty.png", "image/png", b"")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(json(&body)["field"], "body");
+}
+
+#[tokio::test]
+async fn a_turtle_file_is_still_parsed_whole() {
+    let (_db, _dir, router) = with_alice().await;
+    let (status, _, body) = send(
+        &router,
+        put_file("bt/bad.ttl", "text/turtle", b"this is not turtle <"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(json(&body)["field"], "body");
+    let (status, _, _) = send(
+        &router,
+        put_file(
+            "bt/good.ttl",
+            "text/turtle",
+            br#"<> <https://example.org/title> "ok" ."#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn an_unknown_account_is_404_before_the_body_is_read() {
+    let (_db, _dir, router) = with_alice().await;
+    let mut request = file_call(
+        "PUT",
+        "/internal/v1/accounts/nobody/files/bt/a.png",
+        Some("image/png"),
+        b"",
+        Some(TOKEN),
+        None,
+    );
+    *request.body_mut() = Body::from_stream(futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<Bytes, std::io::Error>>> {
+            panic!("the body was read")
+        },
+    ));
+    let (status, _, _) = send(&router, request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
