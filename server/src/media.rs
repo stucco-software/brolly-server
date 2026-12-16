@@ -178,8 +178,12 @@ pub async fn store_protocol_upload(
     let media_type = media_type.to_string();
     let recorded = brolly_domain::media::recorded_type(&media_type);
 
-    let _held = state.member_locks.lock(user.id).await;
+    // The guard moves into the blocking work and drops only when it ends:
+    // held in this frame, a client that disconnects mid-await would release
+    // it while the pod write went on unlocked.
+    let held = state.member_locks.lock(user.id).await;
     let placed = crate::upload::with_placement(staged, user.id, move |staged| {
+        let _held = &held;
         let digest = staged.digest().to_string();
         pod.write(|w| {
             // Reuse: the same bytes, uploaded the same way, as the same type.

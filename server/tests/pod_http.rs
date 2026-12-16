@@ -6383,9 +6383,15 @@ async fn a_streamed_put_without_content_length_over_the_limit_is_413() {
 
 #[tokio::test]
 async fn a_declared_over_quota_binary_is_507_even_to_a_stranger() {
-    let h = harness_sized(brolly_domain::media::MAX_UPLOAD_BYTES, 2 * 1024 * 1024).await;
+    let h = harness().await;
     let stranger = member_session(&h, "mallory").await;
-    let length = (2 * 1024 * 1024).to_string();
+    // The room is a little over what the pod already holds, whatever
+    // provisioning put there; the declared body is past it.
+    let used = h.stores.pod_bytes(h.user).unwrap();
+    db::set_quota(&h._db.pool, h.user, Some((used + 64 * 1024) as i64), None)
+        .await
+        .unwrap();
+    let length = (128 * 1024).to_string();
     let request = upload(
         "PUT",
         "/~/big.png",
@@ -6400,14 +6406,20 @@ async fn a_declared_over_quota_binary_is_507_even_to_a_stranger() {
 
 #[tokio::test]
 async fn a_streamed_put_that_crosses_the_quota_is_507_with_no_temp_left() {
-    let h = harness_sized(brolly_domain::media::MAX_UPLOAD_BYTES, 2 * 1024 * 1024).await;
+    let h = harness().await;
+    // The room is a little over what the pod already holds, whatever
+    // provisioning put there; the streamed body crosses it.
+    let used = h.stores.pod_bytes(h.user).unwrap();
+    db::set_quota(&h._db.pool, h.user, Some((used + 64 * 1024) as i64), None)
+        .await
+        .unwrap();
     let request = upload(
         "PUT",
         "/~/big.png",
         Some(&h.session),
         "image/png",
         &[],
-        chunked_body(&vec![7u8; 2 * 1024 * 1024], 64 * 1024),
+        chunked_body(&vec![7u8; 256 * 1024], 64 * 1024),
     );
     let (status, _, _) = run(h.router.clone(), request).await;
     assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);

@@ -4461,9 +4461,17 @@ pub fn routes() -> Router<AppState> {
         // today's 501 into axum's 405 (stage 4d).
         .route(
             "/xrpc/com.atproto.repo.uploadBlob",
-            post(upload_blob)
-                .get(upload_blob_other)
+            get(upload_blob_other)
+                .post(upload_blob)
                 .put(upload_blob_other),
+        )
+        .route(
+            "/xrpc/com.atproto.sync.getBlob",
+            get(get_blob).post(get_blob_other).put(get_blob_other),
+        )
+        .route(
+            "/xrpc/com.atproto.sync.listBlobs",
+            get(list_blobs).post(list_blobs_other).put(list_blobs_other),
         )
         // Last, and a wildcard: literal segments match first.
         .route(

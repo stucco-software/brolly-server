@@ -803,14 +803,7 @@ async fn upload_blob_with_a_session_stores_a_marked_owner_only_file() {
             .unwrap(),
     )
     .await;
-    assert!(
-        matches!(
-            anonymous.status,
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-        ),
-        "{}",
-        anonymous.status
-    );
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
