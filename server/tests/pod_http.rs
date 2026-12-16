@@ -5934,3 +5934,294 @@ async fn nobody_else_gains_from_the_owners_access() {
     let (status, _, _) = h.send("PUT", "/~/sites/anon.html", page, false).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+// --- streaming reads (stage 4d, P1) ----------------------------------------------
+
+/// `len` bytes that differ position by position, so a range is checkable.
+fn patterned(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+/// PUT `bytes` as the owner, typed `content_type`; asserts it landed.
+async fn put_binary(h: &Harness, path: &str, content_type: &str, bytes: Vec<u8>) {
+    let request = Request::builder()
+        .method("PUT")
+        .uri(path)
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, format!("{SESSION_COOKIE}={}", h.session))
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(bytes))
+        .unwrap();
+    let (status, body, _) = run(h.router.clone(), request).await;
+    assert!(status.is_success(), "{path}: {status} {body}");
+}
+
+/// A request as the owner (or anonymously), with extra headers, answered
+/// as the raw response so a test can read the body frame by frame.
+async fn owner_response(
+    h: &Harness,
+    method: &str,
+    path: &str,
+    authed: bool,
+    extra: &[(&str, &str)],
+) -> axum::response::Response {
+    let session = authed.then_some(h.session.as_str());
+    h.router
+        .clone()
+        .oneshot(conditional_request(method, path, None, session, extra))
+        .await
+        .unwrap()
+}
+
+async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
+    response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec()
+}
+
+#[tokio::test]
+async fn a_binary_get_streams_the_same_bytes_with_content_length_and_accept_ranges() {
+    let h = harness().await;
+    let bytes = patterned(1000);
+    put_binary(&h, "/~/stream.pdf", "application/pdf", bytes.clone()).await;
+    let response = owner_response(&h, "GET", "/~/stream.pdf", true, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    assert_eq!(headers[header::CONTENT_TYPE], "application/pdf");
+    assert_eq!(headers[header::CONTENT_LENGTH], "1000");
+    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+    assert!(headers.contains_key(header::ETAG));
+    assert!(headers.contains_key(header::LAST_MODIFIED));
+    assert!(headers["wac-allow"].to_str().unwrap().contains("write"));
+    assert_eq!(body_bytes(response).await, bytes);
+}
+
+#[tokio::test]
+async fn a_binary_head_carries_the_same_headers_and_no_body() {
+    let h = harness().await;
+    put_binary(&h, "/~/head.pdf", "application/pdf", patterned(1000)).await;
+    let get = owner_response(&h, "GET", "/~/head.pdf", true, &[]).await;
+    let head = owner_response(&h, "HEAD", "/~/head.pdf", true, &[]).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    for name in [
+        header::CONTENT_TYPE,
+        header::CONTENT_LENGTH,
+        header::ACCEPT_RANGES,
+        header::ETAG,
+        header::LAST_MODIFIED,
+    ] {
+        assert_eq!(
+            head.headers().get(&name),
+            get.headers().get(&name),
+            "{name}"
+        );
+    }
+    assert!(body_bytes(head).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_single_range_is_206_with_content_range() {
+    let h = harness().await;
+    let bytes = patterned(1000);
+    put_binary(&h, "/~/range.pdf", "application/pdf", bytes.clone()).await;
+
+    let response =
+        owner_response(&h, "GET", "/~/range.pdf", true, &[("range", "bytes=10-19")]).await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        response.headers()[header::CONTENT_RANGE],
+        "bytes 10-19/1000"
+    );
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "10");
+    assert_eq!(body_bytes(response).await, &bytes[10..20]);
+
+    let response = owner_response(&h, "GET", "/~/range.pdf", true, &[("range", "bytes=-5")]).await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body_bytes(response).await, &bytes[995..]);
+}
+
+#[tokio::test]
+async fn a_range_past_the_end_is_416_with_the_length() {
+    let h = harness().await;
+    put_binary(&h, "/~/short.pdf", "application/pdf", patterned(100)).await;
+    let response =
+        owner_response(&h, "GET", "/~/short.pdf", true, &[("range", "bytes=100-")]).await;
+    assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes */100");
+}
+
+#[tokio::test]
+async fn two_ranges_get_the_full_200() {
+    let h = harness().await;
+    let bytes = patterned(100);
+    put_binary(&h, "/~/two.pdf", "application/pdf", bytes.clone()).await;
+    let response =
+        owner_response(&h, "GET", "/~/two.pdf", true, &[("range", "bytes=0-1,5-6")]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_bytes(response).await, bytes);
+}
+
+#[tokio::test]
+async fn if_range_with_the_current_etag_is_206_and_a_stale_one_the_full_200() {
+    let h = harness().await;
+    put_binary(&h, "/~/ifr.pdf", "application/pdf", patterned(100)).await;
+    let etag = h.etag("/~/ifr.pdf").await;
+    let response = owner_response(
+        &h,
+        "GET",
+        "/~/ifr.pdf",
+        true,
+        &[("range", "bytes=0-9"), ("if-range", &etag)],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let response = owner_response(
+        &h,
+        "GET",
+        "/~/ifr.pdf",
+        true,
+        &[("range", "bytes=0-9"), ("if-range", "\"stale.bin\"")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "100");
+}
+
+#[tokio::test]
+async fn if_none_match_still_answers_304_with_no_content_length() {
+    let h = harness().await;
+    put_binary(&h, "/~/cached.pdf", "application/pdf", patterned(100)).await;
+    let etag = h.etag("/~/cached.pdf").await;
+    let response = owner_response(
+        &h,
+        "GET",
+        "/~/cached.pdf",
+        true,
+        &[("if-none-match", &etag)],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+}
+
+#[tokio::test]
+async fn a_caller_without_read_who_sends_range_is_refused_never_206() {
+    let h = harness().await;
+    put_binary(&h, "/~/secret.pdf", "application/pdf", patterned(100)).await;
+    let response =
+        owner_response(&h, "GET", "/~/secret.pdf", false, &[("range", "bytes=0-9")]).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let stranger = member_session(&h, "mallory").await;
+    let response = h
+        .router
+        .clone()
+        .oneshot(conditional_request(
+            "GET",
+            "/~/secret.pdf",
+            None,
+            Some(&stranger),
+            &[("range", "bytes=0-9")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn an_rdf_document_ignores_range_and_has_no_accept_ranges() {
+    let h = harness().await;
+    let (status, _, _) = h
+        .send("PUT", "/~/note", Some(("text/turtle", NOTE)), true)
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let response = owner_response(&h, "GET", "/~/note", true, &[("range", "bytes=0-3")]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key(header::ACCEPT_RANGES));
+}
+
+#[tokio::test]
+async fn a_binary_larger_than_the_upload_limit_streams_in_several_frames() {
+    use futures_util::StreamExt as _;
+    let limit = 100_000;
+    let h = harness_with(limit).await;
+    let bytes = patterned(3 * limit);
+    // Through the store seam: no upload could carry this many bytes.
+    let digest = h.stores.blobs(h.user).unwrap().put(&bytes).unwrap();
+    let alice = brolly_identity::Subject::local(
+        h.user,
+        String::new(),
+        format!("{BASE}/profile#me"),
+        brolly_identity::Scope::parse("webid"),
+        brolly_identity::Via::Session,
+    );
+    h.stores
+        .pod(h.user)
+        .unwrap()
+        .write(|w| {
+            brolly_solid::ldp::put_in(
+                w,
+                BASE,
+                "/~/huge.pdf",
+                &alice,
+                &brolly_solid::ldp::Body::Binary(brolly_store::resources::BlobMeta {
+                    digest: digest.clone(),
+                    media_type: "application/pdf".into(),
+                    byte_size: bytes.len() as u64,
+                }),
+                ROOT,
+                &brolly_solid::conditional::Preconditions::NONE,
+            )
+            .map_err(|e| brolly_store::StoreError::Backend(e.to_string()))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let response = owner_response(&h, "GET", "/~/huge.pdf", true, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_LENGTH],
+        bytes.len().to_string().as_str()
+    );
+    let mut stream = response.into_body().into_data_stream();
+    let (mut frames, mut total) = (0, Vec::new());
+    while let Some(frame) = stream.next().await {
+        frames += 1;
+        total.extend_from_slice(&frame.unwrap());
+    }
+    assert!(frames > 1, "one frame: the body was collected");
+    assert_eq!(total, bytes);
+}
+
+#[tokio::test]
+async fn a_delete_while_a_get_streams_leaves_the_reader_every_byte() {
+    let h = harness().await;
+    let bytes = patterned(300_000);
+    put_binary(&h, "/~/going.pdf", "application/pdf", bytes.clone()).await;
+    let response = owner_response(&h, "GET", "/~/going.pdf", true, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (status, _, _) = h.send("DELETE", "/~/going.pdf", None, true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(body_bytes(response).await, bytes);
+}
+
+#[tokio::test]
+async fn a_range_head_is_206_with_the_ranges_length_and_no_body() {
+    let h = harness().await;
+    put_binary(&h, "/~/headrange.pdf", "application/pdf", patterned(100)).await;
+    let response = owner_response(
+        &h,
+        "HEAD",
+        "/~/headrange.pdf",
+        true,
+        &[("range", "bytes=10-19")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "10");
+    assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 10-19/100");
+    assert!(body_bytes(response).await.is_empty());
+}

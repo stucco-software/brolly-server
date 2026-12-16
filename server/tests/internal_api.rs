@@ -1805,3 +1805,41 @@ async fn an_acl_put_never_reaches_the_atproto_namespace() {
         );
     }
 }
+
+// --- streamed file reads (stage 4d, P1) --------------------------------------------
+
+#[tokio::test]
+async fn get_file_streams_a_binary_with_content_length() {
+    let (_db, _dir, router) = with_alice().await;
+    let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let (status, _, _) = send(&router, put_file("bt/s/big.png", "image/png", &payload)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let response = router
+        .clone()
+        .oneshot(get_file("bt/s/big.png", Some(TOKEN)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "200000");
+    assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes.to_vec(), payload);
+}
+
+#[tokio::test]
+async fn get_file_answers_a_single_range() {
+    let (_db, _dir, router) = with_alice().await;
+    let payload: Vec<u8> = (0..100u8).collect();
+    let (status, _, _) = send(&router, put_file("bt/s/r.png", "image/png", &payload)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mut request = get_file("bt/s/r.png", Some(TOKEN));
+    request
+        .headers_mut()
+        .insert(header::RANGE, "bytes=10-19".parse().unwrap());
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 10-19/100");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes.to_vec(), &payload[10..20]);
+}

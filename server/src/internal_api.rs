@@ -882,11 +882,22 @@ async fn get_file(
         &target.subject,
         accept,
     ) {
-        Ok(outcome) => match outcome.body.into_bytes() {
-            Ok(body) => ([(header::CONTENT_TYPE, outcome.media_type)], body).into_response(),
-            Err(e) => {
-                tracing::error!(error = %e, "service file read failed");
-                server_error()
+        // A binary streams from its open handle, with a single range
+        // (stage 4d, P1); RDF is sent whole, as before.
+        Ok(outcome) => match outcome.body {
+            brolly_solid::ldp::Payload::Bytes(body) => {
+                ([(header::CONTENT_TYPE, outcome.media_type)], body).into_response()
+            }
+            brolly_solid::ldp::Payload::File { file, len } => {
+                let etag = brolly_solid::conditional::etag(&outcome.version, outcome.syntax);
+                crate::send_file::send_file(
+                    file,
+                    len,
+                    headers.get(header::RANGE).and_then(|h| h.to_str().ok()),
+                    headers.get(header::IF_RANGE).and_then(|h| h.to_str().ok()),
+                    crate::send_file::RangeRule::IfRange(&etag),
+                    &outcome.media_type,
+                )
             }
         },
         Err(brolly_solid::ldp::LdpError::NotFound) => not_found(),

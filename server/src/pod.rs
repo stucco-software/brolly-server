@@ -1564,23 +1564,31 @@ pub async fn get(
         return response;
     }
 
-    // Taken rather than cloned: `read_headers` borrows the outcome, and a pod
-    // read can be megabytes.
-    let body =
-        match std::mem::replace(&mut outcome.body, ldp::Payload::Bytes(Vec::new())).into_bytes() {
-            Ok(body) => body,
-            Err(e) => {
-                tracing::error!(error = %e, resource = %resource, "a binary could not be read");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        };
-    let mut response = (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, outcome.media_type.clone())],
-        body,
-    )
-        .into_response();
-    read_headers(&mut response, &request, &resource, &outcome);
+    // Taken rather than cloned: `read_headers` borrows the outcome. RDF is
+    // sent whole; a binary streams from the handle `read` opened in its
+    // snapshot, with `Content-Length`, `Accept-Ranges` and a single range
+    // (stage 4d, P1). RDF gets no `Accept-Ranges` and ignores `Range`.
+    let etag = conditional::etag(&outcome.version, outcome.syntax);
+    let payload = std::mem::replace(&mut outcome.body, ldp::Payload::Bytes(Vec::new()));
+    let mut response = match payload {
+        ldp::Payload::Bytes(body) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, outcome.media_type.clone())],
+            body,
+        )
+            .into_response(),
+        ldp::Payload::File { file, len } => crate::send_file::send_file(
+            file,
+            len,
+            headers.get(header::RANGE).and_then(|h| h.to_str().ok()),
+            headers.get(header::IF_RANGE).and_then(|h| h.to_str().ok()),
+            crate::send_file::RangeRule::IfRange(&etag),
+            &outcome.media_type,
+        ),
+    };
+    if response.status() != StatusCode::RANGE_NOT_SATISFIABLE {
+        read_headers(&mut response, &request, &resource, &outcome);
+    }
     response
 }
 
