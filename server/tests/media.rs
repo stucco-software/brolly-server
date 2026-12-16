@@ -2266,3 +2266,257 @@ async fn with_media_off_avatar_and_banner_are_untouched_by_a_publish() {
     assert_eq!(record["avatar"], blob);
     assert_eq!(record["banner"], blob);
 }
+
+// --- the profile, Bluesky → WebID (Task 5.2, P8) -------------------------------
+
+/// A Mastodon token for `user`.
+async fn mastodon_token(h: &Harness, user: uuid::Uuid) -> String {
+    let app = brolly_mastodon::oauth::register_app(
+        &h.db.pool,
+        "Phanpy",
+        &["https://app.example/cb".into()],
+        "read write follow",
+        None,
+    )
+    .await
+    .unwrap();
+    brolly_mastodon::oauth::issue_token(&h.db.pool, &app.app.client_id, user, "read write")
+        .await
+        .unwrap()
+}
+
+/// A Mastodon API request with `token`.
+async fn mastodon(h: &Harness, method: &str, uri: &str, token: &str) -> Reply {
+    send(
+        h,
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, BASE)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+/// alice's actor document.
+async fn actor(h: &Harness) -> serde_json::Value {
+    let r = send(
+        h,
+        Request::builder()
+            .uri("/actor")
+            .header(header::HOST, format!("alice.{BASE}"))
+            .header(header::ACCEPT, "application/activity+json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r.json()
+}
+
+/// The WebID's IRI objects for `predicate`.
+fn profile_iris(h: &Harness, user: uuid::Uuid, predicate: &str) -> Vec<String> {
+    let webid = alice_webid();
+    let document = brolly_identity::webid::profile_document("alice", BASE);
+    h.stores
+        .pod(user)
+        .unwrap()
+        .read(|r| {
+            Ok(r.quads_for_pattern(
+                Some(oxigraph::model::NamedOrBlankNodeRef::NamedNode(
+                    oxigraph::model::NamedNodeRef::new_unchecked(&webid),
+                )),
+                Some(oxigraph::model::NamedNodeRef::new_unchecked(predicate)),
+                None,
+                Some(oxigraph::model::GraphNameRef::NamedNode(
+                    oxigraph::model::NamedNodeRef::new_unchecked(&document),
+                )),
+            )
+            .filter_map(Result::ok)
+            .filter_map(|q| match q.object {
+                oxigraph::model::Term::NamedNode(n) => Some(n.into_string()),
+                _ => None,
+            })
+            .collect())
+        })
+        .unwrap()
+}
+
+/// `putRecord` of alice's `profile/self`; the reply, unasserted.
+async fn put_profile_record(h: &Harness, cookie: &str, record: serde_json::Value) -> Reply {
+    post_json(
+        h,
+        "/xrpc/com.atproto.repo.putRecord",
+        json!({
+            "repo": format!("alice.{BASE}"),
+            "collection": "app.bsky.actor.profile",
+            "rkey": "self",
+            "record": record,
+        }),
+        Some(cookie),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_bluesky_avatar_and_banner_land_on_the_webid_public_and_shown() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (avatar, avatar_iri) = uploaded(&h, user, &cookie, png_of(1)).await;
+    let (banner, banner_iri) = uploaded(&h, user, &cookie, png_of(2)).await;
+    let put = put_profile_record(
+        &h,
+        &cookie,
+        json!({"$type": "app.bsky.actor.profile", "displayName": "Alice", "avatar": avatar, "banner": banner}),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+
+    assert_eq!(
+        profile_iris(&h, user, brolly_domain::vocab::FOAF_DEPICTION),
+        std::slice::from_ref(&avatar_iri)
+    );
+    assert_eq!(
+        profile_iris(&h, user, brolly_domain::vocab::AS2_IMAGE),
+        std::slice::from_ref(&banner_iri)
+    );
+    assert!(anonymous_reads(&h, &path_in_pod(&avatar_iri)).await);
+    assert!(anonymous_reads(&h, &path_in_pod(&banner_iri)).await);
+
+    let token = mastodon_token(&h, user).await;
+    let account = mastodon(&h, "GET", "/api/v1/accounts/verify_credentials", &token).await;
+    assert_eq!(account.status, StatusCode::OK, "{}", account.text());
+    assert_eq!(account.json()["avatar"], json!(avatar_iri));
+    assert_eq!(actor(&h).await["icon"]["url"], json!(avatar_iri));
+}
+
+#[tokio::test]
+async fn an_avatar_only_rewrite_carrying_the_old_ref_keeps_a_newer_brolly_avatar() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (a, _) = uploaded(&h, user, &cookie, png_of(1)).await;
+    let put = put_profile_record(
+        &h,
+        &cookie,
+        json!({"$type": "app.bsky.actor.profile", "avatar": a}),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    // Brolly sets B (a Solid PATCH to a public PNG).
+    let b = public_png(&h, &cookie, "/~/b.png", png_of(2)).await;
+    let a_iri = profile_iris(&h, user, brolly_domain::vocab::FOAF_DEPICTION);
+    let patch = format!(
+        "@prefix solid: <http://www.w3.org/ns/solid/terms#> .
+_:p a solid:InsertDeletePatch ;
+  solid:deletes {{ <{webid}> <{p}> <{old}> . }} ;
+  solid:inserts {{ <{webid}> <{p}> <{b}> . }} .",
+        webid = alice_webid(),
+        p = brolly_domain::vocab::FOAF_DEPICTION,
+        old = a_iri[0],
+    );
+    let r = pod(
+        &h,
+        "PATCH",
+        "/profile",
+        Some(&cookie),
+        Some(("text/n3", patch.into_bytes())),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    // A Bluesky app writes back the record it read, with A's ref (2a).
+    let put = put_profile_record(
+        &h,
+        &cookie,
+        json!({"$type": "app.bsky.actor.profile", "displayName": "Alice", "avatar": a}),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert_eq!(
+        profile_iris(&h, user, brolly_domain::vocab::FOAF_DEPICTION),
+        [b]
+    );
+}
+
+#[tokio::test]
+async fn a_name_only_bluesky_edit_keeps_an_ineligible_solid_avatar() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let put = pod(
+        &h,
+        "PUT",
+        "/~/private.png",
+        Some(&cookie),
+        Some(("image/png", png())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+    let target = format!("https://alice.{BASE}/~/private.png");
+    let r = patch_profile(
+        &h,
+        &cookie,
+        brolly_domain::vocab::FOAF_DEPICTION,
+        &format!("<{target}>"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let put = put_profile_record(
+        &h,
+        &cookie,
+        json!({"$type": "app.bsky.actor.profile", "displayName": "Renamed"}),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert_eq!(
+        profile_iris(&h, user, brolly_domain::vocab::FOAF_DEPICTION),
+        [target]
+    );
+}
+
+#[tokio::test]
+async fn clearing_the_avatar_in_bluesky_removes_the_triple() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (a, _) = uploaded(&h, user, &cookie, png_of(1)).await;
+    let put = put_profile_record(
+        &h,
+        &cookie,
+        json!({"$type": "app.bsky.actor.profile", "displayName": "Alice", "avatar": a}),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert_eq!(
+        profile_iris(&h, user, brolly_domain::vocab::FOAF_DEPICTION).len(),
+        1
+    );
+    let put = put_profile_record(
+        &h,
+        &cookie,
+        json!({"$type": "app.bsky.actor.profile", "displayName": "Alice"}),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert!(profile_iris(&h, user, brolly_domain::vocab::FOAF_DEPICTION).is_empty());
+}
+
+#[tokio::test]
+async fn with_media_off_a_bluesky_avatar_never_reaches_the_webid() {
+    // Pinned media off: the behaviour under test is media off (stage 4d).
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let avatar = json!({
+        "$type": "blob",
+        "ref": {"$link": brolly_atproto::blob::cid_of(&"ab".repeat(32)).unwrap()},
+        "mimeType": "image/png",
+        "size": 10,
+    });
+    let put = put_profile_record(
+        &h,
+        &cookie,
+        json!({"$type": "app.bsky.actor.profile", "displayName": "Alice", "avatar": avatar}),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert!(profile_iris(&h, user, brolly_domain::vocab::FOAF_DEPICTION).is_empty());
+}

@@ -234,12 +234,21 @@ fn field_text(record: &Value, field: Field) -> &str {
 ///    cleared it in Bluesky.
 ///
 /// A record of another type is no profile: nothing happens.
+///
+/// With `media` (stage 4d, P8; `Some(storage root)` when `MEDIA_SYNC` is
+/// on), the record's `avatar` and `banner` land on `foaf:depiction` and
+/// `as:image` by the same rules: not news when they repeat `prior`'s ref or
+/// our own projection of the current target; otherwise the predicate points
+/// at the upload holding the ref's bytes (newest marked upload first), or
+/// is cleared when the field is absent. A ref whose bytes the pod doesn't
+/// hold leaves the WebID alone.
 pub fn land_profile(
     w: &mut PodWrite<'_>,
     record: &Value,
     prior: Option<&Value>,
     webid: &str,
     document: &str,
+    media: Option<&str>,
 ) -> Result<(), IngestError> {
     if record_type(record) != Some(profile::COLLECTION) {
         return Ok(());
@@ -267,7 +276,121 @@ pub fn land_profile(
             )])?;
         }
     }
+    let Some(root) = media else {
+        return Ok(());
+    };
+    for (key, predicate) in [
+        ("avatar", vocab::FOAF_DEPICTION),
+        ("banner", vocab::AS2_IMAGE),
+    ] {
+        let cid_in = |v: Option<&Value>| v.and_then(|r| r.get(key)).and_then(blob_cid);
+        let incoming = cid_in(Some(record));
+        // 2a. Not news: what the prior record already said.
+        if prior.is_some() && incoming == cid_in(prior) {
+            continue;
+        }
+        // 2b. Our own projection (absent equals absent).
+        let current = iri_objects(&*w, webid, predicate, document)?;
+        let projected = current
+            .first()
+            .and_then(|t| profile::media_ref(&*w, t, root).ok())
+            .map(|r| r.cid);
+        if incoming == projected {
+            continue;
+        }
+        // 3. Replace, or clear.
+        let target = match &incoming {
+            None => None,
+            Some(cid) => {
+                let Some(digest) = crate::blob::digest_of(cid) else {
+                    continue;
+                };
+                match upload_for(&*w, root, &digest)? {
+                    Some(iri) => Some(iri),
+                    None => {
+                        tracing::warn!(webid, cid = %cid, "a Bluesky profile names a blob the pod doesn't hold; the WebID is left alone");
+                        continue;
+                    }
+                }
+            }
+        };
+        w.remove_quads(&all_quads(&*w, webid, predicate, document)?)?;
+        if let Some(iri) = target {
+            w.insert(&[Quad::new(
+                NamedNode::new_unchecked(webid),
+                NamedNode::new_unchecked(predicate),
+                NamedNode::new_unchecked(iri),
+                GraphName::NamedNode(NamedNode::new_unchecked(document)),
+            )])?;
+        }
+    }
     Ok(())
+}
+
+/// A blob field's CID: `v["ref"]["$link"]` when `v["$type"] == "blob"`.
+fn blob_cid(v: &Value) -> Option<String> {
+    if v.get("$type").and_then(Value::as_str) != Some("blob") {
+        return None;
+    }
+    v.get("ref")?.get("$link")?.as_str().map(str::to_string)
+}
+
+/// Every `<webid> predicate ?o` quad in the profile document.
+fn all_quads(
+    r: &impl PodRead,
+    webid: &str,
+    predicate: &str,
+    document: &str,
+) -> Result<Vec<Quad>, StoreError> {
+    r.quads_for_pattern(
+        Some(NamedOrBlankNodeRef::NamedNode(NamedNodeRef::new_unchecked(
+            webid,
+        ))),
+        Some(NamedNodeRef::new_unchecked(predicate)),
+        None,
+        Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
+            document,
+        ))),
+    )
+    .map(|found| found.map_err(|e| StoreError::Backend(e.to_string())))
+    .collect()
+}
+
+/// The IRI objects of `<webid> predicate ?o`, in index order.
+fn iri_objects(
+    r: &impl PodRead,
+    webid: &str,
+    predicate: &str,
+    document: &str,
+) -> Result<Vec<String>, StoreError> {
+    Ok(all_quads(r, webid, predicate, document)?
+        .into_iter()
+        .filter_map(|quad| match quad.object {
+            Term::NamedNode(node) => Some(node.into_string()),
+            _ => None,
+        })
+        .collect())
+}
+
+/// The file whose bytes are `digest`: the newest marked upload directly in
+/// `/~/media/`, else the first holder, else `None`.
+fn upload_for(r: &impl PodRead, root: &str, digest: &str) -> Result<Option<String>, StoreError> {
+    let holders = r.resources_with_digest(digest)?;
+    let mut newest: Option<(Option<time::OffsetDateTime>, String)> = None;
+    for iri in &holders {
+        if !brolly_store::media::in_media(root, iri) {
+            continue;
+        }
+        let Some(mark) = brolly_store::media::mark(r, iri)? else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(at, _)| mark.uploaded_at > *at) {
+            newest = Some((mark.uploaded_at, iri.clone()));
+        }
+    }
+    Ok(newest
+        .map(|(_, iri)| iri)
+        .or_else(|| holders.into_iter().next()))
 }
 
 /// [`ingest`] for the owner's `profile/self` with one profile on: the
@@ -283,7 +406,8 @@ pub fn ingest_profile(
 ) -> Result<usize, IngestError> {
     let lexicon = record_type(record).ok_or(IngestError::NoType)?;
     let prior = read(&*w, resource);
-    land_profile(w, record, prior.as_ref(), webid, profile_document)?;
+    let root = media.then(|| root_of(resource)).transpose()?;
+    land_profile(w, record, prior.as_ref(), webid, profile_document, root)?;
     put_resource(w, record, lexicon, resource, webid, media)
 }
 
@@ -1168,10 +1292,189 @@ mod tests {
                     None,
                     WEBID,
                     PROFILE,
+                    None,
                 )
                 .map_err(|e| StoreError::Invalid(e.to_string()))
             })
             .unwrap();
         assert_eq!(values(&store, vocab::FOAF_NAME), ["Alice"]);
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    use brolly_store::media::{Mark, Via, description, public_acl};
+    use brolly_store::resources::BlobMeta;
+    use serde_json::json;
+
+    const ROOT: &str = "https://alice.brolly.test/~/";
+    const WEBID: &str = "https://alice.brolly.test/profile#me";
+    const PROFILE: &str = "https://alice.brolly.test/profile";
+
+    fn store() -> (tempfile::TempDir, std::sync::Arc<Pod>) {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = brolly_store::StoreManager::open(dir.path(), 4, 60)
+            .unwrap()
+            .with_reserved(std::sync::Arc::new(crate::layout::AtLayout));
+        let store = manager.pod(uuid::Uuid::new_v4()).unwrap();
+        store.write(|w| w.create_root(ROOT)).unwrap();
+        (dir, store)
+    }
+
+    /// A PNG of `bytes` at `{ROOT}{path}`: marked as uploaded `at` if
+    /// given, public if asked. Its IRI and blob ref.
+    fn file(
+        pod: &Pod,
+        path: &str,
+        bytes: &[u8],
+        mark_at: Option<time::OffsetDateTime>,
+        public: bool,
+    ) -> (String, Value) {
+        let digest = pod.blobs().put(bytes).unwrap();
+        let iri = format!("{ROOT}{path}");
+        pod.write(|w| {
+            w.put(
+                &iri,
+                Content::Binary(BlobMeta {
+                    digest: digest.clone(),
+                    media_type: "image/png".into(),
+                    byte_size: bytes.len() as u64,
+                }),
+            )?;
+            if let Some(at) = mark_at {
+                let mark = Mark {
+                    via: Via::ATProto,
+                    uploaded_at: Some(at),
+                };
+                let quads = description(&*w, &iri, None, Some(&mark))?;
+                w.set_description(&iri, &quads)?;
+            }
+            if public {
+                w.put(
+                    &format!("{iri}.acl"),
+                    Content::Auxiliary(&public_acl(&iri, WEBID)),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let blob = json!({
+            "$type": "blob",
+            "ref": {"$link": crate::blob::cid_of(&digest).unwrap()},
+            "mimeType": "image/png",
+            "size": bytes.len(),
+        });
+        (iri, blob)
+    }
+
+    fn depiction(pod: &Pod) -> Vec<String> {
+        iri_objects(&pod.read_store(), WEBID, vocab::FOAF_DEPICTION, PROFILE).unwrap()
+    }
+
+    fn set_depiction(pod: &Pod, target: &str) {
+        pod.write(|w| {
+            w.insert(&[Quad::new(
+                NamedNode::new_unchecked(WEBID),
+                NamedNode::new_unchecked(vocab::FOAF_DEPICTION),
+                NamedNode::new_unchecked(target),
+                GraphName::NamedNode(NamedNode::new_unchecked(PROFILE)),
+            )])
+        })
+        .unwrap();
+    }
+
+    fn land(pod: &Pod, record: &Value, prior: Option<&Value>, media: bool) {
+        pod.write(|w| {
+            land_profile(w, record, prior, WEBID, PROFILE, media.then_some(ROOT))
+                .map_err(|e| StoreError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    }
+
+    fn profile_with(avatar: Option<&Value>) -> Value {
+        let mut record = json!({"$type": "app.bsky.actor.profile", "displayName": "Alice"});
+        if let Some(avatar) = avatar {
+            record["avatar"] = avatar.clone();
+        }
+        record
+    }
+
+    fn hours_ago(h: i64) -> time::OffsetDateTime {
+        time::OffsetDateTime::now_utc() - time::Duration::hours(h)
+    }
+
+    #[test]
+    fn land_profile_media_off_never_touches_depiction() {
+        let (_dir, pod) = store();
+        let (_, blob) = file(&pod, "media/a", b"a", Some(hours_ago(1)), false);
+        land(&pod, &profile_with(Some(&blob)), None, false);
+        assert!(depiction(&pod).is_empty());
+    }
+
+    #[test]
+    fn a_rewrite_of_the_prior_avatar_cid_is_not_news_2a() {
+        let (_dir, pod) = store();
+        let (_, a) = file(&pod, "media/a", b"a", Some(hours_ago(2)), false);
+        let (b_iri, _) = file(&pod, "media/b", b"b", Some(hours_ago(1)), true);
+        set_depiction(&pod, &b_iri);
+        let prior = profile_with(Some(&a));
+        land(&pod, &profile_with(Some(&a)), Some(&prior), true);
+        assert_eq!(depiction(&pod), [b_iri]);
+    }
+
+    #[test]
+    fn the_cid_of_our_own_eligible_projection_is_not_news_2b() {
+        let (_dir, pod) = store();
+        let (iri, blob) = file(&pod, "photos/me.png", b"me", None, true);
+        set_depiction(&pod, &iri);
+        land(&pod, &profile_with(Some(&blob)), None, true);
+        assert_eq!(depiction(&pod), [iri]);
+    }
+
+    #[test]
+    fn an_absent_avatar_with_an_ineligible_depiction_keeps_it_2b() {
+        let (_dir, pod) = store();
+        // Private: projects to nothing, which is what an absent avatar says.
+        let (iri, _) = file(&pod, "photos/me.png", b"me", None, false);
+        set_depiction(&pod, &iri);
+        land(&pod, &profile_with(None), None, true);
+        assert_eq!(depiction(&pod), [iri]);
+    }
+
+    #[test]
+    fn an_absent_avatar_with_an_eligible_depiction_clears_it() {
+        let (_dir, pod) = store();
+        let (iri, blob) = file(&pod, "photos/me.png", b"me", None, true);
+        set_depiction(&pod, &iri);
+        let prior = profile_with(Some(&blob));
+        land(&pod, &profile_with(None), Some(&prior), true);
+        assert!(depiction(&pod).is_empty());
+    }
+
+    #[test]
+    fn a_new_avatar_points_depiction_at_the_newest_marked_upload() {
+        let (_dir, pod) = store();
+        let bytes = b"the same bytes";
+        let (_, blob) = file(&pod, "photos/copy.png", bytes, None, false);
+        file(&pod, "media/old", bytes, Some(hours_ago(5)), false);
+        let (newest, _) = file(&pod, "media/new", bytes, Some(hours_ago(1)), false);
+        land(&pod, &profile_with(Some(&blob)), None, true);
+        assert_eq!(depiction(&pod), [newest]);
+    }
+
+    #[test]
+    fn an_avatar_naming_an_unknown_digest_leaves_the_webid_alone() {
+        let (_dir, pod) = store();
+        let (iri, _) = file(&pod, "photos/me.png", b"me", None, false);
+        set_depiction(&pod, &iri);
+        let unknown = json!({
+            "$type": "blob",
+            "ref": {"$link": crate::blob::cid_of(&"cd".repeat(32)).unwrap()},
+            "mimeType": "image/png",
+            "size": 3,
+        });
+        land(&pod, &profile_with(Some(&unknown)), None, true);
+        assert_eq!(depiction(&pod), [iri]);
     }
 }
