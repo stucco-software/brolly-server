@@ -2063,3 +2063,206 @@ async fn admin_blob_index_rebuilds_a_member() {
     let (stamp, head) = stamp_and_head(&h, user).await;
     assert_eq!(stamp, Some(head));
 }
+
+// --- the profile, Brolly → Bluesky (Task 5.1, P8) ------------------------------
+
+fn alice_webid() -> String {
+    brolly_identity::webid::webid("alice", BASE)
+}
+
+/// A Solid `PATCH` of alice's profile document inserting `<webid> predicate <target>`.
+async fn patch_profile(h: &Harness, cookie: &str, predicate: &str, object: &str) -> Reply {
+    let patch = format!(
+        "@prefix solid: <http://www.w3.org/ns/solid/terms#> .
+_:p a solid:InsertDeletePatch ;
+  solid:inserts {{ <{}> <{predicate}> {object} . }} .",
+        alice_webid()
+    );
+    pod(
+        h,
+        "PATCH",
+        "/profile",
+        Some(cookie),
+        Some(("text/n3", patch.into_bytes())),
+    )
+    .await
+}
+
+/// alice's `profile/self`, or `None`.
+async fn profile_record(h: &Harness) -> Option<serde_json::Value> {
+    let r = get(
+        h,
+        &format!(
+            "/xrpc/com.atproto.repo.getRecord?repo=alice.{BASE}&collection=app.bsky.actor.profile&rkey=self"
+        ),
+    )
+    .await;
+    (r.status == StatusCode::OK).then(|| r.json()["value"].clone())
+}
+
+/// Poll alice's `profile/self` for up to two seconds until `done` holds.
+async fn profile_record_until(
+    h: &Harness,
+    done: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    for _ in 0..40 {
+        if let Some(record) = profile_record(h).await
+            && done(&record)
+        {
+            return record;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!(
+        "profile/self never got there: {:?}",
+        profile_record(h).await
+    );
+}
+
+#[tokio::test]
+async fn the_two_target_readers_agree() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let webid = alice_webid();
+    let document = brolly_identity::webid::profile_document("alice", BASE);
+    {
+        use oxigraph::model::{GraphName, Literal, NamedNode, Quad};
+        let quad = |p: &str, o: oxigraph::model::Term| {
+            Quad::new(
+                NamedNode::new_unchecked(&webid),
+                NamedNode::new_unchecked(p),
+                o,
+                GraphName::NamedNode(NamedNode::new_unchecked(&document)),
+            )
+        };
+        let iri = |s: &str| oxigraph::model::Term::NamedNode(NamedNode::new_unchecked(s));
+        h.stores
+            .pod(user)
+            .unwrap()
+            .write(|w| {
+                w.insert(&[
+                    quad(
+                        brolly_domain::vocab::FOAF_DEPICTION,
+                        oxigraph::model::Term::Literal(Literal::new_simple_literal("a decoy")),
+                    ),
+                    quad(
+                        brolly_domain::vocab::FOAF_DEPICTION,
+                        iri("https://alice.brolly.test/~/a.png"),
+                    ),
+                    quad(
+                        brolly_domain::vocab::FOAF_DEPICTION,
+                        iri("https://alice.brolly.test/~/b.png"),
+                    ),
+                    quad(
+                        brolly_domain::vocab::AS2_IMAGE,
+                        iri("https://alice.brolly.test/~/c.png"),
+                    ),
+                    quad(
+                        brolly_domain::vocab::AS2_IMAGE,
+                        iri("https://alice.brolly.test/~/d.png"),
+                    ),
+                ])
+            })
+            .unwrap();
+    }
+    let (targets, media) = h
+        .stores
+        .pod(user)
+        .unwrap()
+        .read(|r| {
+            Ok((
+                brolly_atproto::profile::media_targets(r, &webid, &document)?,
+                brolly_solid::profile::media(r, &webid, &document),
+            ))
+        })
+        .unwrap();
+    assert_eq!(targets.avatar, media.depiction);
+    assert_eq!(targets.banner, media.image);
+    assert!(targets.avatar.is_some() && targets.banner.is_some());
+}
+
+#[tokio::test]
+async fn a_solid_patch_setting_a_public_png_depiction_publishes_an_avatar() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let avatar = public_png(&h, &cookie, "/~/me.png", bytes.clone()).await;
+    let r = patch_profile(
+        &h,
+        &cookie,
+        brolly_domain::vocab::FOAF_DEPICTION,
+        &format!("<{avatar}>"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let record = profile_record_until(&h, |r| r.get("avatar").is_some()).await;
+    assert_eq!(
+        record["avatar"],
+        json!({
+            "$type": "blob",
+            "ref": {"$link": brolly_atproto::blob::cid_of(&digest_of(&bytes)).unwrap()},
+            "mimeType": "image/png",
+            "size": bytes.len(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_private_depiction_publishes_no_avatar_and_logs_why() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let put = pod(
+        &h,
+        "PUT",
+        "/~/private.png",
+        Some(&cookie),
+        Some(("image/png", png())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+    let target = format!("https://alice.{BASE}/~/private.png");
+    // A bio change too, so there is a publish to look at.
+    let r = patch_profile(
+        &h,
+        &cookie,
+        brolly_domain::vocab::FOAF_DEPICTION,
+        &format!("<{target}>"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let r = patch_profile(&h, &cookie, brolly_domain::vocab::VCARD_NOTE, "\"A bio\"").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let record = profile_record_until(&h, |r| r["description"] == "A bio").await;
+    assert!(record.get("avatar").is_none(), "{record}");
+}
+
+#[tokio::test]
+async fn with_media_off_avatar_and_banner_are_untouched_by_a_publish() {
+    // Pinned media off: the behaviour under test is media off (stage 4d).
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let blob = json!({
+        "$type": "blob",
+        "ref": {"$link": brolly_atproto::blob::cid_of(&"ab".repeat(32)).unwrap()},
+        "mimeType": "image/png",
+        "size": 10,
+    });
+    let put = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.putRecord",
+        json!({
+            "repo": format!("alice.{BASE}"),
+            "collection": "app.bsky.actor.profile",
+            "rkey": "self",
+            "record": {"$type": "app.bsky.actor.profile", "displayName": "Old", "avatar": blob, "banner": blob},
+        }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    let r = patch_profile(&h, &cookie, brolly_domain::vocab::VCARD_NOTE, "\"A bio\"").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let record = profile_record_until(&h, |r| r["description"] == "A bio").await;
+    assert_eq!(record["avatar"], blob);
+    assert_eq!(record["banner"], blob);
+}

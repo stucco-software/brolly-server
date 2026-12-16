@@ -635,3 +635,129 @@ mod tests {
         assert_eq!((healed.kept, healed.dropped), (None, Vec::<String>::new()));
     }
 }
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    use brolly_store::resources::{BlobMeta, Content, Pod};
+
+    const ROOT: &str = "https://alice.brolly.test/~/";
+    const WEBID: &str = "https://alice.brolly.test/profile#me";
+
+    fn a_pod() -> (tempfile::TempDir, std::sync::Arc<Pod>) {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+        let pod = manager.pod(uuid::Uuid::new_v4()).unwrap();
+        pod.write(|w| w.create_root(ROOT)).unwrap();
+        (dir, pod)
+    }
+
+    /// A binary of `size` bytes typed `media_type` at `{ROOT}{path}`,
+    /// public if asked; its IRI and digest.
+    fn binary(
+        pod: &Pod,
+        path: &str,
+        media_type: &str,
+        size: usize,
+        public: bool,
+    ) -> (String, String) {
+        let digest = pod.blobs().put(&vec![7u8; size]).unwrap();
+        let iri = format!("{ROOT}{path}");
+        pod.write(|w| {
+            w.put(
+                &iri,
+                Content::Binary(BlobMeta {
+                    digest: digest.clone(),
+                    media_type: media_type.into(),
+                    byte_size: size as u64,
+                }),
+            )?;
+            if public {
+                w.put(
+                    &format!("{iri}.acl"),
+                    Content::Auxiliary(&brolly_store::media::public_acl(&iri, WEBID)),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        (iri, digest)
+    }
+
+    fn project(pod: &Pod, target: &str) -> Result<BlobRef, Ineligible> {
+        pod.read(|r| Ok(media_ref(r, target, ROOT))).unwrap()
+    }
+
+    #[test]
+    fn a_public_png_target_projects_its_ref() {
+        let (_dir, pod) = a_pod();
+        let (iri, digest) = binary(&pod, "me.png", "image/png", 100, true);
+        assert_eq!(
+            project(&pod, &iri),
+            Ok(BlobRef {
+                cid: crate::blob::cid_of(&digest).unwrap(),
+                digest,
+                mime_type: "image/png".into(),
+                size: 100,
+            })
+        );
+    }
+
+    #[test]
+    fn a_private_target_is_not_public() {
+        let (_dir, pod) = a_pod();
+        let (iri, _) = binary(&pod, "me.png", "image/png", 100, false);
+        assert_eq!(project(&pod, &iri), Err(Ineligible::NotPublic));
+    }
+
+    #[test]
+    fn a_webp_target_is_not_an_avatar_type() {
+        let (_dir, pod) = a_pod();
+        let (iri, _) = binary(&pod, "me.webp", "image/webp", 100, true);
+        assert_eq!(
+            project(&pod, &iri),
+            Err(Ineligible::NotAnAvatarType("image/webp".into()))
+        );
+    }
+
+    #[test]
+    fn a_target_of_1_000_001_bytes_is_too_large() {
+        let (_dir, pod) = a_pod();
+        let (iri, _) = binary(&pod, "me.png", "image/png", 1_000_001, true);
+        assert_eq!(project(&pod, &iri), Err(Ineligible::TooLarge(1_000_001)));
+        let (at_limit, _) = binary(&pod, "ok.png", "image/png", 1_000_000, true);
+        assert!(project(&pod, &at_limit).is_ok());
+    }
+
+    #[test]
+    fn a_target_in_another_pod_is_other_pod() {
+        let (_dir, pod) = a_pod();
+        assert_eq!(
+            project(&pod, "https://bob.brolly.test/~/me.png"),
+            Err(Ineligible::OtherPod)
+        );
+    }
+
+    #[test]
+    fn the_avatar_limits_equal_the_vendored_profile_lexicon() {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../vendor/lexicons/app/bsky/actor/profile.json"
+        ))
+        .unwrap();
+        let lexicon: Value = serde_json::from_str(&text).unwrap();
+        let properties = &lexicon["defs"]["main"]["record"]["properties"];
+        for field in ["avatar", "banner"] {
+            assert_eq!(
+                properties[field]["accept"],
+                serde_json::json!(AVATAR_TYPES),
+                "{field}"
+            );
+            assert_eq!(
+                properties[field]["maxSize"].as_u64(),
+                Some(AVATAR_MAX_BYTES),
+                "{field}"
+            );
+        }
+    }
+}

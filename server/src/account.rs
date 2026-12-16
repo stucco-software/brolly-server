@@ -403,6 +403,7 @@ pub async fn profile_submit(
     // the save left, for the comparison.
     let written = pod.write(|w| {
         let before = profile::read(&*w, &id, &document);
+        let media = profile::media(&*w, &id, &document);
         profile::write(
             w,
             &id,
@@ -413,7 +414,13 @@ pub async fn profile_submit(
                 ..before.clone()
             },
         )?;
-        Ok((before, profile::read(&*w, &id, &document)))
+        Ok((
+            (before, media),
+            (
+                profile::read(&*w, &id, &document),
+                profile::media(&*w, &id, &document),
+            ),
+        ))
     });
     match written {
         Ok((before, after)) => {
@@ -422,8 +429,8 @@ pub async fn profile_submit(
                 &session.user,
                 ensured,
                 crate::profile_sync::Wrote::Replaced,
-                &before,
-                &after,
+                (&before.0, &before.1),
+                (&after.0, &after.1),
             )
             .await;
             Redirect::to(if bluesky {

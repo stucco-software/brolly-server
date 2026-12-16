@@ -79,11 +79,33 @@ pub fn read(store: &impl PodRead, webid: &str, document: &str) -> Profile {
 /// literal there is not one. `None` rather than a guess — the same refusal as
 /// [`flag`] making no assumption about a value it cannot read.
 pub fn depiction(store: &impl PodRead, webid: &str, document: &str) -> Option<String> {
+    first_iri(store, webid, document, vocab::FOAF_DEPICTION)
+}
+
+/// The member's profile pictures (stage 4d, P8): `foaf:depiction` (the
+/// avatar) and `as:image` (the header or banner), each the first IRI object
+/// in index order. `brolly_atproto::profile::media_targets` reads the same.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Media {
+    pub depiction: Option<String>,
+    pub image: Option<String>,
+}
+
+/// Read [`Media`] for `webid` out of `document`.
+pub fn media(store: &impl PodRead, webid: &str, document: &str) -> Media {
+    Media {
+        depiction: depiction(store, webid, document),
+        image: first_iri(store, webid, document, vocab::AS2_IMAGE),
+    }
+}
+
+/// The first IRI object of `<webid> predicate ?o` in `document`.
+fn first_iri(store: &impl PodRead, webid: &str, document: &str, predicate: &str) -> Option<String> {
     let graph = iri(document);
     store
         .quads_for_pattern(
             Some((&NamedOrBlankNode::NamedNode(iri(webid))).into()),
-            Some(iri(vocab::FOAF_DEPICTION).as_ref()),
+            Some(iri(predicate).as_ref()),
             None,
             Some(GraphNameRef::NamedNode(graph.as_ref())),
         )
@@ -429,14 +451,14 @@ fn unreserved(quads: Vec<Quad>, webid: &str, document: &str) -> Vec<Quad> {
 ///
 /// Answers the profile before and after, read in the same write, for one
 /// profile's comparison (stage 4c, part e, P2): read outside it, the pair
-/// could straddle another writer.
+/// could straddle another writer. Each with its [`Media`] (stage 4d, P8).
 pub fn put(
     pod: &Pod,
     webid: &str,
     document: &str,
     body: &[u8],
     content_type: &str,
-) -> Result<(Profile, Profile), LdpError> {
+) -> Result<(Seen, Seen), LdpError> {
     // The same refusals a pod `PUT` makes before it takes the lock, in the
     // same order (`Target::prepare`): RDF/XML is served and never parsed
     // (ADR 0007), and this resource takes RDF only.
@@ -451,9 +473,9 @@ pub fn put(
     // graph — the same family `write` above uses — rather than as a recorded
     // resource with metadata and containment.
     ldp::in_write(pod, move |w| {
-        let before = read(&*w, webid, document);
+        let before = both(&*w, webid, document);
         w.replace_graph(document, &kept)?;
-        Ok((before, read(&*w, webid, document)))
+        Ok((before, both(&*w, webid, document)))
     })
 }
 
@@ -474,13 +496,21 @@ pub fn patch(
     webid: &str,
     document: &str,
     body: PatchBody<'_>,
-) -> Result<(Profile, Profile), PatchError> {
+) -> Result<(Seen, Seen), PatchError> {
     ldp::in_write(pod, |w| {
-        let before = read(&*w, webid, document);
+        let before = both(&*w, webid, document);
         let prepared = patch::prepare(body, document)?;
         let patched = prepared.solve(w, document)?;
         let kept = unreserved(patched, webid, document);
         w.replace_graph(document, &kept)?;
-        Ok((before, read(&*w, webid, document)))
+        Ok((before, both(&*w, webid, document)))
     })
+}
+
+/// The profile and its pictures as one write saw them.
+pub type Seen = (Profile, Media);
+
+/// [`read`] and [`media`], from one snapshot.
+fn both(store: &impl PodRead, webid: &str, document: &str) -> Seen {
+    (read(store, webid, document), media(store, webid, document))
 }

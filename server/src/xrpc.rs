@@ -2149,6 +2149,18 @@ pub(crate) struct Current<'a> {
     pub(crate) profile: &'a brolly_solid::profile::Profile,
     pub(crate) record: Option<&'a Value>,
     pub(crate) cid: Option<atrium_repo::Cid>,
+    /// With media on (stage 4d, P8), the blob refs the WebID's profile
+    /// pictures project to; `None` with it off, which leaves the record's
+    /// `avatar` and `banner` as they are.
+    pub(crate) media: Option<&'a ProjectedMedia>,
+}
+
+/// The record's `avatar` and `banner` as the WebID projects them (P8): a
+/// blob ref, or `None` to remove the field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProjectedMedia {
+    pub(crate) avatar: Option<Value>,
+    pub(crate) banner: Option<Value>,
 }
 
 /// Builds the write from what is current. `Ok(None)` is "unchanged"; an
@@ -2187,6 +2199,7 @@ pub(crate) enum BuiltError {
 pub(crate) struct Reading {
     pub(crate) seen: Seen,
     profile: brolly_solid::profile::Profile,
+    media: Option<ProjectedMedia>,
     record: Option<(atrium_repo::Cid, Value)>,
 }
 
@@ -2200,6 +2213,7 @@ impl Reading {
             profile: &self.profile,
             record: self.record.as_ref().map(|(_, value)| value),
             cid: self.record.as_ref().map(|(cid, _)| *cid),
+            media: self.media.as_ref(),
         })
     }
 }
@@ -2217,10 +2231,37 @@ pub(crate) async fn read_current(
         .map_err(|e| format!("the pending row did not read: {e}"))?;
     let id = webid::webid(&user.username, &state.base_domain);
     let document = webid::profile_document(&user.username, &state.base_domain);
-    let profile = state
+    let storage = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
+    let (profile, media) = state
         .stores
         .pod(user.id)
-        .and_then(|pod| pod.read(|r| Ok(brolly_solid::profile::read(r, &id, &document))))
+        .and_then(|pod| {
+            pod.read(|r| {
+                let profile = brolly_solid::profile::read(r, &id, &document);
+                // Media (stage 4d, P8), in the same snapshot as the profile.
+                let media = if state.media_sync {
+                    let targets = brolly_atproto::profile::media_targets(r, &id, &document)?;
+                    let project = |target: Option<String>, field: &str| {
+                        target.and_then(|t| {
+                            match brolly_atproto::profile::media_ref(r, &t, &storage) {
+                                Ok(blob) => Some(blob.to_value()),
+                                Err(why) => {
+                                    tracing::info!(user = %user.id, field, target = %t, reason = ?why, "a profile picture is not projected to Bluesky");
+                                    None
+                                }
+                            }
+                        })
+                    };
+                    Some(ProjectedMedia {
+                        avatar: project(targets.avatar, "avatar"),
+                        banner: project(targets.banner, "banner"),
+                    })
+                } else {
+                    None
+                };
+                Ok((profile, media))
+            })
+        })
         .map_err(|e| format!("the WebID did not read: {e}"))?;
     let record = brolly_atproto::repo::get_record_entry(
         blocks,
@@ -2233,6 +2274,7 @@ pub(crate) async fn read_current(
     Ok(Reading {
         seen,
         profile,
+        media,
         record,
     })
 }

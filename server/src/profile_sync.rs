@@ -20,13 +20,13 @@ use brolly_atproto::repo::{PlannedWrite, RecordSwap, RepoError};
 use brolly_atproto::state as repo_state;
 use brolly_identity::db::{DbError, User};
 use brolly_identity::webid;
-use brolly_solid::profile::Profile;
+use brolly_solid::profile::{Media, Profile};
 use brolly_store::resources::Pod;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
 use crate::AppState;
-use crate::xrpc::{self, Built, BuiltError, Current, Seen};
+use crate::xrpc::{self, Built, BuiltError, Current, ProjectedMedia, Seen};
 
 /// How a publish ended, when nothing refused it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,9 +148,12 @@ pub enum Wrote {
     Graph,
 }
 
-/// Whether an edit changed what Bluesky shows of the WebID.
-pub fn changed(before: &Profile, after: &Profile) -> bool {
-    before.display_name != after.display_name || before.bio != after.bio
+/// Whether an edit changed what Bluesky shows of the WebID: the name, the
+/// bio, or (stage 4d, P8) a profile picture's target.
+pub fn changed(before: (&Profile, &Media), after: (&Profile, &Media)) -> bool {
+    before.0.display_name != after.0.display_name
+        || before.0.bio != after.0.bio
+        || before.1 != after.1
 }
 
 /// After the pod write stands (P2's callers, step 3). A change marks the
@@ -164,12 +167,19 @@ pub async fn after_edit(
     user: &User,
     ensured: Ensured,
     wrote: Wrote,
-    before: &Profile,
-    after: &Profile,
+    before: (&Profile, &Media),
+    after: (&Profile, &Media),
 ) -> bool {
     if matches!(ensured, Ensured::Off | Ensured::NoRepo) {
         return false;
     }
+    // With media off a picture change is no change: today's comparison.
+    let none = Media::default();
+    let (before, after) = if state.media_sync {
+        (before, after)
+    } else {
+        ((before.0, &none), (after.0, &none))
+    };
     if !changed(before, after) {
         abandon(state, user, ensured).await;
         return false;
@@ -188,6 +198,30 @@ pub async fn after_edit(
         }
     });
     true
+}
+
+/// Publish again without an edit of the WebID itself (stage 4d, P8): a
+/// Solid write changed a current profile picture's bytes or ACL. Marks the
+/// member pending and starts `publish` detached, as [`after_edit`] does
+/// after a change. With one profile off, or no repo, nothing.
+pub async fn republish(state: &AppState, user: &User) {
+    match before_edit(state, user).await {
+        Ok(Ensured::Off | Ensured::NoRepo) => return,
+        Ok(_) => {}
+        Err(e) => {
+            tracing::error!(error = %e, user = %user.id, "a profile picture's change could not be marked pending; it reaches Bluesky with the member's next edit");
+            return;
+        }
+    }
+    if let Err(e) = profile_pending::mark(&state.pool, user.id).await {
+        tracing::error!(error = %e, user = %user.id, username = %user.username, "marking a profile picture's change pending failed; it reaches Bluesky only if its own publish succeeds");
+    }
+    let (state, user) = (state.clone(), user.clone());
+    tokio::spawn(async move {
+        if let Err(e) = publish(&state, &user).await {
+            tracing::warn!(error = ?e, user = %user.id, username = %user.username, "publishing a profile picture's change to Bluesky failed; the recovery pass retries it");
+        }
+    });
 }
 
 /// An edit that changed nothing, or whose pod write failed: delete the row
@@ -298,7 +332,7 @@ async fn repo_record(
 /// written with the current CID as `swapRecord`; `None` when that is the
 /// record already.
 fn build(current: Current<'_>) -> Result<Option<PlannedWrite>, RepoError> {
-    let Some(record) = projected_record(current.profile, current.record) else {
+    let Some(record) = projected_record(current.profile, current.record, current.media) else {
         return Ok(None);
     };
     let swap = match current.cid {
@@ -321,9 +355,19 @@ fn build(current: Current<'_>) -> Result<Option<PlannedWrite>, RepoError> {
 /// no record is unchanged: there is nothing to publish, and an empty
 /// record would be noise on the firehose (the spec's P2 step 4, amended;
 /// SPEC CONFLICT 12).
-pub(crate) fn projected_record(profile: &Profile, record: Option<&Value>) -> Option<Value> {
+///
+/// With `media` (stage 4d, P8), `avatar` and `banner` are set to its refs,
+/// or removed; with `None` they stay as the record has them.
+pub(crate) fn projected_record(
+    profile: &Profile,
+    record: Option<&Value>,
+    media: Option<&ProjectedMedia>,
+) -> Option<Value> {
     let projected = bsky::project(&profile.display_name, &profile.bio);
-    if record.is_none() && projected == Projected::default() {
+    if record.is_none()
+        && projected == Projected::default()
+        && media.is_none_or(|m| m.avatar.is_none() && m.banner.is_none())
+    {
         return None;
     }
     let mut fields = match record {
@@ -344,6 +388,18 @@ pub(crate) fn projected_record(profile: &Profile, record: Option<&Value>) -> Opt
             }
             None => {
                 fields.remove(field.key());
+            }
+        }
+    }
+    if let Some(media) = media {
+        for (key, value) in [("avatar", &media.avatar), ("banner", &media.banner)] {
+            match value {
+                Some(blob) => {
+                    fields.insert(key.into(), blob.clone());
+                }
+                None => {
+                    fields.remove(key);
+                }
             }
         }
     }
@@ -379,7 +435,7 @@ mod tests {
         expected["displayName"] = json!("Alice");
         expected["description"] = json!("New bio");
         assert_eq!(
-            projected_record(&alice("Alice", "New bio"), Some(&current)),
+            projected_record(&alice("Alice", "New bio"), Some(&current), None),
             Some(expected)
         );
     }
@@ -388,7 +444,7 @@ mod tests {
     fn a_blank_field_is_removed_from_the_record() {
         let current = json!({"$type": "app.bsky.actor.profile", "displayName": "Alice", "description": "Bio"});
         assert_eq!(
-            projected_record(&alice("Alice", " "), Some(&current)),
+            projected_record(&alice("Alice", " "), Some(&current), None),
             Some(json!({"$type": "app.bsky.actor.profile", "displayName": "Alice"}))
         );
     }
@@ -396,13 +452,16 @@ mod tests {
     #[test]
     fn an_equal_record_is_unchanged() {
         let current = json!({"$type": "app.bsky.actor.profile", "displayName": "Alice", "pronouns": "she/her"});
-        assert_eq!(projected_record(&alice("Alice", ""), Some(&current)), None);
+        assert_eq!(
+            projected_record(&alice("Alice", ""), Some(&current), None),
+            None
+        );
     }
 
     #[test]
     fn with_no_record_one_is_started_from_the_type() {
         assert_eq!(
-            projected_record(&alice("Alice", &"x".repeat(300)), None),
+            projected_record(&alice("Alice", &"x".repeat(300)), None, None),
             Some(json!({
                 "$type": "app.bsky.actor.profile",
                 "displayName": "Alice",
@@ -411,14 +470,94 @@ mod tests {
         );
     }
 
+    fn blob(cid: &str) -> Value {
+        json!({"$type": "blob", "ref": {"$link": cid}, "mimeType": "image/png", "size": 10})
+    }
+
+    const A: &str = "bafkreiccldh766hwcnuxnf2wh6jgzepf2nlu2lvcllt63eww5p6chi4ity";
+    const B: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+
+    #[test]
+    fn the_projection_sets_avatar_and_banner_from_media() {
+        let current = json!({"$type": "app.bsky.actor.profile", "displayName": "Alice"});
+        let media = ProjectedMedia {
+            avatar: Some(blob(A)),
+            banner: Some(blob(B)),
+        };
+        assert_eq!(
+            projected_record(&alice("Alice", ""), Some(&current), Some(&media)),
+            Some(json!({
+                "$type": "app.bsky.actor.profile",
+                "displayName": "Alice",
+                "avatar": blob(A),
+                "banner": blob(B),
+            }))
+        );
+        // A blank profile with no record still publishes its pictures.
+        assert!(projected_record(&alice("", ""), None, Some(&media)).is_some());
+    }
+
+    #[test]
+    fn an_absent_or_ineligible_target_removes_the_field() {
+        let current = json!({
+            "$type": "app.bsky.actor.profile",
+            "displayName": "Alice",
+            "avatar": blob(A),
+            "banner": blob(B),
+        });
+        let media = ProjectedMedia {
+            avatar: Some(blob(A)),
+            banner: None,
+        };
+        assert_eq!(
+            projected_record(&alice("Alice", ""), Some(&current), Some(&media)),
+            Some(
+                json!({"$type": "app.bsky.actor.profile", "displayName": "Alice", "avatar": blob(A)})
+            )
+        );
+        assert_eq!(
+            projected_record(&alice("", ""), None, Some(&ProjectedMedia::default())),
+            None
+        );
+    }
+
+    #[test]
+    fn no_media_keeps_avatar_and_banner_as_they_were() {
+        let current = json!({
+            "$type": "app.bsky.actor.profile",
+            "displayName": "Old",
+            "avatar": blob(A),
+            "banner": blob(B),
+        });
+        let mut expected = current.clone();
+        expected["displayName"] = json!("Alice");
+        assert_eq!(
+            projected_record(&alice("Alice", ""), Some(&current), None),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn changed_sees_a_media_change() {
+        let profile = alice("Alice", "");
+        let none = Media::default();
+        let pictured = Media {
+            depiction: Some("https://alice.brolly.test/~/me.png".into()),
+            image: None,
+        };
+        assert!(!changed((&profile, &none), (&profile, &none)));
+        assert!(changed((&profile, &none), (&profile, &pictured)));
+        assert!(changed((&profile, &none), (&alice("Alicia", ""), &none)));
+    }
+
     #[test]
     fn a_blank_profile_with_no_record_publishes_nothing() {
         // P2 step 4, amended (SPEC CONFLICT 12).
-        assert_eq!(projected_record(&alice("", "  "), None), None);
+        assert_eq!(projected_record(&alice("", "  "), None, None), None);
         // With a record, a blank profile still clears its two fields.
         let current = json!({"$type": "app.bsky.actor.profile", "displayName": "Alice", "pronouns": "she/her"});
         assert_eq!(
-            projected_record(&alice("", ""), Some(&current)),
+            projected_record(&alice("", ""), Some(&current), None),
             Some(json!({"$type": "app.bsky.actor.profile", "pronouns": "she/her"}))
         );
     }

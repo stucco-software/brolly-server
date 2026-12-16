@@ -246,8 +246,8 @@ pub async fn put_document(
                 &user,
                 ensured,
                 crate::profile_sync::Wrote::Graph,
-                &before,
-                &after,
+                (&before.0, &before.1),
+                (&after.0, &after.1),
             )
             .await;
             StatusCode::NO_CONTENT.into_response()
@@ -315,8 +315,8 @@ pub async fn patch_document(
                 &user,
                 ensured,
                 crate::profile_sync::Wrote::Graph,
-                &before,
-                &after,
+                (&before.0, &before.1),
+                (&after.0, &after.1),
             )
             .await;
             StatusCode::NO_CONTENT.into_response()

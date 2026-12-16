@@ -1547,6 +1547,7 @@ pub async fn update_credentials(
         // than reset. The predecessor's version of this is where `locked` went
         // to die. Read in the same write, so nothing lands in between.
         let before = brolly_solid::profile::read(&*w, &id, &document);
+        let media = brolly_solid::profile::media(&*w, &id, &document);
         let mut profile = before.clone();
         if let Some(name) = update.display_name {
             profile.display_name = name;
@@ -1564,7 +1565,13 @@ pub async fn update_credentials(
             profile.discoverable = discoverable;
         }
         brolly_solid::profile::write(w, &id, &document, &profile)?;
-        Ok((before, brolly_solid::profile::read(&*w, &id, &document)))
+        Ok((
+            (before, media),
+            (
+                brolly_solid::profile::read(&*w, &id, &document),
+                brolly_solid::profile::media(&*w, &id, &document),
+            ),
+        ))
     });
     let (before, after) = match written {
         Ok(read) => read,
@@ -1579,8 +1586,8 @@ pub async fn update_credentials(
         &user,
         ensured,
         crate::profile_sync::Wrote::Replaced,
-        &before,
-        &after,
+        (&before.0, &before.1),
+        (&after.0, &after.1),
     )
     .await;
 
