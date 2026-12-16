@@ -365,3 +365,89 @@ async fn due_skips_dirty_inactive_and_backfilling_members() {
             .is_empty()
     );
 }
+
+// --- getServiceAuth's bound (Task 3.1, P5) -------------------------------------
+
+fn unix_now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+/// `getServiceAuth` as a browser session calls it.
+async fn service_auth_for(h: &Harness, cookie: &str, exp: i64, lxm: Option<&str>) -> Reply {
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query.append_pair("aud", &format!("did:web:{BASE}"));
+    query.append_pair("exp", &exp.to_string());
+    if let Some(lxm) = lxm {
+        query.append_pair("lxm", lxm);
+    }
+    let request = Request::builder()
+        .uri(format!(
+            "/xrpc/com.atproto.server.getServiceAuth?{}",
+            query.finish()
+        ))
+        .header(header::HOST, BASE)
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap();
+    send(h, request).await
+}
+
+#[tokio::test]
+async fn get_service_auth_allows_1800_seconds_with_lxm_when_media_is_on() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let reply = service_auth_for(
+        &h,
+        &cookie,
+        unix_now() + 1800,
+        Some("com.atproto.repo.uploadBlob"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(reply.json()["token"].is_string());
+}
+
+#[tokio::test]
+async fn get_service_auth_refuses_3601_seconds_with_lxm() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let reply = service_auth_for(
+        &h,
+        &cookie,
+        unix_now() + 3601,
+        Some("com.atproto.repo.uploadBlob"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "BadExpiration");
+}
+
+#[tokio::test]
+async fn get_service_auth_refuses_301_seconds_without_lxm() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let reply = service_auth_for(&h, &cookie, unix_now() + 301, None).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "BadExpiration");
+}
+
+#[tokio::test]
+async fn get_service_auth_refuses_1800_seconds_with_lxm_when_media_is_off() {
+    // Today's behaviour, today's message, exactly.
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let reply = service_auth_for(
+        &h,
+        &cookie,
+        unix_now() + 1800,
+        Some("com.atproto.repo.uploadBlob"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    let body = reply.json();
+    assert_eq!(body["error"], "BadExpiration");
+    assert_eq!(
+        body["message"],
+        "exp must be in the future and at most five minutes out"
+    );
+}

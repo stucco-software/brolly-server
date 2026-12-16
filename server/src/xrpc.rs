@@ -3419,14 +3419,27 @@ pub async fn get_service_auth(
     }
     // `exp`: the lexicon's own window — not in the past, not further out than
     // five minutes; absent means the 60 s lifetime `service_auth.rs` already
-    // commits to.
+    // commits to. With media on and a method named, an hour (stage 4d, P5):
+    // bsky.app asks 30 minutes for the video service.
+    let (bound, message) = if state.media_sync && query.lxm.is_some() {
+        (
+            service_auth::MAX_EXP_SECONDS_WITH_METHOD,
+            "exp must be in the future and at most an hour out",
+        )
+    } else {
+        // Today's bound and today's text, byte for byte, with the switch off.
+        (
+            service_auth::MAX_EXP_SECONDS,
+            "exp must be in the future and at most five minutes out",
+        )
+    };
     let at = now();
     let exp = match query.exp {
-        Some(exp) if exp <= at || exp > at + service_auth::MAX_EXP_SECONDS => {
+        Some(exp) if exp <= at || exp > at + bound => {
             return private(xrpc_error(
                 StatusCode::BAD_REQUEST,
                 "BadExpiration",
-                "exp must be in the future and at most five minutes out",
+                message,
             ));
         }
         Some(exp) => exp,

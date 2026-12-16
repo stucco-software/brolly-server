@@ -37,6 +37,14 @@ pub const TTL_SECONDS: i64 = 60;
 /// scale the default commits to.
 pub const MAX_EXP_SECONDS: i64 = 300;
 
+/// With `lxm` named, a caller may ask for up to an hour (the reference's
+/// bound; bsky.app asks 30 minutes for video, stage 4d, spec P5, D6). Behind
+/// the switch: the server applies it only with `media_sync`.
+pub const MAX_EXP_SECONDS_WITH_METHOD: i64 = 3600;
+
+/// The one method an inbound service token may call here (stage 4d, P5).
+pub const UPLOAD_BLOB: &str = "com.atproto.repo.uploadBlob";
+
 /// The lexicon's `aud` parameter: a DID, optionally `did#serviceId` naming
 /// one of the DID's services (the PLC document's `services` map is where the
 /// fragment resolves).
@@ -167,6 +175,24 @@ pub fn verify(
     expected_method: &str,
     now: i64,
 ) -> Result<ServiceClaims, ServiceAuthError> {
+    verify_any(
+        token,
+        issuer_did_key,
+        &[expected_audience],
+        expected_method,
+        now,
+    )
+}
+
+/// [`verify`], accepting any of `audiences` (stage 4d, P5: our service DID,
+/// bare or with its `#atproto_pds` fragment).
+pub fn verify_any(
+    token: &str,
+    issuer_did_key: &str,
+    audiences: &[&str],
+    expected_method: &str,
+    now: i64,
+) -> Result<ServiceClaims, ServiceAuthError> {
     let mut parts = token.split('.');
     let (Some(header_b64), Some(claims_b64), Some(signature_b64), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -212,9 +238,9 @@ pub fn verify(
     }
 
     let audience = claims["aud"].as_str().unwrap_or_default().to_string();
-    if audience != expected_audience {
+    if !audiences.contains(&audience.as_str()) {
         return Err(ServiceAuthError::WrongAudience {
-            expected: expected_audience.to_string(),
+            expected: audiences.join(" or "),
             found: audience,
         });
     }
@@ -231,6 +257,77 @@ pub fn verify(
         issuer: claims["iss"].as_str().unwrap_or_default().to_string(),
         audience,
         method,
+    })
+}
+
+/// A JWT's claims, decoded without verifying anything: the middle of three
+/// base64url segments. Not credential parsing (no `Authorization` header is
+/// read here); the caller verifies before trusting a word of it.
+fn payload(token: &str) -> Option<serde_json::Value> {
+    let mut parts = token.split('.');
+    let (Some(_), Some(claims), Some(_), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    serde_json::from_slice(&B64.decode(claims).ok()?).ok()
+}
+
+/// The reference's `isDefinitelyServiceAuth`: a JWT whose payload has an
+/// `lxm`. A session JWT has none.
+pub fn is_service_token(token: &str) -> bool {
+    payload(token).is_some_and(|claims| claims.get("lxm").is_some_and(serde_json::Value::is_string))
+}
+
+/// The six refusals of an inbound service token, by their XRPC names (all
+/// 401, stage 4d, spec P5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inbound {
+    BadJwt,
+    BadJwtIss,
+    BadJwtSignature,
+    JwtExpired,
+    BadJwtAudience,
+    BadJwtLexiconMethod,
+}
+
+impl Inbound {
+    /// The XRPC error name.
+    pub fn error(self) -> &'static str {
+        match self {
+            Inbound::BadJwt => "BadJwt",
+            Inbound::BadJwtIss => "BadJwtIss",
+            Inbound::BadJwtSignature => "BadJwtSignature",
+            Inbound::JwtExpired => "JwtExpired",
+            Inbound::BadJwtAudience => "BadJwtAudience",
+            Inbound::BadJwtLexiconMethod => "BadJwtLexiconMethod",
+        }
+    }
+}
+
+/// The unverified `iss`, to find the key to verify against: a string with
+/// no `#`. Anything else is `BadJwt`.
+pub fn unverified_issuer(token: &str) -> Result<String, Inbound> {
+    payload(token)
+        .and_then(|claims| claims.get("iss")?.as_str().map(str::to_string))
+        .filter(|iss| !iss.is_empty() && !iss.contains('#'))
+        .ok_or(Inbound::BadJwt)
+}
+
+/// Verify an inbound service token against the issuer's own `did:key`, for
+/// one of `audiences` and `uploadBlob` only (stage 4d, P5).
+pub fn verify_inbound(
+    token: &str,
+    issuer_did_key: &str,
+    audiences: &[&str],
+    now: i64,
+) -> Result<ServiceClaims, Inbound> {
+    verify_any(token, issuer_did_key, audiences, UPLOAD_BLOB, now).map_err(|e| match e {
+        ServiceAuthError::Malformed(_) | ServiceAuthError::WrongAlgorithm(_) => Inbound::BadJwt,
+        ServiceAuthError::BadSignature => Inbound::BadJwtSignature,
+        ServiceAuthError::Expired => Inbound::JwtExpired,
+        ServiceAuthError::WrongAudience { .. } => Inbound::BadJwtAudience,
+        ServiceAuthError::WrongMethod { .. } => Inbound::BadJwtLexiconMethod,
     })
 }
 
@@ -478,5 +575,151 @@ mod tests {
         for bad in ["", "not-a-token", "a.b", "a.b.c.d"] {
             assert!(verify(bad, &key.did_key(), AUDIENCE, METHOD, NOW).is_err());
         }
+    }
+
+    // --- inbound (stage 4d, P5) ----------------------------------------------------
+
+    const MEMBER: &str = "did:web:alice.brolly.test";
+    const SERVICE: &str = "did:web:brolly.test";
+    const PDS: &str = "did:web:brolly.test#atproto_pds";
+
+    fn upload_token(key: &SigningKey, aud: &str, lxm: Option<&str>, exp: i64) -> String {
+        issue(key, MEMBER, aud, lxm, exp, NOW).expect("issue")
+    }
+
+    fn inbound(token: &str, key: &SigningKey) -> Result<ServiceClaims, Inbound> {
+        verify_inbound(token, &key.did_key(), &[SERVICE, PDS], NOW)
+    }
+
+    #[test]
+    fn an_inbound_token_for_our_service_did_verifies() {
+        let key = SigningKey::generate();
+        let token = upload_token(&key, SERVICE, Some(UPLOAD_BLOB), NOW + 1800);
+        let claims = inbound(&token, &key).unwrap();
+        assert_eq!(claims.issuer, MEMBER);
+        assert_eq!(claims.method, UPLOAD_BLOB);
+    }
+
+    #[test]
+    fn the_atproto_pds_fragment_audience_verifies() {
+        let key = SigningKey::generate();
+        let token = upload_token(&key, PDS, Some(UPLOAD_BLOB), NOW + 60);
+        assert!(inbound(&token, &key).is_ok());
+    }
+
+    #[test]
+    fn the_members_own_did_as_audience_is_bad_jwt_audience() {
+        let key = SigningKey::generate();
+        let token = upload_token(&key, MEMBER, Some(UPLOAD_BLOB), NOW + 60);
+        assert_eq!(inbound(&token, &key), Err(Inbound::BadJwtAudience));
+    }
+
+    #[test]
+    fn a_wrong_lxm_is_bad_jwt_lexicon_method() {
+        let key = SigningKey::generate();
+        let token = upload_token(
+            &key,
+            SERVICE,
+            Some("com.atproto.repo.deleteRecord"),
+            NOW + 60,
+        );
+        assert_eq!(inbound(&token, &key), Err(Inbound::BadJwtLexiconMethod));
+    }
+
+    #[test]
+    fn a_missing_lxm_is_bad_jwt_lexicon_method() {
+        let key = SigningKey::generate();
+        let token = upload_token(&key, SERVICE, None, NOW + 60);
+        assert_eq!(inbound(&token, &key), Err(Inbound::BadJwtLexiconMethod));
+    }
+
+    #[test]
+    fn an_expired_token_is_jwt_expired() {
+        let key = SigningKey::generate();
+        let token = upload_token(&key, SERVICE, Some(UPLOAD_BLOB), NOW);
+        assert_eq!(inbound(&token, &key), Err(Inbound::JwtExpired));
+    }
+
+    #[test]
+    fn a_token_signed_by_another_key_is_bad_jwt_signature() {
+        let key = SigningKey::generate();
+        let other = SigningKey::generate();
+        let token = upload_token(&other, SERVICE, Some(UPLOAD_BLOB), NOW + 60);
+        assert_eq!(inbound(&token, &key), Err(Inbound::BadJwtSignature));
+    }
+
+    #[test]
+    fn an_es256_header_is_bad_jwt() {
+        let key = SigningKey::generate();
+        let token = upload_token(&key, SERVICE, Some(UPLOAD_BLOB), NOW + 60);
+        let mut parts: Vec<&str> = token.split('.').collect();
+        let header = B64.encode(br#"{"alg":"ES256","typ":"JWT"}"#);
+        parts[0] = &header;
+        assert_eq!(inbound(&parts.join("."), &key), Err(Inbound::BadJwt));
+        assert_eq!(inbound("not.a.jwt", &key), Err(Inbound::BadJwt));
+    }
+
+    #[test]
+    fn is_service_token_needs_lxm() {
+        let key = SigningKey::generate();
+        assert!(is_service_token(&upload_token(
+            &key,
+            SERVICE,
+            Some(UPLOAD_BLOB),
+            NOW + 60
+        )));
+        assert!(!is_service_token(&upload_token(
+            &key,
+            SERVICE,
+            None,
+            NOW + 60
+        )));
+        // A legacy HS256 session JWT: no `lxm`.
+        let session = format!(
+            "{}.{}.{}",
+            B64.encode(br#"{"alg":"HS256","typ":"JWT"}"#),
+            B64.encode(br#"{"sub":"did:web:alice.brolly.test","scope":"com.atproto.access"}"#),
+            B64.encode(b"signature")
+        );
+        assert!(!is_service_token(&session));
+        assert!(!is_service_token("opaque-token"));
+    }
+
+    #[test]
+    fn unverified_issuer_refuses_a_fragment_and_a_missing_iss() {
+        let key = SigningKey::generate();
+        assert_eq!(
+            unverified_issuer(&upload_token(&key, SERVICE, Some(UPLOAD_BLOB), NOW + 60)),
+            Ok(MEMBER.to_string())
+        );
+        let with_fragment = issue(
+            &key,
+            "did:web:alice.brolly.test#x",
+            SERVICE,
+            Some(UPLOAD_BLOB),
+            NOW + 60,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(unverified_issuer(&with_fragment), Err(Inbound::BadJwt));
+        let no_iss = format!(
+            "{}.{}.{}",
+            B64.encode(br#"{"alg":"ES256K"}"#),
+            B64.encode(br#"{"aud":"did:web:brolly.test"}"#),
+            B64.encode(b"sig")
+        );
+        assert_eq!(unverified_issuer(&no_iss), Err(Inbound::BadJwt));
+        assert_eq!(unverified_issuer("garbage"), Err(Inbound::BadJwt));
+    }
+
+    #[test]
+    fn verify_still_takes_one_audience() {
+        let key = SigningKey::generate();
+        let token = upload_token(&key, SERVICE, Some(UPLOAD_BLOB), NOW + 60);
+        assert!(verify(&token, &key.did_key(), SERVICE, UPLOAD_BLOB, NOW).is_ok());
+        assert!(matches!(
+            verify(&token, &key.did_key(), PDS, UPLOAD_BLOB, NOW),
+            Err(ServiceAuthError::WrongAudience { .. })
+        ));
     }
 }
