@@ -3863,6 +3863,182 @@ async fn close_with(socket: &mut axum::extract::ws::WebSocket, frame: Result<Vec
     }
 }
 
+// --- media (stage 4d) ----------------------------------------------------------
+
+/// The member an inbound service token speaks for (spec P5): a DID `iss`
+/// that is exactly an active member's `did_of`, verified against their own
+/// signing key's `did:key`. No network fetch (SPEC CONFLICT 2).
+async fn inbound_service_caller(state: &AppState, token: &str) -> Result<User, Response> {
+    let refuse = |why: service_auth::Inbound| {
+        xrpc_error(
+            StatusCode::UNAUTHORIZED,
+            why.error(),
+            "the service token was refused",
+        )
+    };
+    let iss = service_auth::unverified_issuer(token).map_err(refuse)?;
+    let user = resolve_user(state, &iss, true)
+        .await
+        .filter(|user| did_of(user, state) == iss)
+        .ok_or_else(|| refuse(service_auth::Inbound::BadJwtIss))?;
+    // No key, or one that won't parse: no key of ours signed this. A key
+    // store that couldn't answer is ours, not the caller's: 500.
+    let key = match load_signing_key(state, &user).await {
+        Ok(key) => key,
+        Err(WriteError::KeyStore(e)) => {
+            tracing::error!(error = %e, user = %user.id, "the key store did not answer for a service token");
+            return Err(internal_error());
+        }
+        Err(_) => return Err(refuse(service_auth::Inbound::BadJwtIss)),
+    };
+    let service = format!("did:web:{}", state.base_domain);
+    let pds = format!("{service}#atproto_pds");
+    service_auth::verify_inbound(
+        token,
+        &key.did_key(),
+        &[service.as_str(), pds.as_str()],
+        now(),
+    )
+    .map_err(refuse)?;
+    Ok(user)
+}
+
+/// `com.atproto.repo.uploadBlob` (stage 4d, P4). With media off, exactly
+/// today's 501 through `unknown_method`.
+pub async fn upload_blob(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    body: axum::body::Body,
+) -> Response {
+    if !state.media_sync {
+        return upload_blob_other(State(state), headers, method, uri, body).await;
+    }
+    if wrong_host(&state, &headers) {
+        return not_found("not served here");
+    }
+    // 1. Auth: a service token (P5), else any caller with transition:generic (D7).
+    let user = match bearer_token(&headers).filter(|t| service_auth::is_service_token(t)) {
+        Some(token) => match inbound_service_caller(&state, &token).await {
+            Ok(user) => user,
+            Err(refused) => return private(refused),
+        },
+        None => match caller(&state, &headers, &method, &uri).await {
+            Ok(c) if c.kind.has_scope(SCOPE_TRANSITION_GENERIC) => c.user,
+            Ok(_) => return private(scope_missing(SCOPE_TRANSITION_GENERIC)),
+            Err(response) => return response,
+        },
+    };
+    // 2. Limits: the instance's blob limit and the pod's quota, as the bytes
+    // arrive.
+    let limits = crate::upload::Limits {
+        size: state.max_blob_bytes,
+        quota_room: crate::pod::quota_room(&state, &user).await,
+    };
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.parse().ok());
+    let declared = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .map(|ct| brolly_domain::syntax::media_type_of(ct).to_string());
+    // 3. Type: sniffed first, then declared, then octet-stream; on the blob list.
+    let mut kind = String::new();
+    let admit = |prefix: &[u8]| {
+        let t = brolly_domain::media::sniff(prefix)
+            .map(str::to_string)
+            .or(declared.clone())
+            .unwrap_or_else(|| "application/octet-stream".into());
+        if !brolly_domain::media::is_blob_type(&t) {
+            return Err(crate::upload::UploadError::Disallowed(t));
+        }
+        kind = t;
+        Ok(())
+    };
+    let Ok(blobs) = state.stores.blobs(user.id) else {
+        return private(storage_unavailable());
+    };
+    // 4. Stream.
+    let staged =
+        match crate::upload::stream_blob(body.into_data_stream(), &blobs, limits, length, admit)
+            .await
+        {
+            Ok(staged) => staged,
+            Err(e) => return private(upload_blob_refused(e)),
+        };
+    // 5–6. Queue, then the pod write, under the member lock (never across
+    // the stream).
+    match crate::media::store_protocol_upload(
+        &state,
+        &user,
+        staged,
+        &kind,
+        brolly_store::media::Via::ATProto,
+    )
+    .await
+    {
+        Ok(stored) => private(
+            Json(json!({"blob": {
+                "$type": "blob",
+                "ref": {"$link": stored.cid},
+                "mimeType": kind,
+                "size": stored.size,
+            }}))
+            .into_response(),
+        ),
+        Err(e) => {
+            tracing::error!(error = %e, user = %user.id, "an uploadBlob could not be stored");
+            private(internal_error())
+        }
+    }
+}
+
+fn upload_blob_refused<E: std::fmt::Display>(e: crate::upload::UploadError<E>) -> Response {
+    use crate::upload::UploadError;
+    match e {
+        UploadError::TooLarge { .. } => payload_too_large("request entity too large"),
+        UploadError::OverQuota => invalid_request("the pod is at its quota"),
+        UploadError::Disallowed(t) => {
+            invalid_request(&format!("{t} is not a type this server stores"))
+        }
+        UploadError::Idle => xrpc_error(
+            StatusCode::REQUEST_TIMEOUT,
+            "InvalidRequest",
+            "upload stalled",
+        ),
+        UploadError::Interrupted(e) => {
+            tracing::debug!(error = %e, "an uploadBlob was interrupted");
+            invalid_request("the upload was interrupted")
+        }
+        UploadError::Store(e) => {
+            tracing::error!(error = %e, "an uploadBlob could not be staged");
+            internal_error()
+        }
+    }
+}
+
+/// Today's answer for a method the literal blob routes don't serve: exactly
+/// what the wildcard gave it (stage 4d, switch-off safety). One per NSID.
+async fn upload_blob_other(
+    state: State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    body: axum::body::Body,
+) -> Response {
+    unknown_method(
+        state,
+        Path("com.atproto.repo.uploadBlob".to_string()),
+        headers,
+        method,
+        uri,
+        body,
+    )
+    .await
+}
+
 /// Anything under `/xrpc/` we do not implement — forwarded to the AppView
 /// when it is the AppView's to answer (stage 3, D), 501 otherwise.
 ///
@@ -4065,6 +4241,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/xrpc/com.atproto.server.getServiceAuth",
             get(get_service_auth),
+        )
+        // Every method the wildcard serves, so a literal route doesn't turn
+        // today's 501 into axum's 405 (stage 4d).
+        .route(
+            "/xrpc/com.atproto.repo.uploadBlob",
+            post(upload_blob)
+                .get(upload_blob_other)
+                .put(upload_blob_other),
         )
         // Last, and a wildcard: literal segments match first.
         .route(

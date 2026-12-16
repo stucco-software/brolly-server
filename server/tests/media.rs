@@ -6,9 +6,15 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use brolly_identity::db;
 use brolly_server::{AppState, app};
+use brolly_store::resources::PodRead;
 use http_body_util::BodyExt;
+use p256::ecdsa::signature::Signer;
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 /// The session cookie's name, from the one place that defines it.
@@ -16,11 +22,22 @@ const SESSION_COOKIE: &str = brolly_identity::extract::SESSION_COOKIE;
 
 const BASE: &str = "brolly.test";
 
+const OAUTH_CLIENT: &str = "https://app.example/client-metadata.json";
+const OAUTH_REDIRECT: &str = "https://app.example/cb";
+const OAUTH_SCOPE: &str = "atproto transition:generic";
+
+fn unix_now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
 struct Harness {
     db: brolly_test_support::TestDb,
     _dir: tempfile::TempDir,
     router: axum::Router,
     stores: std::sync::Arc<brolly_store::StoreManager>,
+    /// The instance's nonce secret, for the DPoP proofs an OAuth caller
+    /// carries.
+    nonce_secret: [u8; 64],
     /// The state the router was built from, so a test can call the media
     /// module against the same pool and stores.
     state: AppState,
@@ -100,7 +117,26 @@ async fn harness_sized(
         plc_client: None,
         appview: None,
         commits,
-        clients: std::sync::Arc::new(brolly_server::client_metadata::StaticClients::default()),
+        // The OAuth caller `upload_blob_with_oauth_and_with_an_app_password`
+        // pushes a PAR as, registered as `xrpc.rs` registers it.
+        clients: std::sync::Arc::new(
+            brolly_server::client_metadata::StaticClients::default()
+                .with(
+                    OAUTH_CLIENT,
+                    &serde_json::json!({
+                        "client_id": OAUTH_CLIENT,
+                        "redirect_uris": [OAUTH_REDIRECT],
+                        "scope": OAUTH_SCOPE,
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "response_types": ["code"],
+                        "token_endpoint_auth_method": "none",
+                        "application_type": "web",
+                        "dpop_bound_access_tokens": true,
+                    })
+                    .to_string(),
+                )
+                .expect("the test client's metadata validates"),
+        ),
         client_jwks: std::sync::Arc::new(brolly_server::client_metadata::StaticDocuments::default()),
         solid_clients: std::sync::Arc::new(
             brolly_server::client_metadata::StaticClientDocuments::default(),
@@ -119,6 +155,7 @@ async fn harness_sized(
         _dir: dir,
         router,
         stores,
+        nonce_secret,
         state,
     }
 }
@@ -368,10 +405,6 @@ async fn due_skips_dirty_inactive_and_backfilling_members() {
 
 // --- getServiceAuth's bound (Task 3.1, P5) -------------------------------------
 
-fn unix_now() -> i64 {
-    time::OffsetDateTime::now_utc().unix_timestamp()
-}
-
 /// `getServiceAuth` as a browser session calls it.
 async fn service_auth_for(h: &Harness, cookie: &str, exp: i64, lxm: Option<&str>) -> Reply {
     let mut query = form_urlencoded::Serializer::new(String::new());
@@ -450,4 +483,649 @@ async fn get_service_auth_refuses_1800_seconds_with_lxm_when_media_is_off() {
         body["message"],
         "exp must be in the future and at most five minutes out"
     );
+}
+
+// --- uploadBlob (Task 3.2, P4) -------------------------------------------------
+
+/// The nonce a real client would carry in its proofs' `nonce` claim.
+fn nonce(h: &Harness) -> String {
+    brolly_identity::dpop::current_nonce(&h.nonce_secret, unix_now())
+}
+
+/// A DPoP proof, as a real client produces one (copied from `xrpc.rs`).
+fn dpop_proof(
+    key: &p256::ecdsa::SigningKey,
+    method: &str,
+    url: &str,
+    ath: Option<&str>,
+    nonce: Option<&str>,
+) -> String {
+    let sec1 = key.verifying_key().to_sec1_bytes();
+    let header = json!({
+        "alg": "ES256", "typ": "dpop+jwt",
+        "jwk": {"kty": "EC", "crv": "P-256",
+                "x": B64.encode(&sec1[1..33]), "y": B64.encode(&sec1[33..65])},
+    });
+    let mut claims = json!({
+        "htm": method, "htu": url,
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "iat": unix_now(),
+    });
+    if let Some(ath) = ath {
+        claims["ath"] = json!(ath);
+    }
+    if let Some(nonce) = nonce {
+        claims["nonce"] = json!(nonce);
+    }
+    let signed = format!(
+        "{}.{}",
+        B64.encode(serde_json::to_vec(&header).unwrap()),
+        B64.encode(serde_json::to_vec(&claims).unwrap())
+    );
+    let signature: p256::ecdsa::Signature = key.sign(signed.as_bytes());
+    format!("{signed}.{}", B64.encode(signature.to_bytes()))
+}
+
+/// Take `cookie`'s member through ATProto OAuth and return an access token
+/// bound to `key`, granted `scope`: PAR, consent, decision, token, each
+/// through the router.
+async fn atproto_access_token(
+    h: &Harness,
+    cookie: &str,
+    key: &p256::ecdsa::SigningKey,
+    scope: &str,
+) -> String {
+    let verifier = "a-high-entropy-value-for-the-xrpc-dpop-replay-test-0123456789";
+    let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
+
+    let par = form_urlencoded::Serializer::new(String::new())
+        .append_pair("client_id", OAUTH_CLIENT)
+        .append_pair("redirect_uri", OAUTH_REDIRECT)
+        .append_pair("response_type", "code")
+        .append_pair("scope", scope)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .finish();
+    let pushed = send(
+        h,
+        Request::builder()
+            .method("POST")
+            .uri("/oauth/atproto/par")
+            .header(header::HOST, BASE)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(
+                "DPoP",
+                dpop_proof(
+                    key,
+                    "POST",
+                    &format!("https://{BASE}/oauth/atproto/par"),
+                    None,
+                    Some(&nonce(h)),
+                ),
+            )
+            .body(Body::from(par))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(pushed.status, StatusCode::CREATED, "par: {}", pushed.text());
+    let request_uri = pushed.json()["request_uri"].as_str().unwrap().to_string();
+
+    let authorize = form_urlencoded::Serializer::new(String::new())
+        .append_pair("client_id", OAUTH_CLIENT)
+        .append_pair("request_uri", &request_uri)
+        .finish();
+    let consent = send(
+        h,
+        Request::builder()
+            .uri(format!("/oauth/atproto/authorize?{authorize}"))
+            .header(header::HOST, BASE)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        consent.status,
+        StatusCode::OK,
+        "authorize: {}",
+        consent.text()
+    );
+    let html = consent.text();
+    let marker = r#"name="request" value=""#;
+    let start = html.find(marker).expect("a consent form") + marker.len();
+    let request_token = html[start..].split('"').next().unwrap().to_string();
+
+    // Straight through the router: `send` does not keep `Location`.
+    let decision = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/atproto/authorize")
+                .header(header::HOST, BASE)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    form_urlencoded::Serializer::new(String::new())
+                        .append_pair("request", &request_token)
+                        .append_pair("decision", "allow")
+                        .finish(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let location = decision
+        .headers()
+        .get(header::LOCATION)
+        .expect("a redirect back to the client")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let code = form_urlencoded::parse(location.split_once('?').unwrap().1.as_bytes())
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .expect("a code");
+
+    let exchange = form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("code", &code)
+        .append_pair("redirect_uri", OAUTH_REDIRECT)
+        .append_pair("client_id", OAUTH_CLIENT)
+        .append_pair("code_verifier", verifier)
+        .finish();
+    let token = send(
+        h,
+        Request::builder()
+            .method("POST")
+            .uri("/oauth/atproto/token")
+            .header(header::HOST, BASE)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(
+                "DPoP",
+                dpop_proof(
+                    key,
+                    "POST",
+                    &format!("https://{BASE}/oauth/atproto/token"),
+                    None,
+                    Some(&nonce(h)),
+                ),
+            )
+            .body(Body::from(exchange))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(token.status, StatusCode::OK, "token: {}", token.text());
+    token.json()["access_token"].as_str().unwrap().to_string()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn digest_of(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// PNG bytes the sniffer knows, long enough to decide on.
+fn png() -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend(std::iter::repeat_n(7u8, 120));
+    bytes
+}
+
+fn vtt() -> Vec<u8> {
+    b"WEBVTT\n\n00:00.000 --> 00:01.000\nA caption long enough to decide on.\n".to_vec()
+}
+
+/// An `uploadBlob` with `authorization` (a full header value) or `cookie`.
+async fn upload(
+    h: &Harness,
+    bytes: Vec<u8>,
+    content_type: &str,
+    authorization: Option<&str>,
+    cookie: Option<&str>,
+) -> Reply {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/xrpc/com.atproto.repo.uploadBlob")
+        .header(header::HOST, BASE)
+        .header(header::CONTENT_TYPE, content_type);
+    if let Some(authorization) = authorization {
+        request = request.header(header::AUTHORIZATION, authorization);
+    }
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    send(h, request.body(Body::from(bytes)).unwrap()).await
+}
+
+/// The files in `user`'s pod holding `digest`.
+fn holders(h: &Harness, user: uuid::Uuid, digest: &str) -> Vec<String> {
+    h.stores
+        .pod(user)
+        .unwrap()
+        .read(|r| r.resources_with_digest(digest))
+        .unwrap()
+}
+
+fn mark_of(h: &Harness, user: uuid::Uuid, iri: &str) -> Option<brolly_store::media::Mark> {
+    h.stores
+        .pod(user)
+        .unwrap()
+        .read(|r| brolly_store::media::mark(r, iri))
+        .unwrap()
+}
+
+/// A member's repo signing key.
+async fn signing_key_of(h: &Harness, user: uuid::Uuid) -> brolly_atproto::keys::SigningKey {
+    let (private, _) = db::load_key(&h.db.pool, user, brolly_atproto::keys::ATPROTO_SIGNING)
+        .await
+        .unwrap()
+        .unwrap();
+    brolly_atproto::keys::SigningKey::from_bytes(&private).unwrap()
+}
+
+#[tokio::test]
+async fn upload_blob_is_501_with_media_off() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let reply = upload(&h, png(), "image/png", None, Some(&cookie)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::NOT_IMPLEMENTED,
+        "{}",
+        reply.text()
+    );
+    assert_eq!(
+        reply.json(),
+        json!({
+            "error": "MethodNotImplemented",
+            "message": "com.atproto.repo.uploadBlob is not implemented by this server",
+        })
+    );
+    // The literal route keeps every method the wildcard served: a GET is
+    // still the 501, not axum's 405.
+    let other = get(&h, "/xrpc/com.atproto.repo.uploadBlob").await;
+    assert_eq!(
+        other.status,
+        StatusCode::NOT_IMPLEMENTED,
+        "{}",
+        other.text()
+    );
+}
+
+#[tokio::test]
+async fn upload_blob_with_a_session_stores_a_marked_owner_only_file() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let digest = digest_of(&bytes);
+
+    let reply = upload(&h, bytes.clone(), "image/png", None, Some(&cookie)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let cid = brolly_atproto::blob::cid_of(&digest).unwrap();
+    assert_eq!(
+        reply.json(),
+        json!({"blob": {
+            "$type": "blob",
+            "ref": {"$link": cid},
+            "mimeType": "image/png",
+            "size": bytes.len(),
+        }})
+    );
+
+    let files = holders(&h, user, &digest);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let iri = &files[0];
+    let root = brolly_identity::routing::storage_root("alice", BASE);
+    assert!(brolly_store::media::in_media(&root, iri), "{iri}");
+    let mark = mark_of(&h, user, iri).expect("a mark");
+    assert_eq!(mark.via, brolly_store::media::Via::ATProto);
+    assert!(mark.uploaded_at.is_some());
+    let acl = h
+        .stores
+        .pod(user)
+        .unwrap()
+        .read(|r| r.meta(&format!("{iri}.acl")))
+        .unwrap();
+    assert!(acl.is_none(), "no .acl until a record names it (P7)");
+
+    // Owner-only: an anonymous Solid read is refused.
+    let path = iri.strip_prefix(&format!("https://alice.{BASE}")).unwrap();
+    let anonymous = send(
+        &h,
+        Request::builder()
+            .uri(path)
+            .header(header::HOST, format!("alice.{BASE}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        matches!(
+            anonymous.status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
+        "{}",
+        anonymous.status
+    );
+}
+
+#[tokio::test]
+async fn upload_blob_with_oauth_and_with_an_app_password() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let url = format!("https://{BASE}/xrpc/com.atproto.repo.uploadBlob");
+
+    // OAuth, with transition:generic.
+    let key = p256::ecdsa::SigningKey::from_slice(&[23u8; 32]).unwrap();
+    let token = atproto_access_token(&h, &cookie, &key, OAUTH_SCOPE).await;
+    let ath = B64.encode(Sha256::digest(token.as_bytes()));
+    let proof = dpop_proof(&key, "POST", &url, Some(&ath), Some(&nonce(&h)));
+    let oauth = send(
+        &h,
+        Request::builder()
+            .method("POST")
+            .uri("/xrpc/com.atproto.repo.uploadBlob")
+            .header(header::HOST, BASE)
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(header::AUTHORIZATION, format!("DPoP {token}"))
+            .header("DPoP", proof)
+            .body(Body::from(png()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(oauth.status, StatusCode::OK, "{}", oauth.text());
+
+    // OAuth without it: the reference's scope refusal.
+    let key = p256::ecdsa::SigningKey::from_slice(&[24u8; 32]).unwrap();
+    let token = atproto_access_token(&h, &cookie, &key, "atproto").await;
+    let ath = B64.encode(Sha256::digest(token.as_bytes()));
+    let proof = dpop_proof(&key, "POST", &url, Some(&ath), Some(&nonce(&h)));
+    let refused = send(
+        &h,
+        Request::builder()
+            .method("POST")
+            .uri("/xrpc/com.atproto.repo.uploadBlob")
+            .header(header::HOST, BASE)
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(header::AUTHORIZATION, format!("DPoP {token}"))
+            .header("DPoP", proof)
+            .body(Body::from(vtt()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text());
+    assert_eq!(refused.json()["error"], "ScopeMissingError");
+
+    // An app password's legacy session.
+    sqlx::query("UPDATE users SET email_verified = true WHERE id = $1")
+        .bind(user)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let login = post_json(
+        &h,
+        "/xrpc/com.atproto.server.createSession",
+        json!({"identifier": format!("alice.{BASE}"), "password": "correct-horse-battery"}),
+        None,
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+    let primary = login.json()["accessJwt"].as_str().unwrap().to_string();
+    let created = send(
+        &h,
+        Request::builder()
+            .method("POST")
+            .uri("/xrpc/com.atproto.server.createAppPassword")
+            .header(header::HOST, BASE)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {primary}"))
+            .body(Body::from(json!({"name": "uploader"}).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+    let password = created.json()["password"].as_str().unwrap().to_string();
+    let app_login = post_json(
+        &h,
+        "/xrpc/com.atproto.server.createSession",
+        json!({"identifier": format!("alice.{BASE}"), "password": password}),
+        None,
+    )
+    .await;
+    assert_eq!(app_login.status, StatusCode::OK, "{}", app_login.text());
+    let access = app_login.json()["accessJwt"].as_str().unwrap().to_string();
+    let app = upload(
+        &h,
+        vtt(),
+        "text/vtt",
+        Some(&format!("Bearer {access}")),
+        None,
+    )
+    .await;
+    assert_eq!(app.status, StatusCode::OK, "{}", app.text());
+}
+
+#[tokio::test]
+async fn the_same_bytes_uploaded_twice_are_one_file() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let digest = digest_of(&bytes);
+
+    let first = upload(&h, bytes.clone(), "image/png", None, Some(&cookie)).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let files = holders(&h, user, &digest);
+    assert_eq!(files.len(), 1);
+    let before = mark_of(&h, user, &files[0]).unwrap().uploaded_at.unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let second = upload(&h, bytes, "image/png", None, Some(&cookie)).await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    assert_eq!(first.json()["blob"]["ref"], second.json()["blob"]["ref"]);
+    assert_eq!(holders(&h, user, &digest), files, "still one file");
+    let after = mark_of(&h, user, &files[0]).unwrap().uploaded_at.unwrap();
+    assert!(
+        after > before,
+        "uploadedAt moved forward: {before} -> {after}"
+    );
+}
+
+#[tokio::test]
+async fn a_sniffed_type_wins_over_the_declared_one() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let reply = upload(&h, png(), "application/octet-stream", None, Some(&cookie)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["blob"]["mimeType"], "image/png");
+}
+
+#[tokio::test]
+async fn a_type_off_the_blob_list_is_invalid_request() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let mut bytes = b"MZ".to_vec();
+    bytes.extend(std::iter::repeat_n(0u8, 200));
+    let digest = digest_of(&bytes);
+    let reply = upload(&h, bytes, "application/x-msdownload", None, Some(&cookie)).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "InvalidRequest");
+    assert!(holders(&h, user, &digest).is_empty(), "nothing is stored");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM media_cleanup WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "nothing is queued");
+}
+
+#[tokio::test]
+async fn a_vtt_caption_uploads_as_text_vtt() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let bytes = vtt();
+    let reply = upload(&h, bytes.clone(), "text/vtt", None, Some(&cookie)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["blob"]["mimeType"], "text/vtt");
+    assert_eq!(holders(&h, user, &digest_of(&bytes)).len(), 1);
+}
+
+#[tokio::test]
+async fn upload_blob_over_the_blob_limit_is_413_payload_too_large() {
+    let h = harness_sized(
+        brolly_test_support::one_write_path(),
+        true,
+        true,
+        1000,
+        brolly_domain::media::DEFAULT_POD_QUOTA_BYTES,
+    )
+    .await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let mut bytes = png();
+    bytes.resize(1001, 7);
+    let reply = upload(&h, bytes, "image/png", None, Some(&cookie)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        reply.text()
+    );
+    assert_eq!(reply.json()["error"], "PayloadTooLarge");
+
+    // Exactly at the limit is fine.
+    let mut bytes = png();
+    bytes.resize(1000, 8);
+    let reply = upload(&h, bytes, "image/png", None, Some(&cookie)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+}
+
+#[tokio::test]
+async fn upload_blob_counts_against_the_quota() {
+    // A quota of one byte: the provisioned pod is already past it.
+    let h = harness_sized(
+        brolly_test_support::one_write_path(),
+        true,
+        true,
+        brolly_domain::media::DEFAULT_MAX_BLOB_BYTES,
+        1,
+    )
+    .await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let reply = upload(&h, png(), "image/png", None, Some(&cookie)).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "InvalidRequest");
+    assert_eq!(reply.json()["message"], "the pod is at its quota");
+}
+
+#[tokio::test]
+async fn upload_blob_queues_its_digest_for_a_day() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let reply = upload(&h, bytes.clone(), "image/png", None, Some(&cookie)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let (due_at, legacy) = queued(&h, user, &digest_of(&bytes)).await;
+    let expected = time::OffsetDateTime::now_utc() + time::Duration::hours(24);
+    assert!(
+        (due_at - expected).abs() < time::Duration::minutes(1),
+        "{due_at} vs {expected}"
+    );
+    assert!(!legacy);
+}
+
+#[tokio::test]
+async fn a_service_token_from_our_own_get_service_auth_uploads_without_a_session() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let minted = service_auth_for(
+        &h,
+        &cookie,
+        unix_now() + 1800,
+        Some("com.atproto.repo.uploadBlob"),
+    )
+    .await;
+    assert_eq!(minted.status, StatusCode::OK, "{}", minted.text());
+    let token = minted.json()["token"].as_str().unwrap().to_string();
+
+    let bytes = png();
+    let reply = upload(
+        &h,
+        bytes.clone(),
+        "image/png",
+        Some(&format!("Bearer {token}")),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(holders(&h, user, &digest_of(&bytes)).len(), 1);
+}
+
+#[tokio::test]
+async fn each_bad_service_token_is_401_with_its_name() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let key = signing_key_of(&h, user).await;
+    let foreign = brolly_atproto::keys::SigningKey::generate();
+    let member = format!("did:web:alice.{BASE}");
+    let service = format!("did:web:{BASE}");
+    let upload_blob = "com.atproto.repo.uploadBlob";
+    let at = unix_now();
+    let mint =
+        |key: &brolly_atproto::keys::SigningKey, iss: &str, aud: &str, lxm: &str, exp: i64| {
+            brolly_atproto::service_auth::issue(key, iss, aud, Some(lxm), exp, at - 120).unwrap()
+        };
+    let cases = [
+        (
+            mint(&foreign, &member, &service, upload_blob, at + 60),
+            "BadJwtSignature",
+        ),
+        (
+            mint(&key, &member, &service, upload_blob, at - 1),
+            "JwtExpired",
+        ),
+        (
+            mint(&key, &member, &member, upload_blob, at + 60),
+            "BadJwtAudience",
+        ),
+        (
+            mint(
+                &key,
+                &member,
+                &service,
+                "app.bsky.feed.getTimeline",
+                at + 60,
+            ),
+            "BadJwtLexiconMethod",
+        ),
+        (
+            mint(
+                &key,
+                &format!("did:web:mallory.{BASE}"),
+                &service,
+                upload_blob,
+                at + 60,
+            ),
+            "BadJwtIss",
+        ),
+    ];
+    for (token, name) in cases {
+        let reply = upload(
+            &h,
+            png(),
+            "image/png",
+            Some(&format!("Bearer {token}")),
+            None,
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "{name}: {}",
+            reply.text()
+        );
+        assert_eq!(reply.json()["error"], name, "{}", reply.text());
+    }
 }

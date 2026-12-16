@@ -120,3 +120,120 @@ pub async fn drop_row(pool: &PgPool, user: Uuid, digest: &str) -> Result<(), sql
         .await?;
     Ok(())
 }
+
+// --- a protocol upload (P4) --------------------------------------------------------
+
+/// Where a protocol upload landed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub iri: String,
+    pub cid: String,
+    pub size: u64,
+    pub digest: String,
+}
+
+/// Queue the digest (due in 24 h), then — under the member lock, on the
+/// blocking pool — reuse an ATProto-marked file in /~/media/ with this digest
+/// and type (refreshing `uploadedAt`), or mint `/~/media/{note id}` with the
+/// mark. No `.acl`: the root's owner-only default governs until a record
+/// names it (P7). `BlobMissing` places again and retries once (P1).
+pub async fn store_protocol_upload(
+    state: &crate::AppState,
+    user: &brolly_identity::db::User,
+    staged: brolly_store::blobs::Staged,
+    media_type: &str,
+    via: brolly_store::media::Via,
+) -> Result<Stored, String> {
+    use brolly_solid::ldp::{self, LdpError};
+    use brolly_store::StoreError;
+    use brolly_store::media::{Mark, Via, alt, description, in_media, mark};
+    use brolly_store::resources::PodRead as _;
+
+    let digest = staged.digest().to_string();
+    let size = staged.byte_size();
+    // Queued first: should anything below fail after the bytes are placed,
+    // the cleanup still finds them (P9).
+    let due_at = OffsetDateTime::now_utc() + time::Duration::hours(24);
+    queue(
+        &state.pool,
+        user.id,
+        std::slice::from_ref(&digest),
+        due_at,
+        false,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
+    let base = format!("https://{}.{}", user.username, state.base_domain);
+    let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
+    // The member's own write, as `internal_api::target_for` builds it.
+    let subject = brolly_identity::Subject::local(
+        user.id,
+        user.did_plc.clone().unwrap_or_default(),
+        brolly_identity::webid::webid(&user.username, &state.base_domain),
+        brolly_identity::Scope::parse(""),
+        brolly_identity::Via::ServiceAuth,
+    );
+    let media_type = media_type.to_string();
+    let recorded = brolly_domain::media::recorded_type(&media_type);
+
+    let _held = state.member_locks.lock(user.id).await;
+    let placed = crate::upload::with_placement(staged, user.id, move |staged| {
+        let digest = staged.digest().to_string();
+        pod.write(|w| {
+            // Reuse: the same bytes, uploaded the same way, as the same type.
+            if via == Via::ATProto {
+                for iri in w.resources_with_digest(&digest)? {
+                    if !in_media(&root, &iri)
+                        || mark(&*w, &iri)?.map(|m| m.via) != Some(Via::ATProto)
+                    {
+                        continue;
+                    }
+                    let same_type = w.meta(&iri)?.and_then(|m| m.blob).is_some_and(|b| {
+                        brolly_domain::syntax::media_type_of(&b.media_type) == media_type
+                    });
+                    if !same_type {
+                        continue;
+                    }
+                    let quads =
+                        description(&*w, &iri, alt(&*w, &iri).as_deref(), Some(&Mark::now(via)))?;
+                    w.set_description(&iri, &quads)?;
+                    return Ok(iri);
+                }
+            }
+            // Mint.
+            let path = format!("/~/media/{}", brolly_mastodon::status_id::mint_note_id());
+            let body = ldp::Body::Binary(staged.meta(recorded.clone()));
+            ldp::put_in(
+                w,
+                &base,
+                &path,
+                &subject,
+                &body,
+                &root,
+                &brolly_solid::conditional::Preconditions::NONE,
+            )
+            .map_err(|e| match e {
+                LdpError::BlobMissing => StoreError::BlobMissing,
+                e => StoreError::Backend(e.to_string()),
+            })?;
+            let iri = format!("{base}{path}");
+            let quads = description(&*w, &iri, None, Some(&Mark::now(via)))?;
+            w.set_description(&iri, &quads)?;
+            Ok(iri)
+        })
+        .map_err(LdpError::from)
+    })
+    .await?;
+    let (_staged, written) = placed;
+    let iri = written.map_err(|e| e.to_string())?;
+    let cid = brolly_atproto::blob::cid_of(&digest)
+        .ok_or_else(|| format!("{digest} is not a sha2-256 digest"))?;
+    Ok(Stored {
+        iri,
+        cid,
+        size,
+        digest,
+    })
+}
