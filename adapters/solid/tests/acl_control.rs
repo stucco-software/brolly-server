@@ -308,7 +308,11 @@ fn bob_keeps_his_access_to_ordinary_resources() {
     .unwrap();
 
     let out = ldp::read(&store, None, BASE, "/~/shared/doc", &bob(), None).unwrap();
-    assert!(String::from_utf8(out.body).unwrap().contains("A note"));
+    assert!(
+        String::from_utf8(out.body.into_bytes().unwrap())
+            .unwrap()
+            .contains("A note")
+    );
     assert_eq!(
         out.description.granted,
         vec![AccessMode::Read, AccessMode::Write, AccessMode::Append]

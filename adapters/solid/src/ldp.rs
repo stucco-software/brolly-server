@@ -261,9 +261,30 @@ pub fn blob_digest(pod: &Pod, resource: &str) -> Option<String> {
         .map(|blob| blob.digest)
 }
 
+/// A read's representation: serialized RDF, or a binary's open file
+/// (stage 4d, P1), so a server can stream it without collecting it.
+pub enum Payload {
+    Bytes(Vec<u8>),
+    File { file: std::fs::File, len: u64 },
+}
+
+impl Payload {
+    /// The whole representation in memory (tests, and callers that need it).
+    pub fn into_bytes(self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Payload::Bytes(bytes) => Ok(bytes),
+            Payload::File { mut file, len } => {
+                let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+                std::io::Read::read_to_end(&mut file, &mut bytes)?;
+                Ok(bytes)
+            }
+        }
+    }
+}
+
 /// A successful read.
 pub struct LdpOutcome {
-    pub body: Vec<u8>,
+    pub body: Payload,
     /// Owned: a binary's type comes from the pod, not from a fixed list.
     pub media_type: String,
     /// The syntax token of the representation in `body`: the second half of
@@ -658,19 +679,21 @@ pub fn read_in(
     let version = meta.version.clone();
     let modified = meta.modified.clone();
 
-    // A binary answers with its bytes. The ACL check above already ran, so
-    // there is no path to the blob store that skips authorization.
+    // A binary answers with its bytes, as a handle opened inside this
+    // snapshot (stage 4d, P1): a release after it can't take the bytes from
+    // under the reader. The ACL check above already ran, so there is no path
+    // to the blob store that skips authorization.
     if matches!(meta.kind, Kind::NonRdfSource) {
         let blob = meta
             .blob
             .ok_or_else(|| LdpError::Store(format!("{resource} has no blob recorded")))?;
-        let bytes = blob_store(blobs)?
-            .get(&blob.digest)?
+        let (file, len) = blob_store(blobs)?
+            .open_blob(&blob.digest)?
             // The metadata says there are bytes and there are not. That is a
             // broken pod, not a missing resource.
             .ok_or_else(|| LdpError::Store(format!("blob {} is missing", blob.digest)))?;
         return Ok(LdpOutcome {
-            body: bytes,
+            body: Payload::File { file, len },
             media_type: blob.media_type,
             syntax: conditional::BINARY,
             description,
@@ -700,7 +723,9 @@ pub fn read_in(
         && let Ok(record) = faithful::decode(&quads, &node)
     {
         return Ok(LdpOutcome {
-            body: serde_json::to_vec(&record).map_err(|e| LdpError::Store(e.to_string()))?,
+            body: Payload::Bytes(
+                serde_json::to_vec(&record).map_err(|e| LdpError::Store(e.to_string()))?,
+            ),
             media_type: "application/json".to_string(),
             syntax: conditional::JSON,
             description,
@@ -719,7 +744,7 @@ pub fn read_in(
         Representation::Json => syntax::negotiate(accept),
     };
     Ok(LdpOutcome {
-        body: syntax::serialize(&quads, format)?,
+        body: Payload::Bytes(syntax::serialize(&quads, format)?),
         media_type: format.media_type().to_string(),
         syntax: conditional::token(format),
         description,
@@ -818,6 +843,8 @@ impl Target<'_> {
     ///   bytes: a binary refused at a record's position, or at a malformed
     ///   one, never reaches the blob store. An RDF body reaches the store's
     ///   own refusal, after `put_in`'s WAC check.
+    ///
+    /// Every refusal before the bytes is [`admit`]'s, in its order.
     fn prepare(
         &self,
         blobs: Option<&BlobStore>,
@@ -826,46 +853,92 @@ impl Target<'_> {
         body: &[u8],
         content_type: &str,
     ) -> Result<Body, LdpError> {
-        let resource = format!("{}{}", self.base, self.path);
-        if !resource.starts_with(self.storage_root) {
-            return Err(LdpError::OutsideStorage);
-        }
-        refuse_rdf_xml(content_type)?;
-        let rdf = syntax::is_parseable_rdf(content_type);
-        if !rdf && rdf_only {
-            return Err(LdpError::NotRdf);
-        }
-        if !rdf {
-            if !check(
-                &self.pod.read_store(),
-                self.base,
-                self.path,
-                self.subject,
-                mode,
-            )? {
-                return Err(LdpError::Denied);
-            }
-            if let Some(refused) = self.reserved(mode)? {
-                return Err(refused);
-            }
-        }
+        admit(
+            self.pod,
+            self.base,
+            self.path,
+            self.subject,
+            self.storage_root,
+            mode,
+            rdf_only,
+            content_type,
+        )?;
         prepare(blobs, body, content_type)
     }
+}
 
-    /// The guard's refusal of this target, if any (stage 4c, H0): a PUT to a
-    /// `Reserved` or `Malformed` position, or a POST (`Append`) into a
-    /// `Collection`, whose member would be a record. A POST into anything
-    /// else is judged by its member's name, in the store.
-    fn reserved(&self, mode: AccessMode) -> Result<Option<LdpError>, LdpError> {
-        let resource = format!("{}{}", self.base, self.path);
-        let posting = matches!(mode, AccessMode::Append);
-        Ok(match self.pod.classify(&resource)? {
-            Class::Reserved => Some(LdpError::Reserved),
-            Class::Collection if posting => Some(LdpError::Reserved),
-            Class::Malformed => Some(LdpError::Malformed(resource)),
-            Class::Open | Class::Collection => None,
-        })
+/// What a body is, once [`admit`] let it through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admitted {
+    Rdf,
+    /// A binary that may be stored, with the type it will be recorded as.
+    Binary {
+        recorded_type: String,
+    },
+}
+
+/// Every refusal [`prepare`] would make before bytes land, in the same
+/// order, without the bytes: outside the root; RDF/XML (ADR 0007); a binary
+/// at an `rdf_only` target; WAC on the committed store; the reserved-space
+/// guard (stage 4c, H0); both allow-lists (ADR 0018). A streamed upload
+/// calls this first, so a caller who may not write leaves nothing on disk
+/// (stage 4d, P1).
+#[allow(clippy::too_many_arguments)]
+pub fn admit(
+    pod: &Pod,
+    base: &str,
+    path: &str,
+    subject: &Subject,
+    storage_root: &str,
+    mode: AccessMode,
+    rdf_only: bool,
+    content_type: &str,
+) -> Result<Admitted, LdpError> {
+    let resource = format!("{base}{path}");
+    if !resource.starts_with(storage_root) {
+        return Err(LdpError::OutsideStorage);
     }
+    refuse_rdf_xml(content_type)?;
+    let rdf = syntax::is_parseable_rdf(content_type);
+    if !rdf && rdf_only {
+        return Err(LdpError::NotRdf);
+    }
+    if rdf {
+        return Ok(Admitted::Rdf);
+    }
+    if !check(&pod.read_store(), base, path, subject, mode)? {
+        return Err(LdpError::Denied);
+    }
+    if let Some(refused) = reserved(pod, &resource, mode)? {
+        return Err(refused);
+    }
+    let media_type = syntax::media_type_of(content_type);
+    if !media::is_storable_type(media_type) {
+        return Err(LdpError::ContentTypeNotAllowed(media_type.to_string()));
+    }
+    Ok(Admitted::Binary {
+        recorded_type: media::recorded_type(content_type),
+    })
+}
+
+/// Whether a `PUT` to `resource` takes RDF only: a container, or an
+/// auxiliary (spec 5d, H4).
+pub fn put_is_rdf_only(resource: &str) -> bool {
+    storage::is_container(resource) || is_auxiliary(resource)
+}
+
+/// The guard's refusal of this target, if any (stage 4c, H0): a PUT to a
+/// `Reserved` or `Malformed` position, or a POST (`Append`) into a
+/// `Collection`, whose member would be a record. A POST into anything
+/// else is judged by its member's name, in the store.
+fn reserved(pod: &Pod, resource: &str, mode: AccessMode) -> Result<Option<LdpError>, LdpError> {
+    let posting = matches!(mode, AccessMode::Append);
+    Ok(match pod.classify(resource)? {
+        Class::Reserved => Some(LdpError::Reserved),
+        Class::Collection if posting => Some(LdpError::Reserved),
+        Class::Malformed => Some(LdpError::Malformed(resource.to_string())),
+        Class::Open | Class::Collection => None,
+    })
 }
 
 /// `PUT` — create or replace a resource.
@@ -897,7 +970,7 @@ pub fn put_if(
     let resource = format!("{base}{path}");
     // H4 (spec 5d): an auxiliary — an `.acl` or a `.meta` — joins containers
     // as an RDF-only target.
-    let rdf_only = storage::is_container(&resource) || is_auxiliary(&resource);
+    let rdf_only = put_is_rdf_only(&resource);
     let target = Target {
         pod,
         base,
@@ -907,20 +980,16 @@ pub fn put_if(
     };
     let attempt = || -> Result<Written, LdpError> {
         let body = target.prepare(blobs, rdf_only, AccessMode::Write, body, content_type)?;
-        let written = in_write(pod, |w| {
-            let parent_is_new = collection_parent_missing(w, &resource, storage_root)?;
-            let written = put_in(w, base, path, subject, &body, storage_root, preconditions)?;
-            finish_a_new_collection(
-                w,
-                &resource,
-                written == Written::Created,
-                parent_is_new,
-                on_new_collection,
-            )?;
-            Ok(written)
-        });
-        release_refused_bytes(pod, &body, &written);
-        written
+        put_prepared_if(
+            pod,
+            base,
+            path,
+            subject,
+            &body,
+            storage_root,
+            preconditions,
+            on_new_collection,
+        )
     };
     // Identical bytes released by a concurrent delete between `prepare` and
     // the write: write them again and retry, once (spec 5a, R12).
@@ -928,6 +997,38 @@ pub fn put_if(
         Err(LdpError::BlobMissing) => attempt(),
         other => other,
     }
+}
+
+/// One attempt of [`put_if`] with a body already in the blob store. On a
+/// refusal the placed bytes are released under the lock if nothing
+/// references them. The caller retries once on `BlobMissing`, after placing
+/// the bytes again (spec 5a, R12; stage 4d, P1).
+#[allow(clippy::too_many_arguments)]
+pub fn put_prepared_if(
+    pod: &Pod,
+    base: &str,
+    path: &str,
+    subject: &Subject,
+    body: &Body,
+    storage_root: &str,
+    preconditions: &Preconditions,
+    on_new_collection: OnNewCollection<'_>,
+) -> Result<Written, LdpError> {
+    let resource = format!("{base}{path}");
+    let written = in_write(pod, |w| {
+        let parent_is_new = collection_parent_missing(w, &resource, storage_root)?;
+        let written = put_in(w, base, path, subject, body, storage_root, preconditions)?;
+        finish_a_new_collection(
+            w,
+            &resource,
+            written == Written::Created,
+            parent_is_new,
+            on_new_collection,
+        )?;
+        Ok(written)
+    });
+    release_refused_bytes(pod, body, &written);
+    written
 }
 
 /// [`put_if`] with no preconditions.
@@ -1332,7 +1433,7 @@ pub(crate) fn in_write<T, E: From<StoreError>>(
 /// ADR 0007: we serve RDF/XML but never parse it, and it must not become an
 /// opaque blob either — storing it defers the parse rather than avoiding it,
 /// and the two live `quick-xml` advisories are reachable either way.
-pub(crate) fn refuse_rdf_xml(content_type: &str) -> Result<(), LdpError> {
+pub fn refuse_rdf_xml(content_type: &str) -> Result<(), LdpError> {
     match syntax::read_format(content_type) {
         Err(e @ SyntaxError::RdfXmlNotAccepted) => Err(LdpError::Syntax(e)),
         _ => Ok(()),
@@ -1426,31 +1527,60 @@ pub fn append_if(
                 format: ReadFormat::Turtle,
             }
         };
-        // A POST always creates its member, and its parent is the container
-        // posted to.
-        let written = in_write(pod, |w| {
-            let parent_is_new = w.meta(&format!("{base}{path}"))?.is_none();
-            let minted = append_in(
-                w,
-                base,
-                path,
-                subject,
-                &body,
-                storage_root,
-                preconditions,
-                slug,
-                requested,
-            )?;
-            finish_a_new_collection(w, &minted.member, true, parent_is_new, on_new_collection)?;
-            Ok(minted)
-        });
-        release_refused_bytes(pod, &body, &written);
-        written
+        append_prepared_if(
+            pod,
+            base,
+            path,
+            subject,
+            &body,
+            storage_root,
+            preconditions,
+            slug,
+            requested,
+            on_new_collection,
+        )
     };
     match attempt() {
         Err(LdpError::BlobMissing) => attempt(),
         other => other,
     }
+}
+
+/// One attempt of [`append_if`] with a body already in the blob store, as
+/// [`put_prepared_if`] is of [`put_if`] (stage 4d, P1).
+#[allow(clippy::too_many_arguments)]
+pub fn append_prepared_if(
+    pod: &Pod,
+    base: &str,
+    path: &str,
+    subject: &Subject,
+    body: &Body,
+    storage_root: &str,
+    preconditions: &Preconditions,
+    slug: Option<&str>,
+    requested: RequestedKind,
+    on_new_collection: OnNewCollection<'_>,
+) -> Result<Minted, LdpError> {
+    // A POST always creates its member, and its parent is the container
+    // posted to.
+    let written = in_write(pod, |w| {
+        let parent_is_new = w.meta(&format!("{base}{path}"))?.is_none();
+        let minted = append_in(
+            w,
+            base,
+            path,
+            subject,
+            body,
+            storage_root,
+            preconditions,
+            slug,
+            requested,
+        )?;
+        finish_a_new_collection(w, &minted.member, true, parent_is_new, on_new_collection)?;
+        Ok(minted)
+    });
+    release_refused_bytes(pod, body, &written);
+    written
 }
 
 /// [`append_if`] with no preconditions.

@@ -83,7 +83,7 @@ fn a_faithful_resource_answers_the_json_it_was_written_from() {
     assert_eq!(out.media_type, "application/json");
     assert_eq!(out.syntax, conditional::JSON);
     assert_eq!(
-        serde_json::from_slice::<Value>(&out.body).unwrap(),
+        serde_json::from_slice::<Value>(&out.body.into_bytes().unwrap()).unwrap(),
         a_note()
     );
     for accept in [

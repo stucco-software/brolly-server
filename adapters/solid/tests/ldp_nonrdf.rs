@@ -190,7 +190,7 @@ fn a_binary_round_trips_with_its_media_type() {
     )
     .unwrap();
 
-    assert_eq!(outcome.body, PNG);
+    assert_eq!(outcome.body.into_bytes().unwrap(), PNG);
     assert_eq!(outcome.media_type, "image/png");
 }
 
@@ -326,7 +326,10 @@ fn replacing_a_binary_replaces_the_bytes() {
         None,
     )
     .unwrap();
-    assert_eq!(outcome.body, b"a completely different image");
+    assert_eq!(
+        outcome.body.into_bytes().unwrap(),
+        b"a completely different image"
+    );
     assert!(
         !pod.blobs.contains(&old),
         "the replaced bytes are released once nothing names them"
@@ -389,7 +392,11 @@ fn deleting_one_of_two_resources_sharing_bytes_keeps_the_other_readable() {
         None,
     )
     .unwrap();
-    assert_eq!(survivor.body, PNG, "the surviving resource lost its bytes");
+    assert_eq!(
+        survivor.body.into_bytes().unwrap(),
+        PNG,
+        "the surviving resource lost its bytes"
+    );
 }
 
 #[test]
@@ -702,4 +709,174 @@ fn a_binary_post_minting_a_malformed_member_leaves_no_bytes_behind() {
     .unwrap_err();
     assert!(matches!(err, LdpError::Malformed(_)), "{err:?}");
     assert!(pod.blobs.orphans(&[]).unwrap().is_empty());
+}
+
+// --- admit and the prepared writers (stage 4d, P1) -------------------------------
+
+fn admit(
+    pod: &Fixture,
+    path: &str,
+    subject: &Subject,
+    rdf_only: bool,
+    content_type: &str,
+) -> Result<ldp::Admitted, LdpError> {
+    ldp::admit(
+        &pod.store,
+        BASE,
+        path,
+        subject,
+        ROOT,
+        brolly_authz::AccessMode::Write,
+        rdf_only,
+        content_type,
+    )
+}
+
+#[test]
+fn admit_refuses_in_prepares_order() {
+    let pod = pod();
+    // Outside the root.
+    let err = admit(&pod, "/elsewhere/x.png", &alice(), false, "image/png").unwrap_err();
+    assert!(matches!(err, LdpError::OutsideStorage), "{err:?}");
+    // RDF/XML, before anything else about the target.
+    let err = admit(
+        &pod,
+        "/~/x.rdf",
+        &a_stranger(),
+        false,
+        "application/rdf+xml",
+    )
+    .unwrap_err();
+    assert!(matches!(err, LdpError::Syntax(_)), "{err:?}");
+    // A binary at an RDF-only target (a container).
+    let err = admit(&pod, "/~/c/", &alice(), true, "image/png").unwrap_err();
+    assert!(matches!(err, LdpError::NotRdf), "{err:?}");
+    // WAC, for a stranger.
+    let err = admit(&pod, "/~/x.png", &a_stranger(), false, "image/png").unwrap_err();
+    assert!(matches!(err, LdpError::Denied), "{err:?}");
+    // The reserved-space guard.
+    let guarded = guarded_pod();
+    let err = admit(&guarded, "/~/ns/c1/x", &alice(), false, "image/png").unwrap_err();
+    assert!(matches!(err, LdpError::Reserved), "{err:?}");
+    // The allow-lists.
+    let err = admit(
+        &pod,
+        "/~/x.exe",
+        &alice(),
+        false,
+        "application/x-msdownload",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, LdpError::ContentTypeNotAllowed(t) if t == "application/x-msdownload"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn admit_lets_a_storable_binary_through_with_its_recorded_type() {
+    let pod = pod();
+    assert_eq!(
+        admit(
+            &pod,
+            "/~/notes.txt",
+            &alice(),
+            false,
+            "text/plain; charset=utf-8; foo=bar"
+        )
+        .unwrap(),
+        ldp::Admitted::Binary {
+            recorded_type: "text/plain; charset=utf-8".into()
+        }
+    );
+    assert_eq!(
+        admit(&pod, "/~/doc.ttl", &a_stranger(), false, "text/turtle").unwrap(),
+        ldp::Admitted::Rdf
+    );
+}
+
+fn ready_binary(pod: &Fixture, bytes: &[u8]) -> ldp::Body {
+    let digest = pod.blobs.put(bytes).unwrap();
+    ldp::Body::Binary(brolly_store::resources::BlobMeta {
+        digest,
+        media_type: "image/png".into(),
+        byte_size: bytes.len() as u64,
+    })
+}
+
+#[test]
+fn put_prepared_if_writes_a_ready_binary() {
+    let pod = pod();
+    let body = ready_binary(&pod, PNG);
+    let written = ldp::put_prepared_if(
+        &pod.store,
+        BASE,
+        "/~/ready.png",
+        &alice(),
+        &body,
+        ROOT,
+        &brolly_solid::conditional::Preconditions::NONE,
+        &ldp::nothing_more,
+    )
+    .unwrap();
+    assert_eq!(written, ldp::Written::Created);
+    let out = ldp::read(
+        &pod.store,
+        Some(&pod.blobs),
+        BASE,
+        "/~/ready.png",
+        &alice(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(out.body.into_bytes().unwrap(), PNG);
+}
+
+#[test]
+fn a_refused_prepared_write_releases_its_unreferenced_bytes() {
+    let pod = pod();
+    let body = ready_binary(&pod, b"bytes nobody will keep");
+    let ldp::Body::Binary(blob) = &body else {
+        unreachable!()
+    };
+    let digest = blob.digest.clone();
+    let err = ldp::put_prepared_if(
+        &pod.store,
+        BASE,
+        "/~/conditional.png",
+        &alice(),
+        &body,
+        ROOT,
+        &brolly_solid::conditional::Preconditions::from_fields(Some("\"nope.bin\""), None),
+        &ldp::nothing_more,
+    )
+    .unwrap_err();
+    assert!(matches!(err, LdpError::PreconditionFailed), "{err:?}");
+    assert!(!pod.blobs.contains(&digest));
+}
+
+#[test]
+fn a_binary_read_is_an_open_file_of_the_recorded_length() {
+    let pod = pod();
+    ldp::put(
+        &pod.store,
+        Some(&pod.blobs),
+        BASE,
+        "/~/open.png",
+        &alice(),
+        PNG,
+        "image/png",
+        ROOT,
+    )
+    .unwrap();
+    let out = ldp::read(
+        &pod.store,
+        Some(&pod.blobs),
+        BASE,
+        "/~/open.png",
+        &alice(),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(out.body, ldp::Payload::File { len, .. } if len == PNG.len() as u64));
 }

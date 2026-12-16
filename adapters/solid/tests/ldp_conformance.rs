@@ -143,7 +143,7 @@ fn put_then_get_round_trips() {
     .unwrap();
 
     let out = ldp::read(&store, None, BASE, "/~/note", &alice(), Some("text/turtle")).unwrap();
-    let body = String::from_utf8(out.body).unwrap();
+    let body = String::from_utf8(out.body.into_bytes().unwrap()).unwrap();
     assert!(body.contains("First note"), "got: {body}");
     assert_eq!(out.media_type, "text/turtle");
     assert!(out.description.holds(AccessMode::Write));
@@ -232,7 +232,7 @@ fn content_negotiation_serves_what_was_asked_for() {
     ] {
         let out = ldp::read(&store, None, BASE, "/~/note", &alice(), Some(accept)).unwrap();
         assert_eq!(out.media_type, expected);
-        assert!(!out.body.is_empty());
+        assert!(!out.body.into_bytes().unwrap().is_empty());
     }
 }
 
@@ -633,7 +633,7 @@ fn a_post_to_a_document_is_not_a_post_target() {
     assert!(matches!(err, LdpError::NotAPostTarget), "got {err:?}");
     // And nothing was appended.
     let after = ldp::read(&store, None, BASE, "/~/note", &alice(), None).unwrap();
-    let body = String::from_utf8(after.body).unwrap();
+    let body = String::from_utf8(after.body.into_bytes().unwrap()).unwrap();
     assert_eq!(
         body.matches("First note").count(),
         1,
@@ -901,7 +901,7 @@ fn public_read_works_for_anonymous_callers() {
     );
 
     let out = ldp::read(&store, None, BASE, "/~/public", &anonymous(), None).unwrap();
-    assert!(!out.body.is_empty());
+    assert!(!out.body.into_bytes().unwrap().is_empty());
     assert_eq!(
         out.description.granted,
         vec![AccessMode::Read],
@@ -913,7 +913,7 @@ fn public_read_works_for_anonymous_callers() {
 fn the_storage_root_is_typed_as_a_pod_root() {
     let (_m, _d, store) = pod();
     let out = ldp::read(&store, None, BASE, "/~/", &alice(), Some("text/turtle")).unwrap();
-    let body = String::from_utf8(out.body).unwrap();
+    let body = String::from_utf8(out.body.into_bytes().unwrap()).unwrap();
 
     assert!(out.description.is_container());
     assert!(body.contains("pim/space#Storage"), "got: {body}");
@@ -949,7 +949,7 @@ fn ntriples(store: &Pod, path: &str) -> String {
         Some("application/n-triples"),
     )
     .unwrap();
-    String::from_utf8(out.body).unwrap()
+    String::from_utf8(out.body.into_bytes().unwrap()).unwrap()
 }
 
 #[test]
@@ -1034,7 +1034,7 @@ fn a_container_put_echoing_its_listing_succeeds() {
     put_turtle(&store, "/~/c/m", NOTE).unwrap();
     let got = ldp::read(&store, None, BASE, "/~/c/", &alice(), Some("text/turtle")).unwrap();
 
-    put_turtle(&store, "/~/c/", &got.body).unwrap();
+    put_turtle(&store, "/~/c/", &got.body.into_bytes().unwrap()).unwrap();
 
     assert_eq!(
         members(&store, &format!("{ROOT}c/")),
@@ -1286,7 +1286,7 @@ fn an_rdf_put_over_a_binary_is_a_kind_change() {
         None,
     )
     .unwrap();
-    assert_eq!(served.body, PNG);
+    assert_eq!(served.body.into_bytes().unwrap(), PNG);
     assert_eq!(served.media_type, "image/png");
 }
 
@@ -1736,7 +1736,7 @@ fn a_meta_is_authorized_by_the_subjects_rule() {
         Some("text/turtle"),
     )
     .unwrap();
-    let body = String::from_utf8(out.body).unwrap();
+    let body = String::from_utf8(out.body.into_bytes().unwrap()).unwrap();
     assert!(body.contains("windswept"), "got: {body}");
     // A caller with none of the subject's modes cannot even tell it is there.
     assert!(matches!(

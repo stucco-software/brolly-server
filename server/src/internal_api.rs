@@ -882,7 +882,13 @@ async fn get_file(
         &target.subject,
         accept,
     ) {
-        Ok(outcome) => ([(header::CONTENT_TYPE, outcome.media_type)], outcome.body).into_response(),
+        Ok(outcome) => match outcome.body.into_bytes() {
+            Ok(body) => ([(header::CONTENT_TYPE, outcome.media_type)], body).into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "service file read failed");
+                server_error()
+            }
+        },
         Err(brolly_solid::ldp::LdpError::NotFound) => not_found(),
         Err(e) => {
             tracing::error!(error = %e, "service file read failed");

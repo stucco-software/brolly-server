@@ -1551,7 +1551,14 @@ pub async fn get(
 
     // Taken rather than cloned: `read_headers` borrows the outcome, and a pod
     // read can be megabytes.
-    let body = std::mem::take(&mut outcome.body);
+    let body =
+        match std::mem::replace(&mut outcome.body, ldp::Payload::Bytes(Vec::new())).into_bytes() {
+            Ok(body) => body,
+            Err(e) => {
+                tracing::error!(error = %e, resource = %resource, "a binary could not be read");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
     let mut response = (
         StatusCode::OK,
         [(header::CONTENT_TYPE, outcome.media_type.clone())],
