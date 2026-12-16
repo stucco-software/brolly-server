@@ -2075,6 +2075,11 @@ async fn commit_write(
             Err(e) => return Err(e.into_response()),
         };
         let _ = tell.send(landed.clone());
+        // Media (stage 4d, P7): the index follows the head, right after it
+        // moved, in its own transaction.
+        if state.media_sync {
+            crate::media::index_landed(&state, &user, &landed.applied, &landed.prev_rev).await;
+        }
         let in_order = announce(&state, &user, &landed).await;
         let copied = ingest_written(&state, &user, &landed, false).await;
         // The old path announces before its pod copy, so its row comes off
@@ -2285,6 +2290,10 @@ pub(crate) async fn commit_built(
                 Err(e) => return Err(e.into_built()),
             };
         let _ = tell.send(seen);
+        // Media (stage 4d, P7): as commit_write's index step.
+        if state.media_sync {
+            crate::media::index_landed(&state, &user, &landed.applied, &landed.prev_rev).await;
+        }
         let in_order = announce(&state, &user, &landed).await;
         let copied = ingest_written(&state, &user, &landed, true).await;
         // As commit_write clears its row.

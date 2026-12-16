@@ -284,6 +284,13 @@ async fn a_member(h: &Harness, username: &str) -> (uuid::Uuid, String) {
     brolly_atproto::relocate::record_relocated(&h.db.pool, user.id)
         .await
         .unwrap();
+    // With media on, the index starts exact at genesis, as the cutover
+    // backfill or the pass's index step would leave it (P7, P10).
+    if h.state.media_sync {
+        brolly_server::media::rebuild_index(&h.db.pool, &h.stores, user.id)
+            .await
+            .unwrap();
+    }
 
     let session = db::create_session(&h.db.pool, user.id, time::Duration::hours(1), None)
         .await
@@ -1785,4 +1792,274 @@ async fn list_blobs_paginates_and_filters_since() {
     let listed: Vec<String> = serde_json::from_value(since["cids"].clone()).unwrap();
     assert!(!listed.contains(&cids[0]), "{listed:?}");
     assert_eq!(listed.len(), 2);
+}
+
+// --- the index kept exact (Task 4.3) -------------------------------------------
+
+/// The stamp and the head's rev.
+async fn stamp_and_head(h: &Harness, user: uuid::Uuid) -> (Option<String>, String) {
+    let stamp = brolly_atproto::blob_index::stamp(&h.db.pool, user)
+        .await
+        .unwrap();
+    let mirror = brolly_atproto::state::load(&h.db.pool, user)
+        .await
+        .unwrap()
+        .unwrap();
+    let pod_head = h
+        .stores
+        .pod(user)
+        .unwrap()
+        .read(|r| brolly_atproto::head::read(r))
+        .unwrap();
+    let current = brolly_atproto::head::current(pod_head.as_ref(), &mirror);
+    (stamp, current.rev.as_str().to_string())
+}
+
+/// The index as writes left it equals a rebuild's, and is stamped at the head.
+async fn index_matches_a_rebuild(h: &Harness, user: uuid::Uuid) {
+    let before = index_rows(h, user).await;
+    let (stamp, head) = stamp_and_head(h, user).await;
+    assert_eq!(stamp.as_deref(), Some(head.as_str()), "stamped at the head");
+    brolly_server::media::rebuild_index(&h.db.pool, &h.stores, user)
+        .await
+        .unwrap();
+    assert_eq!(index_rows(h, user).await, before, "writes kept it exact");
+}
+
+/// `path` in alice's pod as a PNG anyone may read; its IRI.
+async fn public_png(h: &Harness, cookie: &str, path: &str, bytes: Vec<u8>) -> String {
+    let put = pod(h, "PUT", path, Some(cookie), Some(("image/png", bytes))).await;
+    assert!(put.status.is_success(), "{}: {}", put.status, put.text());
+    let iri = format!("https://alice.{BASE}{path}");
+    let acl = format!(
+        "@prefix acl: <http://www.w3.org/ns/auth/acl#> .
+<#owner> a acl:Authorization ; acl:agent <https://alice.{BASE}/profile#me> ;
+    acl:accessTo <{iri}> ; acl:mode acl:Read, acl:Write, acl:Control .
+<#public> a acl:Authorization ; acl:agentClass <http://xmlns.com/foaf/0.1/Agent> ;
+    acl:accessTo <{iri}> ; acl:mode acl:Read ."
+    );
+    let put = pod(
+        h,
+        "PUT",
+        &format!("{path}.acl"),
+        Some(cookie),
+        Some(("text/turtle", acl.into_bytes())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}: {}", put.status, put.text());
+    iri
+}
+
+/// Point the WebID's `predicate` at `target`, replacing what was there.
+fn set_profile_iri(h: &Harness, user: uuid::Uuid, predicate: &str, target: Option<&str>) {
+    use oxigraph::model::{
+        GraphName, GraphNameRef, NamedNode, NamedNodeRef, NamedOrBlankNodeRef, Quad,
+    };
+    let webid = brolly_identity::webid::webid("alice", BASE);
+    let document = brolly_identity::webid::profile_document("alice", BASE);
+    h.stores
+        .pod(user)
+        .unwrap()
+        .write(|w| {
+            let old: Vec<Quad> = w
+                .quads_for_pattern(
+                    Some(NamedOrBlankNodeRef::NamedNode(NamedNodeRef::new_unchecked(
+                        &webid,
+                    ))),
+                    Some(NamedNodeRef::new_unchecked(predicate)),
+                    None,
+                    Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
+                        &document,
+                    ))),
+                )
+                .collect::<Result<_, _>>()
+                .unwrap();
+            w.remove_quads(&old)?;
+            if let Some(target) = target {
+                w.insert(&[Quad::new(
+                    NamedNode::new_unchecked(&webid),
+                    NamedNode::new_unchecked(predicate),
+                    NamedNode::new_unchecked(target),
+                    GraphName::NamedNode(NamedNode::new_unchecked(&document)),
+                )])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+async fn user_of(h: &Harness, user: uuid::Uuid) -> db::User {
+    db::find_by_id(&h.db.pool, user).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn the_index_equals_a_rebuild_after_each_write_kind() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (a, _) = uploaded(&h, user, &cookie, png_of(1)).await;
+    let (b, _) = uploaded(&h, user, &cookie, png_of(2)).await;
+
+    // A create with an image.
+    post(&h, &cookie, "3kaaaaaaaaaaa", std::slice::from_ref(&a)).await;
+    index_matches_a_rebuild(&h, user).await;
+
+    // An update that drops it.
+    let put = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.putRecord",
+        json!({
+            "repo": format!("alice.{BASE}"),
+            "collection": "app.bsky.feed.post",
+            "rkey": "3kaaaaaaaaaaa",
+            "record": {"$type": "app.bsky.feed.post", "text": "no picture", "createdAt": "2026-12-16T00:00:00.000Z"},
+        }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    index_matches_a_rebuild(&h, user).await;
+
+    // A delete.
+    post(&h, &cookie, "3kbbbbbbbbbbb", std::slice::from_ref(&b)).await;
+    let deleted = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"repo": format!("alice.{BASE}"), "collection": "app.bsky.feed.post", "rkey": "3kbbbbbbbbbbb"}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    index_matches_a_rebuild(&h, user).await;
+
+    // applyWrites mixing all three.
+    post(&h, &cookie, "3kccccccccccc", std::slice::from_ref(&a)).await;
+    let applied = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.applyWrites",
+        json!({
+            "repo": format!("alice.{BASE}"),
+            "writes": [
+                {"$type": "com.atproto.repo.applyWrites#create", "collection": "app.bsky.feed.post", "rkey": "3kddddddddddd", "value": post_with(std::slice::from_ref(&b))},
+                {"$type": "com.atproto.repo.applyWrites#update", "collection": "app.bsky.feed.post", "rkey": "3kccccccccccc", "value": post_with(std::slice::from_ref(&b))},
+                {"$type": "com.atproto.repo.applyWrites#delete", "collection": "app.bsky.feed.post", "rkey": "3kaaaaaaaaaaa"},
+            ],
+        }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(applied.status, StatusCode::OK, "{}", applied.text());
+    index_matches_a_rebuild(&h, user).await;
+
+    // One profile's projected write, with a public PNG depiction.
+    let avatar = public_png(&h, &cookie, "/~/me.png", png_of(3)).await;
+    set_profile_iri(
+        &h,
+        user,
+        brolly_domain::vocab::FOAF_DEPICTION,
+        Some(&avatar),
+    );
+    brolly_server::profile_sync::publish(&h.state, &user_of(&h, user).await)
+        .await
+        .unwrap();
+    index_matches_a_rebuild(&h, user).await;
+}
+
+#[tokio::test]
+async fn a_dereferenced_upload_is_queued_due_now() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (blob, _) = uploaded(&h, user, &cookie, png()).await;
+    post(&h, &cookie, "3kaaaaaaaaaaa", std::slice::from_ref(&blob)).await;
+    let deleted = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"repo": format!("alice.{BASE}"), "collection": "app.bsky.feed.post", "rkey": "3kaaaaaaaaaaa"}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    let (due_at, legacy) = queued(&h, user, &digest_of(&png())).await;
+    assert!(due_at <= time::OffsetDateTime::now_utc(), "{due_at}");
+    assert!(!legacy);
+}
+
+#[tokio::test]
+async fn a_dirty_row_cleared_over_a_stale_stamp_leaves_it_untrusted() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    // The state an earlier lost step 8 leaves: the stamp behind the head.
+    sqlx::query("UPDATE atproto_record_blob_heads SET rev = '2222222222222' WHERE user_id = $1")
+        .bind(user)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let (blob, _) = uploaded(&h, user, &cookie, png()).await;
+    post(&h, &cookie, "3kaaaaaaaaaaa", &[blob]).await;
+    let (stamp, _) = stamp_and_head(&h, user).await;
+    assert_eq!(
+        stamp.as_deref(),
+        Some("2222222222222"),
+        "apply_in was Behind"
+    );
+    assert!(
+        !brolly_server::media::index_exact(&h.db.pool, &h.stores, user)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_old_path_index_that_cannot_advance_leaves_the_stamp_behind_and_the_write_200() {
+    let h = harness_with(false, true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    sqlx::query("DELETE FROM atproto_record_blob_heads WHERE user_id = $1")
+        .bind(user)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let (blob, _) = uploaded(&h, user, &cookie, png()).await;
+    post(&h, &cookie, "3kaaaaaaaaaaa", &[blob]).await;
+    assert_eq!(stamp_and_head(&h, user).await.0, None);
+    assert!(
+        !brolly_server::media::index_exact(&h.db.pool, &h.stores, user)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn admin_blob_index_rebuilds_a_member() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (blob, _) = uploaded(&h, user, &cookie, png()).await;
+    post(&h, &cookie, "3kaaaaaaaaaaa", std::slice::from_ref(&blob)).await;
+    sqlx::query("DELETE FROM atproto_record_blobs WHERE user_id = $1")
+        .bind(user)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM atproto_record_blob_heads WHERE user_id = $1")
+        .bind(user)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let rebuilt = brolly_server::media::rebuild_index(&h.db.pool, &h.stores, user)
+        .await
+        .unwrap();
+    assert_eq!(
+        rebuilt,
+        brolly_server::media::Rebuilt::Rebuilt {
+            rows: 1,
+            dereferenced: 0
+        }
+    );
+    assert_eq!(
+        index_rows(&h, user).await,
+        vec![(
+            "app.bsky.feed.post/3kaaaaaaaaaaa".to_string(),
+            cid_in(&blob)
+        )]
+    );
+    let (stamp, head) = stamp_and_head(&h, user).await;
+    assert_eq!(stamp, Some(head));
 }

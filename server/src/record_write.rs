@@ -1072,7 +1072,9 @@ async fn announce(state: &AppState, user: &User, base_rev: &Tid, written: &Writt
             })
             .collect(),
     };
-    match announced(state, user, base_rev, &commit).await {
+    // Media (stage 4d, P7): the index follows in step 8's own transaction.
+    let index = state.media_sync.then_some(&written.applied);
+    match announced(state, user, base_rev, &commit, index).await {
         // `send` fails only when nobody is listening, which is normal.
         Ok(announced) => {
             let _ = state.commits.send(announced.into_event());
@@ -1109,8 +1111,26 @@ async fn announced(
     user: &User,
     base_rev: &Tid,
     commit: &NewCommit<'_>,
+    index: Option<&Applied>,
 ) -> Result<Announced, books::Error> {
     let mut tx = state.pool.begin().await?;
+    // The index advances only from this write's base: a stamp an earlier
+    // lost step 8 left behind stays behind (P7). A failure here fails step 8
+    // as a whole, so the member stays dirty and the stamp behind.
+    if let Some(applied) = index
+        && let brolly_atproto::blob_index::Indexed::Advanced { dereferenced } =
+            brolly_atproto::blob_index::apply_in(&mut tx, user.id, base_rev.as_str(), applied)
+                .await?
+    {
+        crate::media::queue_in(
+            &mut tx,
+            user.id,
+            &dereferenced,
+            time::OffsetDateTime::now_utc(),
+            false,
+        )
+        .await?;
+    }
     books::clear_dirty_in(&mut tx, user.id).await?;
     let announced = books::announce_in(&mut tx, user.id, base_rev, commit).await?;
     tx.commit().await?;

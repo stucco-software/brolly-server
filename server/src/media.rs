@@ -295,3 +295,118 @@ pub async fn verify_writes(
     })
     .map_err(|e| RepoError::Repo(e.to_string()))?
 }
+
+// --- the index kept exact (P7) -------------------------------------------------------
+
+/// The member's current head (`head::current`), or `None` with no repo.
+async fn current_head(
+    pool: &PgPool,
+    stores: &brolly_store::StoreManager,
+    user: Uuid,
+) -> Result<Option<brolly_atproto::head::Current>, String> {
+    let Some(mirror) = brolly_atproto::state::load(pool, user)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let pod_head = stores
+        .pod(user)
+        .and_then(|pod| pod.read(|r| brolly_atproto::head::read(r)))
+        .map_err(|e| e.to_string())?;
+    Ok(Some(brolly_atproto::head::current(
+        pod_head.as_ref(),
+        &mirror,
+    )))
+}
+
+/// Whether the member's index is exact (P7): its stamp is the rev of
+/// `head::current`. A member with no repo is exact by definition. Read under
+/// the member lock by every caller that trusts the answer.
+pub async fn index_exact(
+    pool: &PgPool,
+    stores: &brolly_store::StoreManager,
+    user: Uuid,
+) -> Result<bool, String> {
+    let Some(current) = current_head(pool, stores, user).await? else {
+        return Ok(true);
+    };
+    let stamp = brolly_atproto::blob_index::stamp(pool, user)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(stamp.as_deref() == Some(current.rev.as_str()))
+}
+
+/// What [`rebuild_index`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rebuilt {
+    NoRepo,
+    Rebuilt { rows: usize, dereferenced: usize },
+}
+
+/// Rebuild the member's index at `head::current`, queueing what it dropped
+/// (due now) in the same transaction. Caller holds the member lock (or is
+/// `brolly-admin`, with the server stopped) and has checked they aren't dirty.
+pub async fn rebuild_index(
+    pool: &PgPool,
+    stores: &brolly_store::StoreManager,
+    user: Uuid,
+) -> Result<Rebuilt, String> {
+    let Some(current) = current_head(pool, stores, user).await? else {
+        return Ok(Rebuilt::NoRepo);
+    };
+    let root: atrium_repo::Cid = current
+        .root
+        .parse()
+        .map_err(|e| format!("the head is not a CID: {e}"))?;
+    let mut blocks = brolly_atproto::blocks::PodBlocks::new(
+        stores.repo_blocks(user).map_err(|e| e.to_string())?,
+    );
+    let rows = brolly_atproto::blob_index::walk(&mut blocks, root)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let dropped =
+        brolly_atproto::blob_index::replace_in(&mut tx, user, current.rev.as_str(), &rows)
+            .await
+            .map_err(|e| e.to_string())?;
+    queue_in(&mut tx, user, &dropped, OffsetDateTime::now_utc(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(Rebuilt::Rebuilt {
+        rows: rows.len(),
+        dereferenced: dropped.len(),
+    })
+}
+
+/// The old path's index step (P7): its own transaction, right after the
+/// head moved. A failure is logged and leaves the stamp behind.
+pub async fn index_landed(
+    state: &crate::AppState,
+    user: &brolly_identity::db::User,
+    applied: &brolly_atproto::repo::Applied,
+    base_rev: &brolly_atproto::tid::Tid,
+) {
+    use brolly_atproto::blob_index::{self, Indexed};
+    let result = async {
+        let mut tx = state.pool.begin().await?;
+        if let Indexed::Advanced { dereferenced } =
+            blob_index::apply_in(&mut tx, user.id, base_rev.as_str(), applied).await?
+        {
+            queue_in(
+                &mut tx,
+                user.id,
+                &dereferenced,
+                OffsetDateTime::now_utc(),
+                false,
+            )
+            .await?;
+        }
+        tx.commit().await
+    }
+    .await;
+    if let Err(e) = result {
+        tracing::warn!(error = %e, user = %user.id, "the blob index did not follow a write; it stays behind for the pass to rebuild");
+    }
+}

@@ -23,6 +23,7 @@ USAGE:
     brolly-admin blob-sweep [--apply]
     brolly-admin atproto resync <username>|--all
     brolly-admin atproto relocate <username>|--all --force
+    brolly-admin atproto blob-index <username>|--all
     brolly-admin whoami <username>
     brolly-admin quota <username> [<size>|default]
     brolly-admin agent-account <handle> [--email <address>]
@@ -74,6 +75,13 @@ COMMANDS:
                  it exits non-zero if any failed. A pod with no storage
                  root (or another's) is skipped with a warning. It is the repair after
                  a rollback (docs/deploying.md, Rollout 3).
+    atproto blob-index
+                 Rebuild a member's record-to-blob index (stage 4d, P7) at
+                 their current head, stamping it exact, and queue any blob
+                 it no longer names for the media cleanup. --all does
+                 every active member. A dirty member is refused: the
+                 server's recovery pass repairs them first. Runs with the
+                 server STOPPED.
     whoami       Print what a member's identity resolves to.
     quota        Print a member's quota, or set it: a size like 5G, 512M
                  or 1.5G (binary units; plain digits are bytes), or the
@@ -596,9 +604,13 @@ fn print_report(username: &str, report: &brolly_atproto::resync::Report) {
 /// --force`.
 async fn atproto(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> ExitCode {
     const USAGE: &str = "usage: brolly-admin atproto resync <username>|--all\n       \
-                         brolly-admin atproto relocate <username>|--all --force";
+                         brolly-admin atproto relocate <username>|--all --force\n       \
+                         brolly-admin atproto blob-index <username>|--all";
     if args.get(1).map(String::as_str) == Some("relocate") {
         return relocate_again(pool, base_domain, args).await;
+    }
+    if args.get(1).map(String::as_str) == Some("blob-index") {
+        return blob_index(pool, args).await;
     }
     let (Some("resync"), Some(target)) = (args.get(1).map(String::as_str), args.get(2)) else {
         eprintln!("{USAGE}");
@@ -676,6 +688,97 @@ async fn atproto(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> Exi
                         "{username}: the pod head was kept; fix the failures above and resync again"
                     );
                 }
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        eprintln!("{failed} failure(s)");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// The members a `<username>|--all` argument names: `--all` is every
+/// active member.
+async fn targets(pool: &sqlx::PgPool, target: &str) -> Result<(bool, Vec<String>), ExitCode> {
+    if target != "--all" {
+        return Ok((false, vec![target.to_string()]));
+    }
+    match brolly_identity::db::list_users(pool).await {
+        Ok(rows) => Ok((
+            true,
+            rows.into_iter()
+                .filter(|row| row.status == "active")
+                .map(|row| row.username)
+                .collect(),
+        )),
+        Err(e) => {
+            eprintln!("could not list members: {e}");
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// The stores, opened as the server opens them; refused while it runs.
+fn admin_stores() -> Result<brolly_store::StoreManager, ExitCode> {
+    let data_dir = std::env::var("BROLLY_DATA_DIR").unwrap_or_else(|_| "data".to_string());
+    brolly_server::open_stores(&data_dir, 4, 60).map_err(|e| {
+        eprintln!("could not open the stores under {data_dir}: {e}");
+        eprintln!("is the server running? it holds the stores' locks; stop it first");
+        ExitCode::FAILURE
+    })
+}
+
+/// `atproto blob-index <username>|--all` (stage 4d, P7): rebuild each
+/// member's record-to-blob index at their current head. No member lock:
+/// the server is stopped, as for `resync`.
+async fn blob_index(pool: &sqlx::PgPool, args: &[String]) -> ExitCode {
+    let Some(target) = args.get(2) else {
+        eprintln!("usage: brolly-admin atproto blob-index <username>|--all");
+        return ExitCode::FAILURE;
+    };
+    let (all, usernames) = match targets(pool, target).await {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    let stores = match admin_stores() {
+        Ok(stores) => stores,
+        Err(code) => return code,
+    };
+    let mut failed = 0usize;
+    for username in usernames {
+        let Ok(user) = member(pool, &username).await else {
+            failed += 1;
+            continue;
+        };
+        if all && !stores.pod_exists(user.id) {
+            continue;
+        }
+        match brolly_atproto::books::is_dirty(pool, user.id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                eprintln!(
+                    "{username}: dirty; start the server so its recovery pass repairs them first"
+                );
+                failed += 1;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("{username}: the dirty row did not read: {e}");
+                failed += 1;
+                continue;
+            }
+        }
+        match brolly_server::media::rebuild_index(pool, &stores, user.id).await {
+            Ok(brolly_server::media::Rebuilt::NoRepo) => {
+                println!("{username}: no repo; nothing to index");
+            }
+            Ok(brolly_server::media::Rebuilt::Rebuilt { rows, dereferenced }) => {
+                println!("indexed {username}: {rows} rows, {dereferenced} dereferenced");
+            }
+            Err(e) => {
+                eprintln!("{username}: {e}");
                 failed += 1;
             }
         }
