@@ -1129,3 +1129,167 @@ async fn each_bad_service_token_is_401_with_its_name() {
         assert_eq!(reply.json()["error"], name, "{}", reply.text());
     }
 }
+
+// --- getBlob and listBlobs (Task 3.3, P6) --------------------------------------
+
+/// `unknown_method`'s 501 for `nsid`, exactly.
+fn not_implemented(reply: &Reply, nsid: &str) {
+    assert_eq!(
+        reply.status,
+        StatusCode::NOT_IMPLEMENTED,
+        "{}",
+        reply.text()
+    );
+    assert_eq!(
+        reply.json(),
+        json!({
+            "error": "MethodNotImplemented",
+            "message": format!("{nsid} is not implemented by this server"),
+        })
+    );
+}
+
+async fn call(h: &Harness, method: &str, uri: &str) -> Reply {
+    send(
+        h,
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, BASE)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn get_blob_and_list_blobs_are_501_with_media_off() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    a_member(&h, "alice").await;
+    let cid = brolly_atproto::blob::cid_of(&digest_of(&png())).unwrap();
+    for uri in [
+        format!("/xrpc/com.atproto.sync.getBlob?did=alice.{BASE}&cid={cid}"),
+        "/xrpc/com.atproto.sync.getBlob".to_string(),
+        "/xrpc/com.atproto.sync.getBlob?cid=nonsense".to_string(),
+    ] {
+        not_implemented(&get(&h, &uri).await, "com.atproto.sync.getBlob");
+    }
+    for uri in [
+        format!("/xrpc/com.atproto.sync.listBlobs?did=alice.{BASE}"),
+        "/xrpc/com.atproto.sync.listBlobs".to_string(),
+        "/xrpc/com.atproto.sync.listBlobs?limit=0".to_string(),
+    ] {
+        not_implemented(&get(&h, &uri).await, "com.atproto.sync.listBlobs");
+    }
+}
+
+#[tokio::test]
+async fn the_blob_routes_answer_every_other_method_as_the_wildcard_did() {
+    for media in [false, true] {
+        let h = harness_with(brolly_test_support::one_write_path(), true, media).await;
+        for (method, nsid) in [
+            ("GET", "com.atproto.repo.uploadBlob"),
+            ("PUT", "com.atproto.repo.uploadBlob"),
+            ("POST", "com.atproto.sync.getBlob"),
+            ("PUT", "com.atproto.sync.getBlob"),
+            ("POST", "com.atproto.sync.listBlobs"),
+            ("PUT", "com.atproto.sync.listBlobs"),
+        ] {
+            let reply = call(&h, method, &format!("/xrpc/{nsid}")).await;
+            not_implemented(&reply, nsid);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreferenced_upload_is_blob_not_found() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let uploaded = upload(&h, png(), "image/png", None, Some(&cookie)).await;
+    assert_eq!(uploaded.status, StatusCode::OK, "{}", uploaded.text());
+    let cid = uploaded.json()["blob"]["ref"]["$link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let reply = get(
+        &h,
+        &format!("/xrpc/com.atproto.sync.getBlob?did=alice.{BASE}&cid={cid}"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(
+        reply.json(),
+        json!({"error": "BlobNotFound", "message": "Blob not found"})
+    );
+}
+
+#[tokio::test]
+async fn get_blob_of_an_unknown_or_inactive_repo_answers_as_get_repo() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    a_member(&h, "alice").await;
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE username = 'alice'")
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let cid = brolly_atproto::blob::cid_of(&digest_of(&png())).unwrap();
+    for did in [format!("alice.{BASE}"), format!("nobody.{BASE}")] {
+        let repo = get(&h, &format!("/xrpc/com.atproto.sync.getRepo?did={did}")).await;
+        assert_eq!(repo.status, StatusCode::NOT_FOUND, "{}", repo.text());
+        let blob = get(
+            &h,
+            &format!("/xrpc/com.atproto.sync.getBlob?did={did}&cid={cid}"),
+        )
+        .await;
+        assert_eq!(blob.status, repo.status, "{did}: {}", blob.text());
+        assert_eq!(blob.json(), repo.json(), "{did}");
+        let list = get(&h, &format!("/xrpc/com.atproto.sync.listBlobs?did={did}")).await;
+        assert_eq!(list.status, repo.status, "{did}: {}", list.text());
+        assert_eq!(list.json(), repo.json(), "{did}");
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_cid_is_invalid_request() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    a_member(&h, "alice").await;
+    // Not a CID; a dag-cbor CID (a record's, not a blob's); and no cid.
+    let record_cid = "bafyreie5737gdxlw5i64vzichcalba3z2v5n6icifvx5xytvske7mr3hpm";
+    for query in [
+        format!("did=alice.{BASE}&cid=nonsense"),
+        format!("did=alice.{BASE}&cid={record_cid}"),
+        format!("did=alice.{BASE}"),
+    ] {
+        let reply = get(&h, &format!("/xrpc/com.atproto.sync.getBlob?{query}")).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {}",
+            reply.text()
+        );
+        assert_eq!(reply.json()["error"], "InvalidRequest", "{query}");
+    }
+}
+
+#[tokio::test]
+async fn list_blobs_validates_limit_and_since() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    a_member(&h, "alice").await;
+    let base = format!("/xrpc/com.atproto.sync.listBlobs?did=alice.{BASE}");
+    for query in ["&limit=0", "&limit=1001", "&limit=many", "&since=yesterday"] {
+        let reply = get(&h, &format!("{base}{query}")).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {}",
+            reply.text()
+        );
+        assert_eq!(reply.json()["error"], "InvalidRequest", "{query}");
+    }
+    for query in ["", "&limit=1", "&limit=1000", "&since=3kaaaaaaaaaaa"] {
+        let reply = get(&h, &format!("{base}{query}")).await;
+        assert_eq!(reply.status, StatusCode::OK, "{query}: {}", reply.text());
+        // Nothing is referenced yet: an empty page, and no cursor.
+        assert_eq!(reply.json(), json!({"cids": []}), "{query}");
+    }
+}

@@ -12,8 +12,8 @@
 //! reasoning that made every `/api/` path answer Mastodon's error shape.
 
 use axum::Router;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::extract::{Path, Query, RawQuery, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, body::Bytes};
@@ -4031,6 +4031,219 @@ async fn upload_blob_other(
     unknown_method(
         state,
         Path("com.atproto.repo.uploadBlob".to_string()),
+        headers,
+        method,
+        uri,
+        body,
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct BlobQuery {
+    did: String,
+    cid: String,
+}
+
+/// The reference's answer for a blob it won't serve: unknown, or one no
+/// record names.
+fn blob_not_found() -> Response {
+    xrpc_error(StatusCode::BAD_REQUEST, "BlobNotFound", "Blob not found")
+}
+
+/// `com.atproto.sync.getBlob` (stage 4d, P6): a blob a record of the repo
+/// names, streamed from an open handle with the reference's sandboxing
+/// headers and a single Range. With media off, today's 501, query errors
+/// included.
+pub async fn get_blob(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    if !state.media_sync {
+        return get_blob_other(
+            State(state),
+            headers,
+            method,
+            uri,
+            axum::body::Body::empty(),
+        )
+        .await;
+    }
+    if wrong_host(&state, &headers) {
+        return not_found("no such repository on this host");
+    }
+    let Ok(q) = serde_urlencoded::from_str::<BlobQuery>(raw.as_deref().unwrap_or("")) else {
+        return invalid_request("did and cid are required");
+    };
+    let Some(user) = resolve_repo(&state, &q.did).await else {
+        return not_found("could not resolve that repository");
+    };
+    let Some(digest) = brolly_atproto::blob::digest_of(&q.cid) else {
+        return invalid_request("cid is not a blob CID");
+    };
+    match brolly_atproto::blob_index::is_referenced(&state.pool, user.id, &q.cid).await {
+        Ok(true) => {}
+        Ok(false) => return blob_not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, "the blob index did not read");
+            return internal_error();
+        }
+    }
+    let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
+    // The recorded type: the first holder, preferring a marked one in
+    // /~/media/.
+    let media_type = state.stores.pod(user.id).ok().and_then(|pod| {
+        pod.read(|r| {
+            use brolly_store::resources::PodRead as _;
+            let holders = r.resources_with_digest(&digest)?;
+            let preferred = holders
+                .iter()
+                .find(|iri| {
+                    brolly_store::media::in_media(&root, iri)
+                        && brolly_store::media::mark(r, iri).ok().flatten().is_some()
+                })
+                .or(holders.first())
+                .cloned();
+            Ok(match preferred {
+                Some(iri) => r.meta(&iri)?.and_then(|m| m.blob).map(|b| b.media_type),
+                None => None,
+            })
+        })
+        .ok()
+        .flatten()
+    });
+    let opened = state
+        .stores
+        .blobs(user.id)
+        .ok()
+        .and_then(|b| b.open_blob(&digest).ok().flatten());
+    let (Some(media_type), Some((file, len))) = (media_type, opened) else {
+        return blob_not_found();
+    };
+    let bare = brolly_domain::syntax::media_type_of(&media_type).to_string();
+    let mut response = crate::send_file::send_file(
+        file,
+        len,
+        headers.get(header::RANGE).and_then(|h| h.to_str().ok()),
+        None,
+        crate::send_file::RangeRule::Always,
+        &bare,
+    );
+    let h = response.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", q.cid)) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    response
+}
+
+#[derive(Deserialize)]
+struct ListBlobsQuery {
+    did: String,
+    since: Option<String>,
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+/// `com.atproto.sync.listBlobs` (stage 4d, P6): the CIDs the repo's records
+/// name, paged by CID. With media off, today's 501, query errors included.
+pub async fn list_blobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    if !state.media_sync {
+        return list_blobs_other(
+            State(state),
+            headers,
+            method,
+            uri,
+            axum::body::Body::empty(),
+        )
+        .await;
+    }
+    if wrong_host(&state, &headers) {
+        return not_found("no such repository on this host");
+    }
+    let Ok(q) = serde_urlencoded::from_str::<ListBlobsQuery>(raw.as_deref().unwrap_or("")) else {
+        return invalid_request("did is required; limit is a number");
+    };
+    let limit = q.limit.unwrap_or(500);
+    if !(1..=1000).contains(&limit) {
+        return invalid_request("limit must be between 1 and 1000");
+    }
+    if let Some(since) = q.since.as_deref()
+        && Tid::new(since.to_string()).is_err()
+    {
+        return invalid_request("since must be a TID");
+    }
+    let Some(user) = resolve_repo(&state, &q.did).await else {
+        return not_found("could not resolve that repository");
+    };
+    match brolly_atproto::blob_index::list(
+        &state.pool,
+        user.id,
+        q.since.as_deref(),
+        q.cursor.as_deref(),
+        limit,
+    )
+    .await
+    {
+        Ok(cids) => {
+            let cursor = cids.last().cloned();
+            let mut page = json!({"cids": cids});
+            with_cursor(&mut page, cursor);
+            Json(page).into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "the blob index did not list");
+            internal_error()
+        }
+    }
+}
+
+/// [`upload_blob_other`], for `com.atproto.sync.getBlob`.
+async fn get_blob_other(
+    state: State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    body: axum::body::Body,
+) -> Response {
+    unknown_method(
+        state,
+        Path("com.atproto.sync.getBlob".to_string()),
+        headers,
+        method,
+        uri,
+        body,
+    )
+    .await
+}
+
+/// [`upload_blob_other`], for `com.atproto.sync.listBlobs`.
+async fn list_blobs_other(
+    state: State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    body: axum::body::Body,
+) -> Response {
+    unknown_method(
+        state,
+        Path("com.atproto.sync.listBlobs".to_string()),
         headers,
         method,
         uri,
