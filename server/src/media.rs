@@ -410,3 +410,209 @@ pub async fn index_landed(
         tracing::warn!(error = %e, user = %user.id, "the blob index did not follow a write; it stays behind for the pass to rebuild");
     }
 }
+
+// --- the cleanup (P9) ------------------------------------------------------------------
+
+/// Rows one cleanup step takes at most.
+pub const CLEANUPS_PER_TICK: i64 = 100;
+/// Wall-clock a cleanup step spends before it defers the rest.
+pub const CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+/// How old an unreferenced upload must be, and how long a legacy upload's
+/// warning stands before its delete.
+const YOUNG: time::Duration = time::Duration::hours(24);
+
+/// What one cleanup step did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Cleaned {
+    pub deleted: usize,
+    pub kept: usize,
+    pub deferred: usize,
+    pub legacy_logged: usize,
+}
+
+/// One row's outcome.
+enum Turn {
+    Deleted(usize),
+    Kept,
+    Skipped,
+    Logged {
+        files: usize,
+        delete_after: OffsetDateTime,
+    },
+}
+
+/// One pass over the rows due at `now` (P9): each under its member's lock
+/// (`try_lock`, so a busy member is deferred), within the step's bounds.
+pub async fn cleanup_step(state: &crate::AppState, now: OffsetDateTime) -> Cleaned {
+    let started = std::time::Instant::now();
+    let mut report = Cleaned::default();
+    let due = match due(&state.pool, now, CLEANUPS_PER_TICK).await {
+        Ok(due) => due,
+        Err(e) => {
+            tracing::error!(error = %e, "the cleanup cannot read its queue");
+            return report;
+        }
+    };
+    let mut legacy_earliest: Option<OffsetDateTime> = None;
+    for row in due {
+        if started.elapsed() >= CLEANUP_BUDGET {
+            report.deferred += 1;
+            continue;
+        }
+        let Some(held) = state.member_locks.try_lock(row.user_id) else {
+            report.deferred += 1;
+            continue;
+        };
+        let turn = crate::member_locks::finish_holding(held, cleanup_one(state.clone(), row, now));
+        match tokio::time::timeout(crate::recovery::REPAIR_TIMEOUT, turn).await {
+            Ok(Ok(Ok(Turn::Deleted(n)))) => report.deleted += n,
+            Ok(Ok(Ok(Turn::Kept))) => report.kept += 1,
+            Ok(Ok(Ok(Turn::Skipped))) => report.deferred += 1,
+            Ok(Ok(Ok(Turn::Logged {
+                files,
+                delete_after,
+            }))) => {
+                report.legacy_logged += files;
+                legacy_earliest =
+                    Some(legacy_earliest.map_or(delete_after, |e| e.min(delete_after)));
+            }
+            Ok(Ok(Err(e))) => tracing::warn!(error = %e, "a cleanup row failed; it stays due"),
+            _ => tracing::warn!("a cleanup row outlasted its timeout or its task; it stays due"),
+        }
+    }
+    if report.legacy_logged > 0 {
+        tracing::warn!(files = report.legacy_logged, earliest = ?legacy_earliest, "pre-media Mastodon uploads never attached are scheduled for deletion");
+    }
+    report
+}
+
+/// What the deleting write found.
+#[derive(Default)]
+struct Look {
+    deleted: usize,
+    young: Option<OffsetDateTime>,
+    to_log: Vec<(String, u64, Option<OffsetDateTime>)>,
+}
+
+/// One row, under the member lock. Only a member whose index is exact and
+/// who isn't dirty is judged; only marked files directly in `/~/media/` are
+/// candidates; a referenced, linked, young or doubtful one is kept. The
+/// mark and the links are read inside the deleting write, so a re-upload
+/// (whose fresh `uploadedAt` the queue's earlier due time hides) or a link
+/// made since the row came due keeps the file.
+async fn cleanup_one(
+    state: crate::AppState,
+    row: Due,
+    now: OffsetDateTime,
+) -> Result<Turn, String> {
+    use brolly_store::media;
+    use brolly_store::resources::PodRead as _;
+
+    // 1. Under the lock: active, not dirty, exact, referenced.
+    let Some(user) = brolly_identity::db::find_by_id(&state.pool, row.user_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .filter(brolly_identity::db::User::is_active)
+    else {
+        return Ok(Turn::Skipped);
+    };
+    if brolly_atproto::books::is_dirty(&state.pool, user.id)
+        .await
+        .map_err(|e| e.to_string())?
+        || !index_exact(&state.pool, &state.stores, user.id).await?
+    {
+        return Ok(Turn::Skipped);
+    }
+    let cid = brolly_atproto::blob::cid_of(&row.digest)
+        .ok_or_else(|| format!("a queued digest is not a digest: {}", row.digest))?;
+    let referenced = brolly_atproto::blob_index::is_referenced(&state.pool, user.id, &cid)
+        .await
+        .map_err(|e| e.to_string())?;
+    #[cfg(feature = "test-hooks")]
+    crate::record_write::seam::run_before_cleanup_write(user.id).await;
+    // 2. One pod write; the marks and the links are read inside it.
+    let legacy_ready = row.logged_at.is_some_and(|at| at + YOUNG <= now);
+    let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
+    let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
+    let (digest, legacy) = (row.digest.clone(), row.legacy);
+    let looked =
+        tokio::task::spawn_blocking(move || {
+            pod.write(|w| {
+            let mut look = Look::default();
+            for iri in w.resources_with_digest(&digest)? {
+                if !media::in_media(&root, &iri) {
+                    continue;
+                }
+                let Some(mark) = media::mark(&*w, &iri)? else {
+                    continue;
+                };
+                if referenced {
+                    continue;
+                }
+                match mark.uploaded_at {
+                    None => {
+                        tracing::info!(%iri, "an upload's uploadedAt doesn't parse; it is kept");
+                        continue;
+                    }
+                    Some(at) if at + YOUNG > now => {
+                        look.young = Some(look.young.map_or(at + YOUNG, |y| y.min(at + YOUNG)));
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+                if w.is_linked(&iri)? {
+                    continue;
+                }
+                if legacy && !legacy_ready {
+                    let size = w.meta(&iri)?.and_then(|m| m.blob).map_or(0, |b| b.byte_size);
+                    look.to_log.push((iri, size, mark.uploaded_at));
+                    continue;
+                }
+                if w.remove(&iri)? {
+                    look.deleted += 1;
+                }
+            }
+            Ok(look)
+        })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    // 3. The row.
+    if !looked.to_log.is_empty() {
+        // A legacy row keeps its first warning's time: a requeue can't pull
+        // the delete forward (SPEC CONFLICT 9).
+        let delete_after = row.logged_at.map_or(now + YOUNG, |at| at + YOUNG);
+        for (iri, size, uploaded_at) in &looked.to_log {
+            tracing::warn!(user = %user.id, %iri, size, ?uploaded_at, %delete_after, "a pre-media Mastodon upload never attached; it will be deleted after {delete_after}");
+        }
+        reschedule(
+            &state.pool,
+            user.id,
+            &row.digest,
+            delete_after,
+            Some(row.logged_at.unwrap_or(now)),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        return Ok(Turn::Logged {
+            files: looked.to_log.len(),
+            delete_after,
+        });
+    }
+    let turn = if looked.deleted > 0 {
+        Turn::Deleted(looked.deleted)
+    } else {
+        Turn::Kept
+    };
+    if let Some(young) = looked.young {
+        reschedule(&state.pool, user.id, &row.digest, young, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(turn);
+    }
+    drop_row(&state.pool, user.id, &row.digest)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(turn)
+}

@@ -3161,3 +3161,433 @@ async fn the_compose_race_cleanup_first_is_422_with_nothing_stored() {
         .unwrap();
     assert!(notes.is_empty(), "{notes:?}");
 }
+
+// --- the cleanup (Task 6.1, P9) --------------------------------------------------
+
+fn now() -> time::OffsetDateTime {
+    time::OffsetDateTime::now_utc()
+}
+
+async fn cleanup(h: &Harness, at: time::OffsetDateTime) -> brolly_server::media::Cleaned {
+    brolly_server::media::cleanup_step(&h.state, at).await
+}
+
+fn exists(h: &Harness, user: uuid::Uuid, iri: &str) -> bool {
+    h.stores
+        .pod(user)
+        .unwrap()
+        .read(|r| r.meta(iri))
+        .unwrap()
+        .is_some()
+}
+
+/// Make `digest`'s row due now (the queue keeps the earlier time).
+async fn due_now(h: &Harness, user: uuid::Uuid, digest: &str) {
+    brolly_server::media::queue(&h.db.pool, user, &[digest.to_string()], now(), false)
+        .await
+        .unwrap();
+}
+
+async fn rows(h: &Harness, user: uuid::Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM media_cleanup WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_orphaned_upload_over_a_day_old_is_deleted_with_its_acl_meta_and_bytes() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let (_, iri) = uploaded(&h, user, &cookie, bytes.clone()).await;
+    let acl = format!(
+        "@prefix acl: <http://www.w3.org/ns/auth/acl#> .
+<#owner> a acl:Authorization ; acl:agent <https://alice.{BASE}/profile#me> ;
+    acl:accessTo <{iri}> ; acl:mode acl:Read, acl:Write, acl:Control ."
+    );
+    let put = pod(
+        &h,
+        "PUT",
+        &format!("{}.acl", path_in_pod(&iri)),
+        Some(&cookie),
+        Some(("text/turtle", acl.into_bytes())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+
+    let report = cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert_eq!(report.deleted, 1, "{report:?}");
+    assert!(!exists(&h, user, &iri));
+    assert!(!exists(&h, user, &format!("{iri}.acl")));
+    assert!(!exists(&h, user, &format!("{iri}.meta")));
+    assert!(!h.stores.blobs(user).unwrap().contains(&digest_of(&bytes)));
+    assert_eq!(rows(&h, user).await, 0);
+}
+
+#[tokio::test]
+async fn an_upload_under_a_day_old_is_kept_and_requeued_at_its_uploaded_at_plus_a_day() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let (_, iri) = uploaded(&h, user, &cookie, bytes.clone()).await;
+    let digest = digest_of(&bytes);
+    due_now(&h, user, &digest).await;
+    let report = cleanup(&h, now() + time::Duration::hours(1)).await;
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert!(exists(&h, user, &iri));
+    let uploaded_at = mark_of(&h, user, &iri).unwrap().uploaded_at.unwrap();
+    let (due_at, _) = queued(&h, user, &digest).await;
+    assert!(
+        (due_at - (uploaded_at + time::Duration::hours(24))).abs()
+            < time::Duration::milliseconds(2),
+        "{due_at} vs {uploaded_at}"
+    );
+}
+
+#[tokio::test]
+async fn a_never_attached_mastodon_upload_is_deleted() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let (_, iri) = mastodon_upload(&h, &token, png(), None).await;
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert!(!exists(&h, user, &iri));
+}
+
+#[tokio::test]
+async fn an_attached_mastodon_upload_is_kept_by_the_notes_literal_url() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let (id, iri) = mastodon_upload(&h, &token, png(), None).await;
+    let r = compose(&h, &token, &id).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert!(exists(&h, user, &iri));
+}
+
+#[tokio::test]
+async fn the_compose_race_note_first_keeps_the_file() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let (id, iri) = mastodon_upload(&h, &token, png(), None).await;
+    assert_eq!(compose(&h, &token, &id).await.status, StatusCode::OK);
+    let report = cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert!(exists(&h, user, &iri), "is_linked keeps it");
+}
+
+#[tokio::test]
+async fn a_file_the_webid_names_is_kept() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (_, iri) = uploaded(&h, user, &cookie, png()).await;
+    set_profile_iri(&h, user, brolly_domain::vocab::FOAF_DEPICTION, Some(&iri));
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert!(exists(&h, user, &iri));
+}
+
+#[tokio::test]
+async fn a_solid_document_linking_the_file_keeps_it() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (_, iri) = uploaded(&h, user, &cookie, png()).await;
+    let doc = format!("<> <http://schema.org/image> <{iri}> .");
+    let put = pod(
+        &h,
+        "PUT",
+        "/~/doc.ttl",
+        Some(&cookie),
+        Some(("text/turtle", doc.into_bytes())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert!(exists(&h, user, &iri));
+}
+
+#[tokio::test]
+async fn contains_acl_and_meta_alone_do_not_keep_a_file() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    // Alt text in its `.meta`, its container's `ldp:contains`, and an `.acl`.
+    let (_, iri) = mastodon_upload(&h, &token, png(), Some("described")).await;
+    h.stores
+        .pod(user)
+        .unwrap()
+        .write(|w| {
+            w.put(
+                &format!("{iri}.acl"),
+                brolly_store::resources::Content::Auxiliary(&brolly_store::media::public_acl(
+                    &iri,
+                    &alice_webid(),
+                )),
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert!(!exists(&h, user, &iri));
+}
+
+#[tokio::test]
+async fn an_unparseable_uploaded_at_keeps_the_file() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let (_, iri) = uploaded(&h, user, &cookie, bytes.clone()).await;
+    let meta = format!(
+        "<{iri}> <{}> <{}> ; <{}> \"yesterday\" .",
+        brolly_domain::vocab::BROLLY_UPLOADED_VIA,
+        brolly_domain::vocab::BROLLY_VIA_ATPROTO,
+        brolly_domain::vocab::BROLLY_UPLOADED_AT,
+    );
+    let put = pod(
+        &h,
+        "PUT",
+        &format!("{}.meta", path_in_pod(&iri)),
+        Some(&cookie),
+        Some(("text/turtle", meta.into_bytes())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+    assert_eq!(mark_of(&h, user, &iri).unwrap().uploaded_at, None);
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert!(exists(&h, user, &iri));
+}
+
+#[tokio::test]
+async fn a_member_whose_stamp_is_behind_is_skipped_until_rebuilt() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (_, iri) = uploaded(&h, user, &cookie, png()).await;
+    sqlx::query("UPDATE atproto_record_blob_heads SET rev = '2222222222222' WHERE user_id = $1")
+        .bind(user)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let report = cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert_eq!(report.deferred, 1, "{report:?}");
+    assert!(exists(&h, user, &iri));
+    brolly_server::media::rebuild_index(&h.db.pool, &h.stores, user)
+        .await
+        .unwrap();
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert!(!exists(&h, user, &iri));
+}
+
+#[tokio::test]
+async fn an_unmarked_file_in_media_and_a_marked_file_elsewhere_are_never_touched() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let unmarked = png_of(1);
+    let put = pod(
+        &h,
+        "PUT",
+        "/~/media/mine.png",
+        Some(&cookie),
+        Some(("image/png", unmarked.clone())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+    let elsewhere = png_of(2);
+    let put = pod(
+        &h,
+        "PUT",
+        "/~/photos/y.png",
+        Some(&cookie),
+        Some(("image/png", elsewhere.clone())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+    let y = format!("https://alice.{BASE}/~/photos/y.png");
+    let meta = pod(
+        &h,
+        "PUT",
+        "/~/photos/y.png.meta",
+        Some(&cookie),
+        Some((
+            "text/turtle",
+            mark_turtle(
+                &y,
+                brolly_domain::vocab::BROLLY_VIA_ATPROTO,
+                "2026-01-01T00:00:00.000Z",
+            ),
+        )),
+    )
+    .await;
+    assert!(meta.status.is_success(), "{}", meta.text());
+    due_now(&h, user, &digest_of(&unmarked)).await;
+    due_now(&h, user, &digest_of(&elsewhere)).await;
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert!(exists(
+        &h,
+        user,
+        &format!("https://alice.{BASE}/~/media/mine.png")
+    ));
+    assert!(exists(&h, user, &y));
+}
+
+#[tokio::test]
+async fn dirty_inactive_and_backfilling_members_are_skipped() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (_, iri) = uploaded(&h, user, &cookie, png()).await;
+    let later = now() + time::Duration::hours(25);
+    let pool = &h.db.pool;
+
+    brolly_atproto::books::mark_dirty(pool, user).await.unwrap();
+    cleanup(&h, later).await;
+    assert!(exists(&h, user, &iri), "dirty");
+    brolly_atproto::books::clear_dirty(pool, user)
+        .await
+        .unwrap();
+
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    cleanup(&h, later).await;
+    assert!(exists(&h, user, &iri), "inactive");
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    sqlx::query("INSERT INTO media_backfill (user_id) VALUES ($1)")
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    cleanup(&h, later).await;
+    assert!(exists(&h, user, &iri), "backfilling");
+    sqlx::query("DELETE FROM media_backfill WHERE user_id = $1")
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    cleanup(&h, later).await;
+    assert!(!exists(&h, user, &iri));
+}
+
+#[tokio::test]
+async fn the_step_stops_at_its_per_tick_bound() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    // 101 due rows. Rows over no file are judged and dropped like any other;
+    // the bound counts rows, not files.
+    let digests: Vec<String> = (0..101u32).map(|i| format!("{i:064x}")).collect();
+    brolly_server::media::queue(&h.db.pool, user, &digests, now(), false)
+        .await
+        .unwrap();
+    let report = cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert_eq!(report.kept, 100, "{report:?}");
+    assert_eq!(rows(&h, user).await, 1);
+}
+
+#[tokio::test]
+async fn deletion_frees_quota() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let mut bytes = png();
+    bytes.resize(64 * 1024, 7);
+    uploaded(&h, user, &cookie, bytes.clone()).await;
+    let before = h.stores.pod_bytes(user).unwrap();
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    let after = h.stores.pod_bytes(user).unwrap();
+    assert!(before - after >= bytes.len() as u64, "{before} -> {after}");
+}
+
+#[tokio::test]
+async fn deleting_the_post_stops_get_blob_at_once_and_the_cleanup_removes_the_file() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (blob, iri) = uploaded(&h, user, &cookie, png()).await;
+    let cid = cid_in(&blob);
+    post(&h, &cookie, "3kaaaaaaaaaaa", &[blob]).await;
+    let uri = format!("/xrpc/com.atproto.sync.getBlob?did=alice.{BASE}&cid={cid}");
+    assert_eq!(get(&h, &uri).await.status, StatusCode::OK);
+    let deleted = post_json(
+        &h,
+        "/xrpc/com.atproto.repo.deleteRecord",
+        json!({"repo": format!("alice.{BASE}"), "collection": "app.bsky.feed.post", "rkey": "3kaaaaaaaaaaa"}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    let gone = get(&h, &uri).await;
+    assert_eq!(gone.status, StatusCode::BAD_REQUEST, "{}", gone.text());
+    assert_eq!(gone.json()["error"], "BlobNotFound");
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert!(!exists(&h, user, &iri));
+}
+
+#[tokio::test]
+async fn the_race_cleanup_first_refuses_the_post_with_blob_not_found() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (blob, iri) = uploaded(&h, user, &cookie, png()).await;
+    let spawned: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<StatusCode>>>> =
+        Default::default();
+    let (router, slot) = (h.router.clone(), std::sync::Arc::clone(&spawned));
+    brolly_server::record_write::seam::before_cleanup_write(user, 1, move || {
+        let (router, slot, cookie, blob) =
+            (router.clone(), slot.clone(), cookie.clone(), blob.clone());
+        async move {
+            // The write waits for the member lock the cleanup holds.
+            let handle = tokio::spawn(async move {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/xrpc/com.atproto.repo.createRecord")
+                    .header(header::HOST, BASE)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::from(
+                        json!({
+                            "repo": format!("alice.{BASE}"),
+                            "collection": "app.bsky.feed.post",
+                            "rkey": "3kaaaaaaaaaaa",
+                            "record": post_with(&[blob]),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+                router.oneshot(request).await.unwrap().status()
+            });
+            *slot.lock().unwrap() = Some(handle);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    });
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert!(!exists(&h, user, &iri));
+    let handle = spawned.lock().unwrap().take().expect("the hook ran");
+    assert_eq!(handle.await.unwrap(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_race_post_first_keeps_the_file() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (blob, iri) = uploaded(&h, user, &cookie, png()).await;
+    post(&h, &cookie, "3kaaaaaaaaaaa", &[blob]).await;
+    let digest = h
+        .stores
+        .pod(user)
+        .unwrap()
+        .read(|r| r.meta(&iri))
+        .unwrap()
+        .unwrap()
+        .blob
+        .unwrap()
+        .digest;
+    due_now(&h, user, &digest).await;
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert!(exists(&h, user, &iri), "referenced");
+}

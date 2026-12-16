@@ -1199,6 +1199,22 @@ pub mod seam {
     static BEFORE_POD_WRITE: Hooks = Mutex::new(BTreeMap::new());
     static AFTER_BUILD: Hooks = Mutex::new(BTreeMap::new());
     static BEFORE_COMPOSE_WRITE: Hooks = Mutex::new(BTreeMap::new());
+    static BEFORE_CLEANUP_WRITE: Hooks = Mutex::new(BTreeMap::new());
+
+    /// Run `hook` in each of `member`'s next `times` cleanup turns, between
+    /// the lock's checks and the deleting pod write (stage 4d, P9).
+    pub fn before_cleanup_write<F, Fut>(member: Uuid, times: usize, hook: F)
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        arm(&BEFORE_CLEANUP_WRITE, member, times, hook);
+    }
+
+    /// The cleanup's seam. The map's lock is never held across the hook.
+    pub(crate) async fn run_before_cleanup_write(member: Uuid) {
+        fire(&BEFORE_CLEANUP_WRITE, member).await;
+    }
 
     /// Run `hook` before each of `member`'s next `times` outbox writes
     /// (`outbox::deliver`'s `Pod::write`; stage 4d, P8's compose re-check).
