@@ -1759,6 +1759,11 @@ pub(crate) fn write_refused(e: brolly_atproto::repo::RepoError) -> Response {
                 "the record could not be validated",
             )
         }
+        // A blob ref the member may not write (stage 4d, P7): the
+        // reference's three named 400s.
+        brolly_atproto::repo::RepoError::Blob(why) => {
+            xrpc_error(StatusCode::BAD_REQUEST, why.error(), &why.to_string())
+        }
         _ => invalid_request(&e.to_string()),
     }
 }

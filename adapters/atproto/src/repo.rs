@@ -80,6 +80,9 @@ pub enum RepoError {
     /// resolve, a type the validator has no rule for, a tree that did not
     /// load. The server's fault, not the client's.
     Lexicon(String),
+    /// A write names a blob it may not (stage 4d, P7): not this member's,
+    /// or not the type or size stored.
+    Blob(crate::blob::BlobRefused),
 }
 
 impl std::fmt::Display for RepoError {
@@ -95,6 +98,7 @@ impl std::fmt::Display for RepoError {
             }
             RepoError::TooLarge(what) => write!(f, "the write is too large: {what}"),
             RepoError::Lexicon(m) => write!(f, "lexicon: {m}"),
+            RepoError::Blob(why) => write!(f, "{why}"),
         }
     }
 }
@@ -293,6 +297,12 @@ pub struct PlannedWrite {
 }
 
 impl PlannedWrite {
+    /// The record this write carries, as JSON (`data_model::to_json`); `None`
+    /// for a delete. What blob verification reads (stage 4d, P7).
+    pub fn record_json(&self) -> Option<Value> {
+        self.record.as_ref().map(crate::data_model::to_json)
+    }
+
     /// A `createRecord` write. The rkey is minted when the caller supplies
     /// none — a TID, minted past the head's rev, so neither two writes in one
     /// batch nor two writes racing one head can mint the same one (1, B).

@@ -6,6 +6,8 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod blob;
+pub mod blob_index;
 pub mod blocks;
 pub mod books;
 pub mod client_assertion;

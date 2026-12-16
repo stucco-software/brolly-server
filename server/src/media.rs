@@ -4,6 +4,119 @@
 //! dormant behind [`MEDIA_SYNC`]: with it off, nothing reads or writes the
 //! media tables, no mark is written and no grant is made.
 
+use sqlx::PgPool;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
 /// The switch production flips (P11). As with `ONE_WRITE_PATH` and
 /// `PROFILE_SYNC`, only `main.rs` reads it, into `AppState::media_sync`.
 pub const MEDIA_SYNC: bool = false;
+
+// --- the cleanup queue (P9) --------------------------------------------------------
+
+/// Upsert cleanup rows for `digests`: the earlier due time wins, and legacy
+/// is sticky. In the caller's transaction, so a write that dereferenced a
+/// blob queues it in the same commit.
+pub async fn queue_in(
+    conn: &mut sqlx::PgConnection,
+    user: Uuid,
+    digests: &[String],
+    due_at: OffsetDateTime,
+    legacy: bool,
+) -> Result<(), sqlx::Error> {
+    for digest in digests {
+        sqlx::query(
+            "INSERT INTO media_cleanup (user_id, digest, due_at, legacy) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (user_id, digest) DO UPDATE \
+               SET due_at = LEAST(media_cleanup.due_at, EXCLUDED.due_at), \
+                   legacy = media_cleanup.legacy OR EXCLUDED.legacy",
+        )
+        .bind(user)
+        .bind(digest)
+        .bind(due_at)
+        .bind(legacy)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// [`queue_in`] on a connection of its own.
+pub async fn queue(
+    pool: &PgPool,
+    user: Uuid,
+    digests: &[String],
+    due_at: OffsetDateTime,
+    legacy: bool,
+) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    queue_in(&mut conn, user, digests, due_at, legacy).await
+}
+
+/// A cleanup row that has come due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Due {
+    pub user_id: Uuid,
+    pub digest: String,
+    pub legacy: bool,
+    pub logged_at: Option<OffsetDateTime>,
+}
+
+/// Up to `limit` rows due at `now`, earliest first: active members only, and
+/// none who are dirty or still backfilling. The skips are in SQL so skipped
+/// rows can't starve the front of the queue (the one-profile plan's
+/// reasoning for `profile_pending::due`).
+pub async fn due(pool: &PgPool, now: OffsetDateTime, limit: i64) -> Result<Vec<Due>, sqlx::Error> {
+    let rows: Vec<(Uuid, String, bool, Option<OffsetDateTime>)> = sqlx::query_as(
+        "SELECT c.user_id, c.digest, c.legacy, c.logged_at FROM media_cleanup c \
+           JOIN users u ON u.id = c.user_id AND u.status = 'active' \
+          WHERE c.due_at <= $1 \
+            AND NOT EXISTS (SELECT 1 FROM atproto_dirty_repos d WHERE d.user_id = c.user_id) \
+            AND NOT EXISTS (SELECT 1 FROM media_backfill b WHERE b.user_id = c.user_id) \
+          ORDER BY c.due_at LIMIT $2",
+    )
+    .bind(now)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(user_id, digest, legacy, logged_at)| Due {
+            user_id,
+            digest,
+            legacy,
+            logged_at,
+        })
+        .collect())
+}
+
+/// Move a row's due time, and record when its warning was logged if given.
+pub async fn reschedule(
+    pool: &PgPool,
+    user: Uuid,
+    digest: &str,
+    due_at: OffsetDateTime,
+    logged_at: Option<OffsetDateTime>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE media_cleanup SET due_at = $3, logged_at = COALESCE($4, logged_at) \
+          WHERE user_id = $1 AND digest = $2",
+    )
+    .bind(user)
+    .bind(digest)
+    .bind(due_at)
+    .bind(logged_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Forget a row.
+pub async fn drop_row(pool: &PgPool, user: Uuid, digest: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM media_cleanup WHERE user_id = $1 AND digest = $2")
+        .bind(user)
+        .bind(digest)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

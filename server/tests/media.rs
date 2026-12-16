@@ -270,3 +270,98 @@ async fn the_harness_follows_the_media_switch_the_environment_names() {
         brolly_domain::media::DEFAULT_MAX_BLOB_BYTES
     );
 }
+
+// --- the cleanup queue (P9) --------------------------------------------------------
+
+async fn a_user(h: &Harness, username: &str) -> uuid::Uuid {
+    db::create_user(
+        &h.db.pool,
+        username,
+        None,
+        "correct-horse-battery",
+        "member",
+    )
+    .await
+    .unwrap()
+    .id
+}
+
+async fn queued(h: &Harness, user: uuid::Uuid, digest: &str) -> (time::OffsetDateTime, bool) {
+    sqlx::query_as("SELECT due_at, legacy FROM media_cleanup WHERE user_id = $1 AND digest = $2")
+        .bind(user)
+        .bind(digest)
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_queue_keeps_the_earlier_due_time_and_sticky_legacy() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let alice = a_user(&h, "alice").await;
+    let digest = "a".repeat(64);
+    let t = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let day = time::Duration::hours(24);
+    let pool = &h.db.pool;
+
+    brolly_server::media::queue(pool, alice, std::slice::from_ref(&digest), t + day, false)
+        .await
+        .unwrap();
+    brolly_server::media::queue(pool, alice, std::slice::from_ref(&digest), t, false)
+        .await
+        .unwrap();
+    assert_eq!(queued(&h, alice, &digest).await, (t, false));
+    // A later time doesn't push it back.
+    brolly_server::media::queue(pool, alice, std::slice::from_ref(&digest), t + day, true)
+        .await
+        .unwrap();
+    assert_eq!(queued(&h, alice, &digest).await, (t, true));
+    // Legacy, once set, stays.
+    brolly_server::media::queue(pool, alice, std::slice::from_ref(&digest), t, false)
+        .await
+        .unwrap();
+    assert_eq!(queued(&h, alice, &digest).await, (t, true));
+}
+
+#[tokio::test]
+async fn due_skips_dirty_inactive_and_backfilling_members() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let pool = &h.db.pool;
+    let ok = a_user(&h, "alice").await;
+    let dirty = a_user(&h, "bob").await;
+    let disabled = a_user(&h, "carol").await;
+    let backfilling = a_user(&h, "dave").await;
+    let digest = "b".repeat(64);
+    let now = time::OffsetDateTime::now_utc();
+    for user in [ok, dirty, disabled, backfilling] {
+        brolly_server::media::queue(pool, user, std::slice::from_ref(&digest), now, false)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO atproto_dirty_repos (user_id) VALUES ($1)")
+        .bind(dirty)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(disabled)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO media_backfill (user_id) VALUES ($1)")
+        .bind(backfilling)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let due = brolly_server::media::due(pool, now, 10).await.unwrap();
+    let users: Vec<uuid::Uuid> = due.iter().map(|d| d.user_id).collect();
+    assert_eq!(users, [ok]);
+    // Nothing is due before its time.
+    assert!(
+        brolly_server::media::due(pool, now - time::Duration::seconds(1), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
