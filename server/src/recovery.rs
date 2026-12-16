@@ -591,6 +591,8 @@ async fn repair_into(
             // One profile (part e, P3): the repair lands a skipped Bluesky
             // edit on the WebID.
             state.profile_sync,
+            // Media (stage 4d, P7): the landing grants the uploads it names.
+            state.media_sync,
         )
         .await
         {

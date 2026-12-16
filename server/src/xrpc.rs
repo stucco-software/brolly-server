@@ -1919,6 +1919,8 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed, projecti
     let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
     let webid = webid::webid(&user.username, &state.base_domain);
     let document = webid::profile_document(&user.username, &state.base_domain);
+    // Media (stage 4d, P7): the landing grants the uploads it names.
+    let media = state.media_sync;
     let applied = &landed.applied;
     let commit = applied.commit.to_string();
     // The op the copy is on, so a failure names where it stopped. `None`
@@ -1952,11 +1954,11 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed, projecti
                     // rather than adding beside them. A projected write's
                     // record is the WebID's own copy (P2, Decision D).
                     if projection {
-                        ingest::write_resource(w, &record, &resource, &webid)?;
+                        ingest::write_resource(w, &record, &resource, &webid, media)?;
                     } else if state.profile_sync && op.path == brolly_atproto::profile::SELF_PATH {
-                        ingest::ingest_profile(w, &record, &resource, &webid, &document)?;
+                        ingest::ingest_profile(w, &record, &resource, &webid, &document, media)?;
                     } else {
-                        ingest::ingest(w, &record, &resource, &webid, &document)?;
+                        ingest::ingest(w, &record, &resource, &webid, &document, media)?;
                     }
                 }
                 // Unreachable through the `PlannedWrite` constructors; refused

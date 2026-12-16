@@ -150,9 +150,10 @@ pub fn ingest(
     resource: &str,
     webid: &str,
     profile_document: &str,
+    media: bool,
 ) -> Result<usize, IngestError> {
     let lexicon = record_type(record).ok_or(IngestError::NoType)?;
-    let stored = put_resource(w, record, lexicon, resource, webid)?;
+    let stored = put_resource(w, record, lexicon, resource, webid, media)?;
     // Canonical: only for mapped types, onto the WebID, in the profile
     // document — a *shared* node in the graph every protocol already reads,
     // outside the storage root.
@@ -278,11 +279,12 @@ pub fn ingest_profile(
     resource: &str,
     webid: &str,
     profile_document: &str,
+    media: bool,
 ) -> Result<usize, IngestError> {
     let lexicon = record_type(record).ok_or(IngestError::NoType)?;
     let prior = read(&*w, resource);
     land_profile(w, record, prior.as_ref(), webid, profile_document)?;
-    put_resource(w, record, lexicon, resource, webid)
+    put_resource(w, record, lexicon, resource, webid, media)
 }
 
 /// Put a record's faithful encoding as the resource `resource` — and, when
@@ -307,9 +309,10 @@ pub fn write_resource(
     record: &Value,
     resource: &str,
     webid: &str,
+    media: bool,
 ) -> Result<usize, IngestError> {
     let lexicon = record_type(record).ok_or(IngestError::NoType)?;
-    put_resource(w, record, lexicon, resource, webid)
+    put_resource(w, record, lexicon, resource, webid, media)
 }
 
 /// [`write_resource`] with the record's `$type` already read. The record
@@ -317,18 +320,19 @@ pub fn write_resource(
 /// a new collection gets its ACL, and `/~/at/` its ACL if it has none
 /// ([`layout::ensure_namespace`], the rule relocation and genesis keep), in
 /// the same write.
+///
+/// With `media` (stage 4d, `MEDIA_SYNC`), every blob the record names makes
+/// its marked uploads in `/~/media/` public ([`grant_public`]).
 fn put_resource(
     w: &mut PodWrite<'_>,
     record: &Value,
     lexicon: &str,
     resource: &str,
     webid: &str,
+    media: bool,
 ) -> Result<usize, IngestError> {
+    let root = root_of(resource)?;
     let container = container_of(resource)?;
-    let namespace = container_of(container.strip_suffix('/').unwrap_or(container))?;
-    let root = namespace
-        .strip_suffix(layout::AT)
-        .ok_or_else(|| IngestError::NotARecordResource(resource.to_string()))?;
     layout::ensure_namespace(w, root, webid)?;
     let acl = format!("{container}.acl");
     let new_collection = w.meta(container)?.is_none() && w.meta(&acl)?.is_none();
@@ -337,7 +341,46 @@ fn put_resource(
     if new_collection {
         w.put(&acl, Content::Auxiliary(&collection_acl(container, webid)))?;
     }
+    if media {
+        for blob in crate::blob::refs(record) {
+            grant_public(w, root, webid, &blob.digest)?;
+        }
+    }
     Ok(quads.len())
+}
+
+/// The storage root a record's resource `{root}at/{collection}/{rkey}` is in.
+pub fn root_of(resource: &str) -> Result<&str, IngestError> {
+    let container = container_of(resource)?;
+    let namespace = container_of(container.strip_suffix('/').unwrap_or(container))?;
+    namespace
+        .strip_suffix(layout::AT)
+        .ok_or_else(|| IngestError::NotARecordResource(resource.to_string()))
+}
+
+/// A record naming a blob makes its marked uploads in /~/media/ public,
+/// once (spec P7, D12): never an unmarked file, never an existing `.acl`.
+fn grant_public(
+    w: &mut PodWrite<'_>,
+    root: &str,
+    webid: &str,
+    digest: &str,
+) -> Result<(), IngestError> {
+    for iri in w.resources_with_digest(digest)? {
+        if !brolly_store::media::in_media(root, &iri)
+            || brolly_store::media::mark(&*w, &iri)?.is_none()
+        {
+            continue;
+        }
+        let acl = format!("{iri}.acl");
+        if w.meta(&acl)?.is_none() {
+            w.put(
+                &acl,
+                Content::Auxiliary(&brolly_store::media::public_acl(&iri, webid)),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// A record's faithful encoding as the content of `resource`: what
@@ -432,7 +475,9 @@ mod tests {
 
     /// Ingest in one write, as `xrpc.rs` does.
     fn put(store: &Pod, record: &Value, resource: &str) -> Result<usize, IngestError> {
-        in_one_write(store, |w| ingest(w, record, resource, WEBID, PROFILE))
+        in_one_write(store, |w| {
+            ingest(w, record, resource, WEBID, PROFILE, false)
+        })
     }
 
     /// Is this exact IRI-valued triple in `graph`?
@@ -875,7 +920,7 @@ mod tests {
         let (_dir, store) = store();
         let record = json!({"$type": "app.bsky.actor.profile", "displayName": "From the repo"});
         let uri = resource("app.bsky.actor.profile", "self");
-        in_one_write(&store, |w| write_resource(w, &record, &uri, WEBID)).unwrap();
+        in_one_write(&store, |w| write_resource(w, &record, &uri, WEBID, false)).unwrap();
         assert_eq!(read(&store.read_store(), &uri), Some(record));
         assert_eq!(
             brolly_store::collection::literal_in(
@@ -981,7 +1026,7 @@ mod tests {
     /// Land a profile record as every switch-on writer does.
     fn land(store: &Pod, record: &Value) {
         in_one_write(store, |w| {
-            ingest_profile(w, record, &profile_self(), WEBID, PROFILE)
+            ingest_profile(w, record, &profile_self(), WEBID, PROFILE, false)
         })
         .unwrap();
     }

@@ -8460,7 +8460,7 @@ async fn a_resync_never_touches_a_members_own_files_or_another_lexicons_record()
     let other = json!({"$type": "com.example.other", "x": 1});
     let pod = h.stores.pod(user_id).unwrap();
     brolly_atproto::ingest::in_one_write(&pod, |w| {
-        brolly_atproto::ingest::write_resource(w, &other, &foreign, &webid)
+        brolly_atproto::ingest::write_resource(w, &other, &foreign, &webid, false)
     })
     .unwrap();
 
@@ -10933,7 +10933,7 @@ fn land_in_the_pod_only(
             match &op.record {
                 Some(record) => {
                     let value = brolly_atproto::data_model::to_json(record);
-                    ingest::write_resource(w, &value, &resource, &webid)?;
+                    ingest::write_resource(w, &value, &resource, &webid, false)?;
                 }
                 None => {
                     ingest::remove_resource(w, &root, &resource)?;

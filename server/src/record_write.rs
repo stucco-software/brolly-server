@@ -388,6 +388,7 @@ async fn attempts(
         // 6. One pod write.
         let plan = PodPlan {
             profile_sync: state.profile_sync,
+            media_sync: state.media_sync,
             expected: base.pod_head.clone(),
             catch_up,
             ops,
@@ -797,6 +798,9 @@ struct PodPlan {
     /// One profile's switch (part e, P3): the owner's profile/self lands
     /// through `ingest::ingest_profile` instead of `ingest::ingest`.
     profile_sync: bool,
+    /// Media's switch (stage 4d, P7): a record landing grants public read to
+    /// the marked uploads it names.
+    media_sync: bool,
     /// The pod head graph exactly as step 3 read it.
     expected: HeadSeen,
     /// Written first, as resync would write it (H10).
@@ -856,7 +860,13 @@ fn land_in_pod(pod: &Pod, places: &Places, plan: &PodPlan) -> Result<PodOutcome,
                 "the pod head moved since the snapshot".into(),
             ));
         }
-        if let Err(e) = catch_up_in(w, places, &plan.catch_up, plan.profile_sync) {
+        if let Err(e) = catch_up_in(
+            w,
+            places,
+            &plan.catch_up,
+            plan.profile_sync,
+            plan.media_sync,
+        ) {
             let reason = e.to_string();
             aborted = Some(Abort::CatchUp(e));
             return Err(StoreError::Invalid(reason));
@@ -864,7 +874,7 @@ fn land_in_pod(pod: &Pod, places: &Places, plan: &PodPlan) -> Result<PodOutcome,
         if let Err(e) = plan
             .ops
             .iter()
-            .try_for_each(|op| apply_op(w, places, op, plan.profile_sync))
+            .try_for_each(|op| apply_op(w, places, op, plan.profile_sync, plan.media_sync))
         {
             let reason = e.to_string();
             aborted = Some(Abort::Refused(e));
@@ -930,6 +940,7 @@ fn apply_op(
     places: &Places,
     op: &PodOp,
     profile_sync: bool,
+    media: bool,
 ) -> Result<(), IngestError> {
     let path = match op {
         PodOp::Put { path, .. } | PodOp::Remove { path } => path,
@@ -944,17 +955,17 @@ fn apply_op(
             canonical: true,
             ..
         } if profile_sync => {
-            ingest::ingest_profile(w, value, &resource, &places.webid, &places.profile)?;
+            ingest::ingest_profile(w, value, &resource, &places.webid, &places.profile, media)?;
         }
         PodOp::Put {
             value,
             canonical: true,
             ..
         } => {
-            ingest::ingest(w, value, &resource, &places.webid, &places.profile)?;
+            ingest::ingest(w, value, &resource, &places.webid, &places.profile, media)?;
         }
         PodOp::Put { value, .. } => {
-            ingest::write_resource(w, value, &resource, &places.webid)?;
+            ingest::write_resource(w, value, &resource, &places.webid, media)?;
         }
         PodOp::Remove { .. } => {
             ingest::remove_resource(w, &places.root, &resource)?;
@@ -980,6 +991,7 @@ fn catch_up_in(
     places: &Places,
     catch_up: &CatchUp,
     profile_sync: bool,
+    media: bool,
 ) -> Result<(), IngestError> {
     if let Some(keep) = &catch_up.prune_except {
         for (path, resource) in resync::record_resources(&*w, &places.root)? {
@@ -1015,9 +1027,9 @@ fn catch_up_in(
         }
         match op {
             PodOp::Put { path, value, .. } if profile_sync && path == profile::SELF_PATH => {
-                ingest::ingest_profile(w, value, &resource, &places.webid, &places.profile)?;
+                ingest::ingest_profile(w, value, &resource, &places.webid, &places.profile, media)?;
             }
-            _ => apply_op(w, places, op, profile_sync)?,
+            _ => apply_op(w, places, op, profile_sync, media)?,
         }
     }
     Ok(())
@@ -1320,6 +1332,7 @@ mod tests {
         let (_dir, _stores, pod, places) = alices_pod();
         let plan = PodPlan {
             profile_sync: false,
+            media_sync: false,
             expected: (None, false),
             catch_up: CatchUp::default(),
             ops: vec![
@@ -1408,6 +1421,7 @@ mod tests {
             .unwrap();
         let plan = PodPlan {
             profile_sync: false,
+            media_sync: false,
             expected: (None, false),
             catch_up: CatchUp::default(),
             ops: vec![a_put("com.example.thing/fine")],
@@ -1444,10 +1458,10 @@ mod tests {
         let theirs = serde_json::json!({"$type": "com.example.other", "y": 2});
         ingest::in_one_write(&pod, |w| {
             for rkey in ["stale", "rewritten"] {
-                ingest::write_resource(w, &value, &at(rkey), &places.webid)?;
+                ingest::write_resource(w, &value, &at(rkey), &places.webid, false)?;
             }
             for rkey in ["theirs", "also-theirs"] {
-                ingest::write_resource(w, &theirs, &at(rkey), &places.webid)?;
+                ingest::write_resource(w, &theirs, &at(rkey), &places.webid, false)?;
             }
             Ok(())
         })
@@ -1459,6 +1473,7 @@ mod tests {
         ];
         let plan = PodPlan {
             profile_sync: false,
+            media_sync: false,
             expected: (None, false),
             catch_up: CatchUp {
                 ops: vec![
@@ -1513,11 +1528,12 @@ mod tests {
         let at = |rkey: &str| ingest::resource_iri(&places.root, "com.example.thing", rkey);
         let value = serde_json::json!({"$type": "com.example.thing", "x": 1});
         ingest::in_one_write(&pod, |w| {
-            ingest::write_resource(w, &value, &at("stale"), &places.webid)
+            ingest::write_resource(w, &value, &at("stale"), &places.webid, false)
         })
         .unwrap();
         let plan = PodPlan {
             profile_sync: false,
+            media_sync: false,
             expected: (None, false),
             catch_up: CatchUp {
                 ops: vec![a_put("com.example.thing/caught-up")],
@@ -1556,17 +1572,20 @@ mod tests {
                 &serde_json::json!({"$type": "com.example.elsewhere"}),
                 &elsewhere,
                 &places.webid,
+                false,
             )?;
             ingest::write_resource(
                 w,
                 &serde_json::json!({"$type": "com.example.thing", "x": 1}),
                 &kept,
                 &places.webid,
+                false,
             )
         })
         .unwrap();
         let plan = PodPlan {
             profile_sync: false,
+            media_sync: false,
             expected: (None, false),
             catch_up: CatchUp {
                 ops: vec![a_put("com.example.thing/kept")],
@@ -1599,12 +1618,14 @@ mod tests {
                 &serde_json::json!({"$type": "com.example.thing", "x": 1}),
                 &same,
                 &places.webid,
+                false,
             )
         })
         .unwrap();
         let version = pod.read(|r| r.meta(&same)).unwrap().unwrap().version;
         let plan = PodPlan {
             profile_sync: false,
+            media_sync: false,
             expected: (None, false),
             catch_up: CatchUp {
                 ops: vec![a_put("com.example.thing/same")],
@@ -1630,6 +1651,7 @@ mod tests {
         let (_dir, _stores, pod, places) = alices_pod();
         let plan = PodPlan {
             profile_sync: false,
+            media_sync: false,
             expected: (None, false),
             catch_up: CatchUp {
                 ops: vec![PodOp::Put {
@@ -1739,6 +1761,7 @@ mod tests {
             let (_dir, _stores, pod, places) = alices_pod();
             let plan = PodPlan {
                 profile_sync,
+                media_sync: false,
                 expected: (None, false),
                 catch_up: CatchUp {
                     ops: vec![PodOp::Put {

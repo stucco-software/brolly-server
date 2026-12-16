@@ -1293,3 +1293,211 @@ async fn list_blobs_validates_limit_and_since() {
         assert_eq!(reply.json(), json!({"cids": []}), "{query}");
     }
 }
+
+// --- references (Chunk 4, P7) --------------------------------------------------
+
+/// A request to alice's pod, as `cookie` or anonymously, with an optional
+/// typed body.
+async fn pod(
+    h: &Harness,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<(&str, Vec<u8>)>,
+) -> Reply {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, format!("alice.{BASE}"));
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    let body = match body {
+        Some((content_type, bytes)) => {
+            request = request.header(header::CONTENT_TYPE, content_type);
+            Body::from(bytes)
+        }
+        None => Body::empty(),
+    };
+    send(h, request.body(body).unwrap()).await
+}
+
+/// A file's path on alice's host.
+fn path_in_pod(iri: &str) -> String {
+    iri.strip_prefix(&format!("https://alice.{BASE}"))
+        .unwrap_or_else(|| panic!("{iri} is not in alice's pod"))
+        .to_string()
+}
+
+/// `uploadBlob` as `cookie`, asserting it landed: the blob ref and the file.
+async fn uploaded(
+    h: &Harness,
+    user: uuid::Uuid,
+    cookie: &str,
+    bytes: Vec<u8>,
+) -> (serde_json::Value, String) {
+    let digest = digest_of(&bytes);
+    let reply = upload(h, bytes, "image/png", None, Some(cookie)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let root = brolly_identity::routing::storage_root("alice", BASE);
+    let iri = holders(h, user, &digest)
+        .into_iter()
+        .find(|iri| brolly_store::media::in_media(&root, iri))
+        .expect("the upload's file");
+    (reply.json()["blob"].clone(), iri)
+}
+
+/// A post whose embed names `blobs`.
+fn post_with(blobs: &[serde_json::Value]) -> serde_json::Value {
+    let images: Vec<serde_json::Value> = blobs
+        .iter()
+        .map(|blob| json!({"image": blob, "alt": ""}))
+        .collect();
+    json!({
+        "$type": "app.bsky.feed.post",
+        "text": "a picture",
+        "createdAt": "2026-12-16T00:00:00.000Z",
+        "embed": {"$type": "app.bsky.embed.images", "images": images},
+    })
+}
+
+/// `createRecord` as `cookie`; the reply, unasserted.
+async fn create_record(
+    h: &Harness,
+    cookie: &str,
+    collection: &str,
+    rkey: &str,
+    record: serde_json::Value,
+) -> Reply {
+    post_json(
+        h,
+        "/xrpc/com.atproto.repo.createRecord",
+        json!({"repo": format!("alice.{BASE}"), "collection": collection, "rkey": rkey, "record": record}),
+        Some(cookie),
+    )
+    .await
+}
+
+/// A post naming `blobs`, asserting it landed.
+async fn post(h: &Harness, cookie: &str, rkey: &str, blobs: &[serde_json::Value]) -> Reply {
+    let reply = create_record(h, cookie, "app.bsky.feed.post", rkey, post_with(blobs)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    reply
+}
+
+/// Whether an anonymous Solid read of `path` is served.
+async fn anonymous_reads(h: &Harness, path: &str) -> bool {
+    pod(h, "GET", path, None, None).await.status == StatusCode::OK
+}
+
+/// A Turtle `.meta` carrying the mark, as a Solid app could write it.
+fn mark_turtle(iri: &str, via: &str, at: &str) -> Vec<u8> {
+    format!(
+        "<{iri}> <{}> <{via}> ; <{}> \"{at}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .",
+        brolly_domain::vocab::BROLLY_UPLOADED_VIA,
+        brolly_domain::vocab::BROLLY_UPLOADED_AT,
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn a_record_naming_an_upload_makes_it_publicly_readable() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (blob, iri) = uploaded(&h, user, &cookie, png()).await;
+    let path = path_in_pod(&iri);
+    assert!(!anonymous_reads(&h, &path).await, "private until named");
+
+    post(&h, &cookie, "3kaaaaaaaaaaa", &[blob]).await;
+    assert!(anonymous_reads(&h, &path).await, "public once named (D12)");
+}
+
+#[tokio::test]
+async fn an_existing_acl_on_the_upload_is_never_rewritten() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (blob, iri) = uploaded(&h, user, &cookie, png()).await;
+    let path = path_in_pod(&iri);
+    let acl = format!(
+        "@prefix acl: <http://www.w3.org/ns/auth/acl#> .
+<#owner> a acl:Authorization ; acl:agent <https://alice.{BASE}/profile#me> ;
+    acl:accessTo <{iri}> ; acl:mode acl:Read, acl:Write, acl:Control ."
+    );
+    let put = pod(
+        &h,
+        "PUT",
+        &format!("{path}.acl"),
+        Some(&cookie),
+        Some(("text/turtle", acl.into_bytes())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}: {}", put.status, put.text());
+    let before = pod(&h, "GET", &format!("{path}.acl"), Some(&cookie), None).await;
+
+    post(&h, &cookie, "3kaaaaaaaaaaa", &[blob]).await;
+    let after = pod(&h, "GET", &format!("{path}.acl"), Some(&cookie), None).await;
+    assert_eq!(after.body, before.body, "the member's .acl is theirs");
+    assert!(!anonymous_reads(&h, &path).await);
+}
+
+#[tokio::test]
+async fn an_unmarked_file_with_the_same_digest_is_never_granted() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (blob, _) = uploaded(&h, user, &cookie, png()).await;
+    let put = pod(
+        &h,
+        "PUT",
+        "/~/photos/a.png",
+        Some(&cookie),
+        Some(("image/png", png())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}: {}", put.status, put.text());
+
+    post(&h, &cookie, "3kaaaaaaaaaaa", &[blob]).await;
+    assert!(!anonymous_reads(&h, "/~/photos/a.png").await);
+}
+
+#[tokio::test]
+async fn with_media_off_a_record_naming_a_file_a_solid_app_marked_grants_nothing() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let path = format!("/~/media/{}", brolly_mastodon::status_id::mint_note_id());
+    let iri = format!("https://alice.{BASE}{path}");
+    let put = pod(
+        &h,
+        "PUT",
+        &path,
+        Some(&cookie),
+        Some(("image/png", bytes.clone())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}: {}", put.status, put.text());
+    let meta = pod(
+        &h,
+        "PUT",
+        &format!("{path}.meta"),
+        Some(&cookie),
+        Some((
+            "text/turtle",
+            mark_turtle(
+                &iri,
+                brolly_domain::vocab::BROLLY_VIA_ATPROTO,
+                "2026-12-01T00:00:00.000Z",
+            ),
+        )),
+    )
+    .await;
+    assert!(meta.status.is_success(), "{}: {}", meta.status, meta.text());
+
+    let blob = json!({
+        "$type": "blob",
+        "ref": {"$link": brolly_atproto::blob::cid_of(&digest_of(&bytes)).unwrap()},
+        "mimeType": "image/png",
+        "size": bytes.len(),
+    });
+    post(&h, &cookie, "3kaaaaaaaaaaa", &[blob]).await;
+    assert!(!anonymous_reads(&h, &path).await);
+}

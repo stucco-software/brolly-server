@@ -150,6 +150,7 @@ async fn an_atproto_profile_write_is_visible_to_activitypub() {
             ),
             &webid::webid("alice", BASE),
             &webid::profile_document("alice", BASE),
+            false,
         )
     })
     .expect("ingest");
@@ -231,6 +232,7 @@ async fn an_unmapped_lexicon_does_not_touch_the_shared_profile() {
             &record_iri,
             &webid::webid("alice", BASE),
             &webid::profile_document("alice", BASE),
+            false,
         )
     })
     .expect("an unmapped lexicon still ingests");
