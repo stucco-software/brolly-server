@@ -100,6 +100,10 @@ pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 /// not a product tier: it bounds the damage one grant can do.
 pub const DEFAULT_POD_QUOTA_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// `uploadBlob`'s instance limit (stage 4d, spec P4): 100 MB.
+/// `BROLLY_MAX_BLOB_BYTES` overrides it.
+pub const DEFAULT_MAX_BLOB_BYTES: u64 = 100_000_000;
+
 /// What is wrong with a string that is not a size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SizeError {

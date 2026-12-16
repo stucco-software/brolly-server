@@ -29,6 +29,7 @@ mod follow_lifecycle;
 pub mod internal_api;
 pub mod mastodon_api;
 pub mod mastodon_oauth;
+pub mod media;
 pub mod member_locks;
 pub mod outbox;
 pub mod pod;
@@ -134,6 +135,12 @@ pub struct AppState {
     /// place, so the test harnesses can run either way
     /// (`BROLLY_TEST_PROFILE_SYNC=1`).
     pub profile_sync: bool,
+    /// Whether media flows between the protocols (stage 4d). `main` sets it
+    /// from [`media::MEDIA_SYNC`]; tests from `BROLLY_TEST_MEDIA_SYNC=1`.
+    pub media_sync: bool,
+    /// `uploadBlob`'s size limit. `BROLLY_MAX_BLOB_BYTES`, read once in
+    /// `main`; defaults to `media::DEFAULT_MAX_BLOB_BYTES`.
+    pub max_blob_bytes: u64,
     /// The recovery pass's relocation bounds (stage 4c, H10): permits for
     /// the relocations in flight, the half's budget, each one's timeout. See
     /// [`recovery::Relocations`].

@@ -163,6 +163,8 @@ async fn harness_with((issuer_discovery, issuer_jwks, webid_documents): RemoteLo
             member_locks: Default::default(),
             one_write_path: brolly_test_support::one_write_path(),
             profile_sync: brolly_test_support::profile_sync(),
+            media_sync: brolly_test_support::media_sync(),
+            max_blob_bytes: brolly_domain::media::DEFAULT_MAX_BLOB_BYTES,
             relocations: Default::default(),
             layout_cutover_ms: 0,
             stores,

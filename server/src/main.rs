@@ -121,6 +121,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(brolly_domain::media::DEFAULT_POD_QUOTA_BYTES);
+    // And `uploadBlob`'s limit (stage 4d, P4), the same way.
+    let max_blob_bytes = std::env::var("BROLLY_MAX_BLOB_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(brolly_domain::media::DEFAULT_MAX_BLOB_BYTES);
 
     // A development switch (ADR 0023): the WebID fetcher may read plain
     // `http://` documents from loopback and private addresses, so an agent
@@ -213,6 +218,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         one_write_path: brolly_server::record_write::ONE_WRITE_PATH,
         // One profile's switch (stage 4c, part e, P7).
         profile_sync: brolly_server::profile_sync::PROFILE_SYNC,
+        // Media's switch (stage 4d, P11).
+        media_sync: brolly_server::media::MEDIA_SYNC,
+        max_blob_bytes,
         relocations: Default::default(),
         layout_cutover_ms,
         stores: std::sync::Arc::new(stores),

@@ -61,6 +61,7 @@ async fn harness_with(appview: Option<std::sync::Arc<brolly_server::appview::App
         None,
         brolly_test_support::one_write_path(),
         brolly_test_support::profile_sync(),
+        brolly_test_support::media_sync(),
     )
     .await
 }
@@ -74,6 +75,7 @@ async fn harness_with_cutover(cutover_ms: i64) -> Harness {
         Some(cutover_ms),
         brolly_test_support::one_write_path(),
         brolly_test_support::profile_sync(),
+        brolly_test_support::media_sync(),
     )
     .await
 }
@@ -81,7 +83,14 @@ async fn harness_with_cutover(cutover_ms: i64) -> Harness {
 /// XRPC writes through stage 4c's one sequence, whatever the environment
 /// says: the sequence's own tests.
 async fn harness_with_one_write_path() -> Harness {
-    harness_built(None, None, true, brolly_test_support::profile_sync()).await
+    harness_built(
+        None,
+        None,
+        true,
+        brolly_test_support::profile_sync(),
+        brolly_test_support::media_sync(),
+    )
+    .await
 }
 
 /// XRPC writes through the old repo-first path, whatever the environment
@@ -89,7 +98,14 @@ async fn harness_with_one_write_path() -> Harness {
 /// and recovery-pass tests whose setup only the old path builds, which are
 /// rebuilt by hand then (each says so).
 async fn harness_with_old_path() -> Harness {
-    harness_built(None, None, false, brolly_test_support::profile_sync()).await
+    harness_built(
+        None,
+        None,
+        false,
+        brolly_test_support::profile_sync(),
+        brolly_test_support::media_sync(),
+    )
+    .await
 }
 
 /// The harness: an AppView or none, a cutover or now, and the one write
@@ -99,6 +115,7 @@ async fn harness_built(
     cutover_ms: Option<i64>,
     one_write_path: bool,
     profile_sync: bool,
+    media_sync: bool,
 ) -> Harness {
     let db = brolly_test_support::postgres().await;
     db::MIGRATOR.run(&db.pool).await.expect("migrations");
@@ -145,6 +162,8 @@ async fn harness_built(
         member_locks: Default::default(),
         one_write_path,
         profile_sync,
+        media_sync,
+        max_blob_bytes: brolly_domain::media::DEFAULT_MAX_BLOB_BYTES,
         relocations: Default::default(),
         layout_cutover_ms,
         stores: std::sync::Arc::clone(&stores),
@@ -1474,7 +1493,15 @@ async fn a_blob_ref_round_trips_through_the_handler() {
     // H at the endpoint: a `$blob` ref lands as a CID link in the record's
     // block — asserted against the block itself in the repo tests — and the
     // record reads back as the JSON that named it (1, H).
-    let h = harness().await;
+    // Pinned media off: the record names a blob ref nobody uploaded (stage 4d).
+    let h = harness_built(
+        None,
+        None,
+        brolly_test_support::one_write_path(),
+        brolly_test_support::profile_sync(),
+        false,
+    )
+    .await;
     let (_, cookie) = a_member(&h, "alice").await;
 
     let created = post_json(
@@ -1521,7 +1548,15 @@ async fn a_profile_read_and_written_back_commits_the_same_record() {
     // H1: bsky.app's profile editor reads the record and writes it back. The
     // regression check is the `$link` read-back (the old code emitted a bare
     // string); the CID check then holds that writing it back is a no-op update.
-    let h = harness().await;
+    // Pinned media off: an unuploaded avatar, which the projection would strip (stage 4d).
+    let h = harness_built(
+        None,
+        None,
+        brolly_test_support::one_write_path(),
+        brolly_test_support::profile_sync(),
+        false,
+    )
+    .await;
     let (_, cookie) = a_member(&h, "alice").await;
     let put = |record: serde_json::Value| {
         let h = &h;
@@ -8186,7 +8221,15 @@ async fn a_crafted_field_name_serves_as_exactly_its_own_triples() {
 #[tokio::test]
 async fn a_hard_record_reads_back_through_turtle_as_get_record_answers() {
     // H4's fidelity requirement, the Turtle half (the JSON half is Task 3.2).
-    let h = harness().await;
+    // Pinned media off: `a_hard_record()` names a blob nobody uploaded (stage 4d).
+    let h = harness_built(
+        None,
+        None,
+        brolly_test_support::one_write_path(),
+        brolly_test_support::profile_sync(),
+        false,
+    )
+    .await;
     let (_, cookie) = a_member(&h, "alice").await;
     create(&h, &cookie, "com.example.thing", &tid(1), a_hard_record()).await;
     assert_eq!(
@@ -8818,7 +8861,15 @@ fn pod_head_in(pod: &brolly_store::resources::Pod) -> Option<brolly_atproto::hea
 
 #[tokio::test]
 async fn a_record_answers_json_when_json_is_preferred_and_turtle_otherwise() {
-    let h = harness().await;
+    // Pinned media off: `a_hard_record()` names a blob nobody uploaded (stage 4d).
+    let h = harness_built(
+        None,
+        None,
+        brolly_test_support::one_write_path(),
+        brolly_test_support::profile_sync(),
+        false,
+    )
+    .await;
     let (_, cookie) = a_member(&h, "alice").await;
     create(&h, &cookie, "com.example.thing", &tid(1), a_hard_record()).await;
     let path = path_of("com.example.thing", &tid(1));
@@ -11891,7 +11942,9 @@ const AVATAR_LINK: &str = "bafkreiccldh766hwcnuxnf2wh6jgzepf2nlu2lvcllt63eww5p6c
 
 /// Both switches named.
 async fn harness_with_switches(one_write_path: bool, profile_sync: bool) -> Harness {
-    harness_built(None, None, one_write_path, profile_sync).await
+    // Pinned media off: these tests write `avatar()`, a blob ref nobody
+    // uploaded, which verification would refuse (stage 4d).
+    harness_built(None, None, one_write_path, profile_sync, false).await
 }
 
 /// One profile on, on whichever write path the run names (†).

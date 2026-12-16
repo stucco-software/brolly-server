@@ -32,6 +32,12 @@ pub fn profile_sync() -> bool {
     std::env::var("BROLLY_TEST_PROFILE_SYNC").is_ok_and(|value| value == "1")
 }
 
+/// Whether this run turns on media (stage 4d): `BROLLY_TEST_MEDIA_SYNC=1`.
+/// The switch production flips is `media::MEDIA_SYNC`.
+pub fn media_sync() -> bool {
+    std::env::var("BROLLY_TEST_MEDIA_SYNC").is_ok_and(|value| value == "1")
+}
+
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};

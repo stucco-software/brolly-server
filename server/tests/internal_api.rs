@@ -81,6 +81,8 @@ async fn harness_with(
         member_locks: Default::default(),
         one_write_path: brolly_test_support::one_write_path(),
         profile_sync: brolly_test_support::profile_sync(),
+        media_sync: brolly_test_support::media_sync(),
+        max_blob_bytes: brolly_domain::media::DEFAULT_MAX_BLOB_BYTES,
         relocations: Default::default(),
         layout_cutover_ms: 0,
         stores: std::sync::Arc::new(brolly_server::open_stores(dir.path(), 4, 60).expect("stores")),
