@@ -2520,3 +2520,120 @@ async fn with_media_off_a_bluesky_avatar_never_reaches_the_webid() {
     assert_eq!(put.status, StatusCode::OK, "{}", put.text());
     assert!(profile_iris(&h, user, brolly_domain::vocab::FOAF_DEPICTION).is_empty());
 }
+
+// --- a Solid write to a current target (Task 5.3, P8) --------------------------
+
+#[tokio::test]
+async fn replacing_the_bytes_of_the_depiction_republishes_with_the_new_cid() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let first = png_of(1);
+    let avatar = public_png(&h, &cookie, "/~/me.png", first.clone()).await;
+    let r = patch_profile(
+        &h,
+        &cookie,
+        brolly_domain::vocab::FOAF_DEPICTION,
+        &format!("<{avatar}>"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let cid_of = |bytes: &[u8]| brolly_atproto::blob::cid_of(&digest_of(bytes)).unwrap();
+    let first_cid = cid_of(&first);
+    profile_record_until(&h, |r| r["avatar"]["ref"]["$link"] == json!(first_cid)).await;
+
+    let second = png_of(2);
+    let put = pod(
+        &h,
+        "PUT",
+        "/~/me.png",
+        Some(&cookie),
+        Some(("image/png", second.clone())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+    let second_cid = cid_of(&second);
+    profile_record_until(&h, |r| r["avatar"]["ref"]["$link"] == json!(second_cid)).await;
+}
+
+#[tokio::test]
+async fn making_the_depictions_acl_public_publishes_an_avatar() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let bytes = png();
+    let put = pod(
+        &h,
+        "PUT",
+        "/~/me.png",
+        Some(&cookie),
+        Some(("image/png", bytes.clone())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+    let target = format!("https://alice.{BASE}/~/me.png");
+    let r = patch_profile(
+        &h,
+        &cookie,
+        brolly_domain::vocab::FOAF_DEPICTION,
+        &format!("<{target}>"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    // Private so far: nothing to project.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        profile_record(&h)
+            .await
+            .and_then(|r| r.get("avatar").cloned())
+            .is_none()
+    );
+
+    // The same ACL `public_png` writes, on its own.
+    let acl = format!(
+        "@prefix acl: <http://www.w3.org/ns/auth/acl#> .
+<#owner> a acl:Authorization ; acl:agent <https://alice.{BASE}/profile#me> ;
+    acl:accessTo <{target}> ; acl:mode acl:Read, acl:Write, acl:Control .
+<#public> a acl:Authorization ; acl:agentClass <http://xmlns.com/foaf/0.1/Agent> ;
+    acl:accessTo <{target}> ; acl:mode acl:Read ."
+    );
+    let put = pod(
+        &h,
+        "PUT",
+        "/~/me.png.acl",
+        Some(&cookie),
+        Some(("text/turtle", acl.into_bytes())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+    let cid = brolly_atproto::blob::cid_of(&digest_of(&bytes)).unwrap();
+    profile_record_until(&h, |r| r["avatar"]["ref"]["$link"] == json!(cid)).await;
+}
+
+#[tokio::test]
+async fn a_write_to_another_file_publishes_nothing() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let avatar = public_png(&h, &cookie, "/~/me.png", png_of(1)).await;
+    let r = patch_profile(
+        &h,
+        &cookie,
+        brolly_domain::vocab::FOAF_DEPICTION,
+        &format!("<{avatar}>"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    profile_record_until(&h, |r| r.get("avatar").is_some()).await;
+    // Let the detached publish settle, then count.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let before = commits(&h.db.pool).await.len();
+    let put = pod(
+        &h,
+        "PUT",
+        "/~/other.png",
+        Some(&cookie),
+        Some(("image/png", png_of(2))),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(commits(&h.db.pool).await.len(), before);
+}

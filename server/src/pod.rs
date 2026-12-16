@@ -1701,7 +1701,11 @@ pub async fn put(
             Ok(r) => r,
             Err(response) => return response,
         };
-        return put_buffered(&state, &request, &headers, &path, body).await;
+        let response = put_buffered(&state, &request, &headers, &path, body).await;
+        if response.status().is_success() {
+            after_target_write(&state, &request, &path).await;
+        }
+        return response;
     }
     // 3. A binary: resolve, then the quota (a declared length over the room
     //    is the 507 it always was, still before WAC and the type), then
@@ -1769,7 +1773,14 @@ pub async fn put(
     })
     .await;
     match placed {
-        Ok((_staged, written)) => put_answer(&target, &path, written),
+        Ok((_staged, written)) => {
+            let landed = written.is_ok();
+            let response = put_answer(&target, &path, written);
+            if landed {
+                after_target_write(&state, &target, &path).await;
+            }
+            response
+        }
         Err(e) => {
             tracing::error!(error = %e, "a streamed write panicked");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -2180,7 +2191,7 @@ pub async fn patch(
     // WAC, the preconditions, the patch and the write, in one transaction.
     // The two content-type refusals above come first: RFC 9110 §13.2.1
     // evaluates a precondition only when the request would otherwise succeed.
-    match ldp::patch_if(
+    let patched = ldp::patch_if(
         &request.pod,
         &request.base,
         &path,
@@ -2189,7 +2200,11 @@ pub async fn patch(
         &request.storage_root,
         &preconditions(&headers),
         &finish,
-    ) {
+    );
+    if patched.is_ok() {
+        after_target_write(&state, &request, &path).await;
+    }
+    match patched {
         // H4: creation and modification are not indistinguishable on the
         // wire. The `Link` set is the same one a creating `PUT` sends, so a
         // client that just made a resource learns its kind and where its
@@ -2224,6 +2239,28 @@ pub async fn patch(
     }
 }
 
+/// A Solid write that changed a current profile picture, or its `.acl`,
+/// without touching the WebID still reaches Bluesky (stage 4d, P8). Ancestor
+/// ACLs aren't watched (the spec's "Where this has to guess"). The pod's
+/// owner (`request.user`) is who publishes, whoever wrote.
+async fn after_target_write(state: &AppState, request: &PodRequest, path: &str) {
+    if !(state.profile_sync && state.media_sync) {
+        return;
+    }
+    let written = format!("{}{path}", request.base);
+    let target = ldp::governed(path)
+        .map(|p| format!("{}{p}", request.base))
+        .unwrap_or(written);
+    let id = webid::webid(&request.user.username, &state.base_domain);
+    let document = webid::profile_document(&request.user.username, &state.base_domain);
+    let media = brolly_solid::profile::media(&request.pod.read_store(), &id, &document);
+    if media.depiction.as_deref() == Some(target.as_str())
+        || media.image.as_deref() == Some(target.as_str())
+    {
+        crate::profile_sync::republish(state, &request.user).await;
+    }
+}
+
 /// `DELETE /~/*path`
 pub async fn delete(
     State(state): State<AppState>,
@@ -2245,7 +2282,10 @@ pub async fn delete(
         &request.storage_root,
         &preconditions(&headers),
     ) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            after_target_write(&state, &request, &path).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(LdpError::Undeletable) => refuse_deletion(&request, &path),
         Err(e) => ldp_error(e, request.authenticated, &request.apex),
     }
