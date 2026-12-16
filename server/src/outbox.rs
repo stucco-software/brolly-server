@@ -157,6 +157,10 @@ impl Refusal {
     }
 }
 
+/// The compose's own media are gone (spec P8, D23): the cleanup deleted
+/// them between the compose resolving its `media_ids` and this write.
+pub const MEDIA_GONE: &str = "a composed attachment is no longer in the pod";
+
 /// What went wrong publishing.
 #[derive(Debug)]
 pub enum DeliverError {
@@ -164,6 +168,9 @@ pub enum DeliverError {
     Refused(Refusal),
     /// Storing the author's copy failed.
     Failed,
+    /// A medium the compose minted was gone by the write (stage 4d, P8):
+    /// nothing was stored or sent.
+    MediaGone,
 }
 
 /// Is `iri` exactly one minted segment directly under `prefix`?
@@ -274,7 +281,7 @@ pub async fn publish(
         Err(DeliverError::Refused(refusal)) => {
             (StatusCode::BAD_REQUEST, refusal.describe()).into_response()
         }
-        Err(DeliverError::Failed) => server_error(),
+        Err(DeliverError::Failed | DeliverError::MediaGone) => server_error(),
     }
 }
 
@@ -362,6 +369,9 @@ pub async fn deliver(
     // loop's first `.await`, and no member's delivery waits on the author's
     // lock.
     let deleting = activity["type"] == "Delete";
+    #[cfg(feature = "test-hooks")]
+    crate::record_write::seam::run_before_compose_write(author.id).await;
+    let check_media = state.media_sync;
     let stored = author_pod.write(|w| {
         if deleting {
             // The note goes first, read from this transaction before the
@@ -381,10 +391,21 @@ pub async fn deliver(
             brolly_activitypub::inbox::deliver(w, &author_outbox, activity, &received)
                 .map(|_| ())
                 .map_err(rollback)?;
-            grant_access(w, activity, &author.username, &state.base_domain)?;
+            grant_access(
+                w,
+                activity,
+                &author.username,
+                &state.base_domain,
+                check_media,
+            )?;
             follow_lifecycle::on_sent(w, actor, activity)
         }
     });
+    if let Err(StoreError::Invalid(why)) = &stored
+        && why == MEDIA_GONE
+    {
+        return Err(DeliverError::MediaGone);
+    }
     if let Err(e) = stored {
         let what = if deleting { "removing" } else { "storing" };
         tracing::error!(error = %e, "{what} the author's copy failed");
@@ -456,11 +477,16 @@ fn triple(graph: &str, subject: &str, predicate: &str, object: &str) -> Quad {
 /// named in a note is a privacy decision the server must not make (H6's
 /// avatar reasoning, one surface over). The member shares it with an `.acl`
 /// if they want it read.
+///
+/// With `check_media` (stage 4d, P8), every medium the compose minted must
+/// still be a binary in the pod, read inside this write: the cleanup may
+/// have taken it since the compose resolved its `media_ids`.
 fn grant_access(
     w: &mut PodWrite<'_>,
     activity: &Value,
     username: &str,
     base_domain: &str,
+    check_media: bool,
 ) -> Result<(), StoreError> {
     if activity["type"] != "Create"
         || !activity
@@ -488,7 +514,18 @@ fn grant_access(
         activity["id"].as_str().unwrap_or_default().to_string(),
         note["id"].as_str().unwrap_or_default().to_string(),
     ];
-    minted.extend(brolly_mastodon::compose::minted_media(note, &base));
+    let media = brolly_mastodon::compose::minted_media(note, &base);
+    if check_media {
+        for url in &media {
+            let present = w.meta(url)?.is_some_and(|meta| {
+                meta.kind == brolly_store::resources::Kind::NonRdfSource && meta.blob.is_some()
+            });
+            if !present {
+                return Err(StoreError::Invalid(MEDIA_GONE.into()));
+            }
+        }
+    }
+    minted.extend(media);
     for resource in minted {
         write_acl(w, &resource, &author, &grants)?;
     }

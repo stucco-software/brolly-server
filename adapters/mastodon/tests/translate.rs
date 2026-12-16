@@ -37,6 +37,7 @@ fn author() -> Author {
         discoverable: true,
         created_at: "2026-01-01T00:00:00Z".into(),
         avatar: None,
+        header: None,
     }
 }
 

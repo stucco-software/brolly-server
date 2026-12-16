@@ -1198,6 +1198,22 @@ pub mod seam {
 
     static BEFORE_POD_WRITE: Hooks = Mutex::new(BTreeMap::new());
     static AFTER_BUILD: Hooks = Mutex::new(BTreeMap::new());
+    static BEFORE_COMPOSE_WRITE: Hooks = Mutex::new(BTreeMap::new());
+
+    /// Run `hook` before each of `member`'s next `times` outbox writes
+    /// (`outbox::deliver`'s `Pod::write`; stage 4d, P8's compose re-check).
+    pub fn before_compose_write<F, Fut>(member: Uuid, times: usize, hook: F)
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        arm(&BEFORE_COMPOSE_WRITE, member, times, hook);
+    }
+
+    /// The outbox's seam. The map's lock is never held across the hook.
+    pub(crate) async fn run_before_compose_write(member: Uuid) {
+        fire(&BEFORE_COMPOSE_WRITE, member).await;
+    }
 
     /// Run `hook` before each of `member`'s next `times` step-6 pod writes.
     pub fn before_pod_write<F, Fut>(member: Uuid, times: usize, hook: F)

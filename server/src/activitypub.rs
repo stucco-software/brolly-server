@@ -102,21 +102,26 @@ async fn member_actor(state: &AppState, username: &str) -> Response {
     // the same projection one protocol over (spec 4, H6): the depiction
     // target, read beside the profile's own fields because the form does not
     // own it, emitted with no access check — a pointer, not bytes.
-    let (profile, depiction) = match state.stores.pod(user.id) {
+    let (profile, media) = match state.stores.pod(user.id) {
         Ok(pod) => {
             let read = pod.read_store();
             let webid = webid::webid(&user.username, &state.base_domain);
             let document = webid::profile_document(&user.username, &state.base_domain);
             (
                 brolly_solid::profile::read(&read, &webid, &document),
-                brolly_solid::profile::depiction(&read, &webid, &document),
+                brolly_solid::profile::media(&read, &webid, &document),
             )
         }
         Err(e) => {
             tracing::warn!(error = %e, user = %user.id, "pod unavailable; serving actor without profile");
-            (brolly_solid::profile::Profile::blank(), None)
+            (
+                brolly_solid::profile::Profile::blank(),
+                brolly_solid::profile::Media::default(),
+            )
         }
     };
+    // The header (stage 4d, P8): `as:image`, only with media on.
+    let image = media.image.filter(|_| state.media_sync);
 
     json_response(
         ACTIVITY_JSON,
@@ -126,7 +131,8 @@ async fn member_actor(state: &AppState, username: &str) -> Response {
             &keys.public_key_pem,
             &profile.display_name,
             &profile.bio,
-            depiction.as_deref(),
+            media.depiction.as_deref(),
+            image.as_deref(),
             actor::Flags {
                 locked: profile.locked,
                 bot: profile.bot,

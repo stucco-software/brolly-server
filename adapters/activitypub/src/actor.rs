@@ -77,6 +77,7 @@ pub fn person(
     name: &str,
     summary: &str,
     icon: Option<&str>,
+    image: Option<&str>,
     flags: Flags,
 ) -> Value {
     use brolly_identity::webid;
@@ -123,6 +124,11 @@ pub fn person(
     // image.
     if let Some(icon) = icon {
         document["icon"] = json!({"type": "Image", "url": icon});
+    }
+    // The header (stage 4d, P8): the member's `as:image` target, absent
+    // without one, for the same reason.
+    if let Some(image) = image {
+        document["image"] = json!({"type": "Image", "url": image});
     }
     document
 }
@@ -248,7 +254,7 @@ mod tests {
 
     #[test]
     fn a_persons_collections_are_all_on_their_own_host() {
-        let actor = person("alice", BASE, PEM, "", "", None, Flags::default());
+        let actor = person("alice", BASE, PEM, "", "", None, None, Flags::default());
         for field in ["id", "inbox", "outbox", "followers", "following"] {
             let value = actor[field].as_str().expect(field);
             assert!(
@@ -260,7 +266,7 @@ mod tests {
 
     #[test]
     fn the_shared_inbox_is_the_instances_and_the_personal_one_is_not() {
-        let actor = person("alice", BASE, PEM, "", "", None, Flags::default());
+        let actor = person("alice", BASE, PEM, "", "", None, None, Flags::default());
         assert_eq!(actor["inbox"], "https://alice.brolly.id/inbox");
         assert_eq!(
             actor["endpoints"]["sharedInbox"], "https://brolly.id/inbox",
@@ -270,7 +276,7 @@ mod tests {
 
     #[test]
     fn a_person_names_its_webid() {
-        let actor = person("alice", BASE, PEM, "", "", None, Flags::default());
+        let actor = person("alice", BASE, PEM, "", "", None, None, Flags::default());
         assert_eq!(actor["webid"], "https://alice.brolly.id/profile#me");
         let context = actor["@context"].to_string();
         assert!(
@@ -283,7 +289,7 @@ mod tests {
     fn an_empty_name_is_omitted_rather_than_blank() {
         // `"name": ""` renders as an empty display name; a missing one falls
         // back to the username.
-        let actor = person("alice", BASE, PEM, "", "", None, Flags::default());
+        let actor = person("alice", BASE, PEM, "", "", None, None, Flags::default());
         assert!(actor.get("name").is_none());
         assert!(actor.get("summary").is_none());
 
@@ -293,6 +299,7 @@ mod tests {
             PEM,
             "Alice Example",
             "Hello",
+            None,
             None,
             Flags::default(),
         );
@@ -307,7 +314,7 @@ mod tests {
         // client's own placeholder, where an empty one renders a broken
         // image. An `Image` object because that is the shape every
         // ActivityPub client reads an icon out of.
-        let bare = person("alice", BASE, PEM, "", "", None, Flags::default());
+        let bare = person("alice", BASE, PEM, "", "", None, None, Flags::default());
         assert!(bare.get("icon").is_none());
 
         let depicted = person(
@@ -317,6 +324,7 @@ mod tests {
             "",
             "",
             Some("https://alice.brolly.id/~/media/01J5ZP7WQC5V1TQ3M8BRFNV8HA"),
+            None,
             Flags::default(),
         );
         assert_eq!(depicted["icon"]["type"], "Image");
@@ -327,8 +335,28 @@ mod tests {
     }
 
     #[test]
+    fn the_image_is_the_header_iri_and_absent_without_one() {
+        let bare = person("alice", BASE, PEM, "", "", None, None, Flags::default());
+        assert!(bare.get("image").is_none());
+        let headed = person(
+            "alice",
+            BASE,
+            PEM,
+            "",
+            "",
+            None,
+            Some("https://alice.brolly.id/~/media/01J5ZP7WQC5V1TQ3M8BRFNV8HB"),
+            Flags::default(),
+        );
+        assert_eq!(
+            headed["image"],
+            json!({"type": "Image", "url": "https://alice.brolly.id/~/media/01J5ZP7WQC5V1TQ3M8BRFNV8HB"})
+        );
+    }
+
+    #[test]
     fn the_security_context_is_present_so_the_key_survives_processing() {
-        let actor = person("alice", BASE, PEM, "", "", None, Flags::default());
+        let actor = person("alice", BASE, PEM, "", "", None, None, Flags::default());
         let context = actor["@context"].to_string();
         assert!(context.contains("activitystreams"));
         assert!(
@@ -339,7 +367,7 @@ mod tests {
 
     #[test]
     fn the_key_id_is_the_actor_with_a_main_key_fragment() {
-        let actor = person("alice", BASE, PEM, "", "", None, Flags::default());
+        let actor = person("alice", BASE, PEM, "", "", None, None, Flags::default());
         assert_eq!(
             actor["publicKey"]["id"],
             "https://alice.brolly.id/actor#main-key"
@@ -358,6 +386,7 @@ mod tests {
             "",
             "",
             None,
+            None,
             Flags {
                 locked: true,
                 ..Default::default()
@@ -374,6 +403,7 @@ mod tests {
             PEM,
             "",
             "",
+            None,
             None,
             Flags {
                 bot: true,

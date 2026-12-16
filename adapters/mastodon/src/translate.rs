@@ -36,6 +36,9 @@ pub struct Author {
     /// and this projection making it for them is the privacy decision the
     /// spec says the server must not make.
     pub avatar: Option<String>,
+    /// The member's `as:image` target (stage 4d, P8), on the same terms as
+    /// [`Author::avatar`]; `None` with media off.
+    pub header: Option<String>,
 }
 
 /// Every spelling of the public collection that can arrive on the wire.
@@ -186,8 +189,9 @@ pub fn account(author: &Author, base_domain: &str) -> Value {
         // back.
         "avatar": author.avatar.clone(),
         "avatar_static": author.avatar.clone(),
-        "header": Value::Null,
-        "header_static": Value::Null,
+        // Stage 4d, P8: the `as:image` target, the same IRI twice, as the avatar.
+        "header": author.header.clone(),
+        "header_static": author.header.clone(),
         "locked": author.locked,
         "bot": author.bot,
         "discoverable": author.discoverable,

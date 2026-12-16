@@ -147,17 +147,20 @@ pub(crate) async fn author_for(state: &AppState, user: &User) -> translate::Auth
     // The depiction is read beside the profile's own fields (spec 4, H6): it
     // is member data the profile form does not own, so it never rides in
     // `Profile` — and the one read of the pod covers both.
-    let (profile, depiction) = match state.stores.pod(user.id) {
+    let (profile, media) = match state.stores.pod(user.id) {
         Ok(pod) => {
             let read = pod.read_store();
             let webid = webid::webid(&user.username, &state.base_domain);
             let document = webid::profile_document(&user.username, &state.base_domain);
             (
                 brolly_solid::profile::read(&read, &webid, &document),
-                brolly_solid::profile::depiction(&read, &webid, &document),
+                brolly_solid::profile::media(&read, &webid, &document),
             )
         }
-        Err(_) => (brolly_solid::profile::Profile::blank(), None),
+        Err(_) => (
+            brolly_solid::profile::Profile::blank(),
+            brolly_solid::profile::Media::default(),
+        ),
     };
     translate::Author {
         user_id: user.id,
@@ -173,7 +176,9 @@ pub(crate) async fn author_for(state: &AppState, user: &User) -> translate::Auth
         created_at: String::new(),
         // H6: emitted with no access check — the IRI is a pointer, not bytes,
         // and the bytes stay WAC-guarded at their own address.
-        avatar: depiction,
+        avatar: media.depiction,
+        // Stage 4d, P8: `as:image`, only with media on.
+        header: state.media_sync.then_some(media.image).flatten(),
     }
 }
 
@@ -1019,6 +1024,22 @@ pub async fn upload_media(
     // (spec 5a, R12).
     let recorded = brolly_domain::media::recorded_type(&media_type);
     let write_iri = iri.clone();
+    // Media (stage 4d, P3, P9): queued first, due in a day, so the cleanup
+    // finds the bytes whatever happens below; marked inside the write.
+    let marked = state.media_sync;
+    if marked
+        && let Err(e) = crate::media::queue(
+            &state.pool,
+            user.id,
+            &[staged.digest().to_string()],
+            time::OffsetDateTime::now_utc() + time::Duration::hours(24),
+            false,
+        )
+        .await
+    {
+        tracing::error!(error = %e, user = %user.id, "a media upload could not be queued");
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "Upload failed");
+    }
     let stored = crate::upload::with_placement(staged, user.id, move |staged| {
         let body = brolly_solid::ldp::Body::Binary(staged.meta(recorded.clone()));
         pod.write(|w| {
@@ -1037,8 +1058,17 @@ pub async fn upload_media(
                 brolly_solid::ldp::LdpError::BlobMissing => StoreError::BlobMissing,
                 e => StoreError::Backend(e.to_string()),
             })?;
-            if let Some(text) = alt.as_deref() {
-                w.set_description(&write_iri, &[alt_text_quad(&write_iri, text)])?;
+            let mark =
+                marked.then(|| brolly_store::media::Mark::now(brolly_store::media::Via::Mastodon));
+            // With media off, a `.meta` only when there is alt text, as before.
+            if alt.is_some() || mark.is_some() {
+                let quads = brolly_store::media::description(
+                    &*w,
+                    &write_iri,
+                    alt.as_deref(),
+                    mark.as_ref(),
+                )?;
+                w.set_description(&write_iri, &quads)?;
             }
             Ok(())
         })
@@ -1075,19 +1105,6 @@ pub async fn upload_media(
         )),
     )
         .into_response()
-}
-
-/// The triple recording an upload's alt text, in its `.meta`'s graph — the
-/// description is the `.meta`'s content, about the upload (spec 5d, H6),
-/// which is why a member writing their own `.meta` can change it.
-fn alt_text_quad(iri: &str, text: &str) -> oxigraph_model::Quad {
-    use oxigraph_model::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
-    Quad::new(
-        NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(iri)),
-        NamedNode::new_unchecked(brolly_domain::vocab::BROLLY_ALT_TEXT),
-        Term::Literal(Literal::new_simple_literal(text)),
-        GraphName::NamedNode(NamedNode::new_unchecked(format!("{iri}.meta"))),
-    )
 }
 
 /// True when a stored binary's type is one an attachment may be. The
@@ -1186,7 +1203,10 @@ pub async fn update_media(
             if !upload.is_some_and(|blob| is_attachment_type(&blob.media_type)) {
                 return Ok(false);
             }
-            w.set_description(&iri, &[alt_text_quad(&iri, text)])?;
+            // The description is the `.meta`'s content, about the upload
+            // (spec 5d, H6); the builder keeps any mark (stage 4d, P3).
+            let quads = brolly_store::media::description(&*w, &iri, Some(text), None)?;
+            w.set_description(&iri, &quads)?;
             Ok(true)
         });
         match appended {
@@ -1387,6 +1407,13 @@ pub async fn create_status(
         Err(crate::outbox::DeliverError::Refused(refusal)) => {
             return error(StatusCode::BAD_REQUEST, refusal.describe());
         }
+        // Stage 4d, P8: the cleanup took an attachment since it resolved.
+        Err(crate::outbox::DeliverError::MediaGone) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Validation failed: Media attachment not found",
+            );
+        }
         Err(crate::outbox::DeliverError::Failed) => {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1468,7 +1495,7 @@ pub async fn delete_status(
         Err(crate::outbox::DeliverError::Refused(refusal)) => {
             return error(StatusCode::BAD_REQUEST, refusal.describe());
         }
-        Err(crate::outbox::DeliverError::Failed) => {
+        Err(crate::outbox::DeliverError::Failed | crate::outbox::DeliverError::MediaGone) => {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Something went wrong. Try again.",
@@ -1494,36 +1521,266 @@ pub struct CredentialsUpdate {
     discoverable: Option<bool>,
 }
 
+/// axum's default body limit: today's bound on `update_credentials`' JSON
+/// and form bodies, kept under the route's larger multipart limit.
+pub(crate) const FORM_LIMIT: usize = 2 * 1024 * 1024;
+/// One multipart text field's bound (stage 4d, P8).
+const TEXT_FIELD_LIMIT: usize = 64 * 1024;
+
+/// The body, read as today (buffered) or left whole for the multipart reader.
+enum CredentialsBody {
+    Buffered(axum::body::Bytes),
+    Multipart(Box<axum::extract::Request>),
+}
+
+/// A multipart update's images, staged and typed (stage 4d, P8).
+#[derive(Default)]
+struct CredentialFiles {
+    avatar: Option<(brolly_store::blobs::Staged, String)>,
+    header: Option<(brolly_store::blobs::Staged, String)>,
+}
+
+impl CredentialFiles {
+    fn is_empty(&self) -> bool {
+        self.avatar.is_none() && self.header.is_none()
+    }
+}
+
+/// Today's parse, unchanged: `contains("json")` is JSON, anything else a
+/// form, each defaulting to "nothing set".
+fn parse_update(content_type: &str, body: &[u8]) -> CredentialsUpdate {
+    if content_type.contains("json") {
+        serde_json::from_slice(body).unwrap_or_default()
+    } else {
+        serde_urlencoded::from_bytes(body).unwrap_or_default()
+    }
+}
+
+/// A multipart flag's value.
+fn flag_value(text: &str) -> Option<bool> {
+    match text.trim() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Read a multipart `update_credentials` (stage 4d, P8): the text fields,
+/// bounded, and each image streamed into the blob store under the upload
+/// limit and the quota. Anything else is skipped, drained within the
+/// route's bound.
+async fn read_credentials_multipart(
+    state: &AppState,
+    user: &User,
+    request: axum::extract::Request,
+) -> Result<(CredentialsUpdate, CredentialFiles), Response> {
+    use axum::extract::FromRequest as _;
+    let mut multipart = axum::extract::Multipart::from_request(request, state)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let blobs = state
+        .stores
+        .blobs(user.id)
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed"))?;
+    let read_failed = |e: axum::extract::multipart::MultipartError| {
+        over_limit(&e).unwrap_or_else(|| error(e.status(), &e.body_text()))
+    };
+    let mut update = CredentialsUpdate::default();
+    let mut files = CredentialFiles::default();
+    let mut room = crate::pod::quota_room(state, user).await;
+    while let Some(mut field) = multipart.next_field().await.map_err(read_failed)? {
+        let name = field.name().unwrap_or_default().to_string();
+        match name.as_str() {
+            "display_name" | "note" | "locked" | "bot" | "discoverable" => {
+                let mut text = Vec::new();
+                while let Some(chunk) = field.chunk().await.map_err(read_failed)? {
+                    if text.len() + chunk.len() > TEXT_FIELD_LIMIT {
+                        return Err(error(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            &format!("Validation failed: {name} is too long"),
+                        ));
+                    }
+                    text.extend_from_slice(&chunk);
+                }
+                let text = String::from_utf8_lossy(&text).into_owned();
+                match name.as_str() {
+                    "display_name" => update.display_name = Some(text),
+                    "note" => update.note = Some(text),
+                    "locked" => update.locked = flag_value(&text),
+                    "bot" => update.bot = flag_value(&text),
+                    _ => update.discoverable = flag_value(&text),
+                }
+            }
+            "avatar" | "header" => {
+                let label = if name == "avatar" { "Avatar" } else { "Header" };
+                let media_type = field
+                    .content_type()
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let bare = brolly_domain::syntax::media_type_of(&media_type);
+                if !brolly_domain::media::is_allowed_media_type(bare) || !bare.starts_with("image/")
+                {
+                    return Err(error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &format!("Validation failed: {label} content type is invalid"),
+                    ));
+                }
+                let limits = crate::upload::Limits {
+                    size: state.max_upload_bytes as u64,
+                    quota_room: room,
+                };
+                let chunks = futures_util::stream::unfold(field, |mut field| async move {
+                    field.chunk().await.transpose().map(|chunk| (chunk, field))
+                });
+                let staged =
+                    match crate::upload::stream_blob(Box::pin(chunks), &blobs, limits, None, |_| {
+                        Ok(())
+                    })
+                    .await
+                    {
+                        Ok(staged) => staged,
+                        Err(crate::upload::UploadError::Interrupted(e)) => {
+                            return Err(read_failed(e));
+                        }
+                        Err(crate::upload::UploadError::TooLarge { .. }) => {
+                            return Err(error(
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "Request payload is too large",
+                            ));
+                        }
+                        Err(crate::upload::UploadError::OverQuota) => {
+                            return Err(error(
+                                StatusCode::INSUFFICIENT_STORAGE,
+                                "The pod is at its quota",
+                            ));
+                        }
+                        Err(crate::upload::UploadError::Idle) => {
+                            return Err(error(StatusCode::REQUEST_TIMEOUT, "Upload stalled"));
+                        }
+                        Err(e) => {
+                            tracing::error!(error = ?e, "a profile image upload failed");
+                            return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed"));
+                        }
+                    };
+                if staged.byte_size() == 0 {
+                    continue;
+                }
+                // The second image has the room the first left.
+                room = room.map(|r| r.saturating_sub(staged.byte_size()));
+                let recorded = brolly_domain::media::recorded_type(&media_type);
+                if name == "avatar" {
+                    files.avatar = Some((staged, recorded));
+                } else {
+                    files.header = Some((staged, recorded));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((update, files))
+}
+
+/// The digest of the file `target` names in the member's pod, if it is one.
+fn digest_at(r: &impl PodRead, target: &str) -> Option<String> {
+    r.meta(target).ok().flatten()?.blob.map(|b| b.digest)
+}
+
+/// Replace every `<webid> predicate ?o` in the profile document with
+/// `target`, or with nothing.
+fn point_profile_at(
+    w: &mut brolly_store::resources::PodWrite<'_>,
+    webid: &str,
+    document: &str,
+    predicate: &str,
+    target: Option<&str>,
+) -> Result<(), StoreError> {
+    use oxigraph_model::{GraphName, NamedNode, NamedNodeRef, NamedOrBlankNodeRef, Quad};
+    let old: Vec<Quad> = w
+        .quads_for_pattern(
+            Some(NamedOrBlankNodeRef::NamedNode(NamedNodeRef::new_unchecked(
+                webid,
+            ))),
+            Some(NamedNodeRef::new_unchecked(predicate)),
+            None,
+            Some(oxigraph_model::GraphNameRef::NamedNode(
+                NamedNodeRef::new_unchecked(document),
+            )),
+        )
+        .collect::<Result<_, _>>()
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+    w.remove_quads(&old)?;
+    if let Some(target) = target {
+        w.insert(&[Quad::new(
+            NamedNode::new_unchecked(webid),
+            NamedNode::new_unchecked(predicate),
+            NamedNode::new_unchecked(target),
+            GraphName::NamedNode(NamedNode::new_unchecked(document)),
+        )])?;
+    }
+    Ok(())
+}
+
 /// `PATCH /api/v1/accounts/update_credentials`
 ///
 /// Every field is optional and absent means *unchanged* — a client sending only
 /// `locked` must not blank the display name it did not mention.
+///
+/// With media on (stage 4d, P8), a multipart body may carry `avatar` and
+/// `header` images: each becomes a marked, public upload in `/~/media/`,
+/// and `foaf:depiction` or `as:image` points at it. JSON and form bodies are
+/// read and bounded exactly as before, in the same place: before the host
+/// and the credential are checked.
 pub async fn update_credentials(
     State(state): State<AppState>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
-    body: axum::body::Bytes,
+    request: axum::extract::Request,
 ) -> Response {
+    use axum::extract::FromRequest as _;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let multipart = state.media_sync && content_type.starts_with("multipart/form-data");
+    // Today's extractor, in today's place: before `wrong_host` and the auth
+    // check. `Limited` at FORM_LIMIT under the route's larger limit gives the
+    // same `LengthLimitError` rejection, so the same 413 and text (and a body
+    // that fails mid-read the same 400).
+    let body = if multipart {
+        CredentialsBody::Multipart(Box::new(request))
+    } else {
+        let limited = request
+            .map(|body| axum::body::Body::new(http_body_util::Limited::new(body, FORM_LIMIT)));
+        match axum::body::Bytes::from_request(limited, &state).await {
+            Ok(bytes) => CredentialsBody::Buffered(bytes),
+            Err(rejection) => return rejection.into_response(),
+        }
+    };
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    let (user, grant, _) = match authenticated(&state, &headers, &method, &uri).await {
+    let (user, grant, via) = match authenticated(&state, &headers, &method, &uri).await {
         Ok(member) => member,
         Err(refused) => return refused,
     };
     if !oauth::has_scope(&grant.scopes, "write:accounts") {
         return error(StatusCode::FORBIDDEN, "This action requires write scope");
     }
-
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or_default();
-    let update: CredentialsUpdate = if content_type.contains("json") {
-        serde_json::from_slice(&body).unwrap_or_default()
-    } else {
-        serde_urlencoded::from_bytes(&body).unwrap_or_default()
+    let (update, files) = match body {
+        // With media off a multipart body lands here and changes nothing
+        // (stage 4d, SPEC CONFLICT 7).
+        CredentialsBody::Buffered(bytes) => (
+            parse_update(&content_type, &bytes),
+            CredentialFiles::default(),
+        ),
+        CredentialsBody::Multipart(request) => {
+            match read_credentials_multipart(&state, &user, *request).await {
+                Ok(read) => read,
+                Err(refused) => return refused,
+            }
+        }
     };
 
     let Ok(pod) = state.stores.pod(user.id) else {
@@ -1531,6 +1788,49 @@ pub async fn update_credentials(
     };
     let id = webid::webid(&user.username, &state.base_domain);
     let document = webid::profile_document(&user.username, &state.base_domain);
+
+    // Media (stage 4d, P8, P9): the new images' digests are queued due in a
+    // day, and what they replace due now, before anything is placed.
+    if !files.is_empty() {
+        let read = pod.read_store();
+        let current = brolly_solid::profile::media(&read, &id, &document);
+        let mut replaced = Vec::new();
+        if files.avatar.is_some()
+            && let Some(digest) = current
+                .depiction
+                .as_deref()
+                .and_then(|t| digest_at(&read, t))
+        {
+            replaced.push(digest);
+        }
+        if files.header.is_some()
+            && let Some(digest) = current.image.as_deref().and_then(|t| digest_at(&read, t))
+        {
+            replaced.push(digest);
+        }
+        let new: Vec<String> = [&files.avatar, &files.header]
+            .into_iter()
+            .flatten()
+            .map(|(staged, _)| staged.digest().to_string())
+            .collect();
+        let now = time::OffsetDateTime::now_utc();
+        let queued = async {
+            crate::media::queue(
+                &state.pool,
+                user.id,
+                &new,
+                now + time::Duration::hours(24),
+                false,
+            )
+            .await?;
+            crate::media::queue(&state.pool, user.id, &replaced, now, false).await
+        }
+        .await;
+        if let Err(e) = queued {
+            tracing::error!(error = %e, user = %user.id, "a profile image could not be queued");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
+        }
+    }
 
     // One profile (stage 4c, part e, P2): a pending row before the pod
     // write. A flag-only call changes nothing Bluesky shows and publishes
@@ -1542,37 +1842,92 @@ pub async fn update_credentials(
             return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
         }
     };
-    let written = pod.write(|w| {
-        // Merge onto what is stored, so an absent field is untouched rather
-        // than reset. The predecessor's version of this is where `locked` went
-        // to die. Read in the same write, so nothing lands in between.
-        let before = brolly_solid::profile::read(&*w, &id, &document);
-        let media = brolly_solid::profile::media(&*w, &id, &document);
-        let mut profile = before.clone();
-        if let Some(name) = update.display_name {
-            profile.display_name = name;
+    let base = format!("https://{}.{}", user.username, state.base_domain);
+    let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
+    let subject = subject_for(&state, &user, &grant, via);
+    let images = [
+        (files.avatar.as_ref(), brolly_domain::vocab::FOAF_DEPICTION),
+        (files.header.as_ref(), brolly_domain::vocab::AS2_IMAGE),
+    ];
+    // Each image is placed before the write; a `BlobMissing` (identical
+    // bytes released in between) places again and retries the whole write,
+    // once (P1).
+    let mut written = Err(StoreError::BlobMissing);
+    for _ in 0..2 {
+        if let Some(e) = images
+            .iter()
+            .filter_map(|(file, _)| *file)
+            .find_map(|(staged, _)| staged.place().err())
+        {
+            written = Err(e);
+            break;
         }
-        if let Some(note) = update.note {
-            profile.bio = note;
+        written = pod.write(|w| {
+            // Merge onto what is stored, so an absent field is untouched rather
+            // than reset. The predecessor's version of this is where `locked` went
+            // to die. Read in the same write, so nothing lands in between.
+            let before = brolly_solid::profile::read(&*w, &id, &document);
+            let media = brolly_solid::profile::media(&*w, &id, &document);
+            for (file, predicate) in images {
+                let Some((staged, recorded)) = file else {
+                    continue;
+                };
+                let path = format!("/~/media/{}", status_id::mint_note_id());
+                let iri = format!("{base}{path}");
+                let body = brolly_solid::ldp::Body::Binary(staged.meta(recorded.clone()));
+                brolly_solid::ldp::put_in(
+                    w,
+                    &base,
+                    &path,
+                    &subject,
+                    &body,
+                    &root,
+                    &brolly_solid::conditional::Preconditions::NONE,
+                )
+                .map_err(|e| match e {
+                    brolly_solid::ldp::LdpError::BlobMissing => StoreError::BlobMissing,
+                    e => StoreError::Backend(e.to_string()),
+                })?;
+                let mark = brolly_store::media::Mark::now(brolly_store::media::Via::Mastodon);
+                let quads = brolly_store::media::description(&*w, &iri, None, Some(&mark))?;
+                w.set_description(&iri, &quads)?;
+                w.put(
+                    &format!("{iri}.acl"),
+                    brolly_store::resources::Content::Auxiliary(&brolly_store::media::public_acl(
+                        &iri, &id,
+                    )),
+                )?;
+                point_profile_at(w, &id, &document, predicate, Some(&iri))?;
+            }
+            let mut profile = before.clone();
+            if let Some(name) = update.display_name.clone() {
+                profile.display_name = name;
+            }
+            if let Some(note) = update.note.clone() {
+                profile.bio = note;
+            }
+            if let Some(locked) = update.locked {
+                profile.locked = locked;
+            }
+            if let Some(bot) = update.bot {
+                profile.bot = bot;
+            }
+            if let Some(discoverable) = update.discoverable {
+                profile.discoverable = discoverable;
+            }
+            brolly_solid::profile::write(w, &id, &document, &profile)?;
+            Ok((
+                (before, media),
+                (
+                    brolly_solid::profile::read(&*w, &id, &document),
+                    brolly_solid::profile::media(&*w, &id, &document),
+                ),
+            ))
+        });
+        if !matches!(written, Err(StoreError::BlobMissing)) {
+            break;
         }
-        if let Some(locked) = update.locked {
-            profile.locked = locked;
-        }
-        if let Some(bot) = update.bot {
-            profile.bot = bot;
-        }
-        if let Some(discoverable) = update.discoverable {
-            profile.discoverable = discoverable;
-        }
-        brolly_solid::profile::write(w, &id, &document, &profile)?;
-        Ok((
-            (before, media),
-            (
-                brolly_solid::profile::read(&*w, &id, &document),
-                brolly_solid::profile::media(&*w, &id, &document),
-            ),
-        ))
-    });
+    }
     let (before, after) = match written {
         Ok(read) => read,
         Err(e) => {
@@ -1581,6 +1936,7 @@ pub async fn update_credentials(
             return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
         }
     };
+    drop(files);
     crate::profile_sync::after_edit(
         &state,
         &user,
@@ -1592,6 +1948,129 @@ pub async fn update_credentials(
     .await;
 
     let author = author_for(&state, &user).await;
+    Json(translate::account(&author, &state.base_domain)).into_response()
+}
+
+/// `DELETE /api/v1/profile/avatar` (stage 4d, P8).
+pub async fn delete_profile_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    clear_profile_picture(
+        &state,
+        &headers,
+        &method,
+        &uri,
+        brolly_domain::vocab::FOAF_DEPICTION,
+    )
+    .await
+}
+
+/// `DELETE /api/v1/profile/header` (stage 4d, P8).
+pub async fn delete_profile_header(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    clear_profile_picture(
+        &state,
+        &headers,
+        &method,
+        &uri,
+        brolly_domain::vocab::AS2_IMAGE,
+    )
+    .await
+}
+
+/// The two profile `DELETE`s: with media off, the API's JSON 404 as the
+/// wildcard answered before, ahead of the host and auth checks. With it on,
+/// the WebID's `predicate` is removed, the old target queued due now, and
+/// the account answered.
+async fn clear_profile_picture(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    predicate: &str,
+) -> Response {
+    if !state.media_sync {
+        return not_found();
+    }
+    if wrong_host(state, headers) {
+        return not_found();
+    }
+    let (user, grant, _) = match authenticated(state, headers, method, uri).await {
+        Ok(member) => member,
+        Err(refused) => return refused,
+    };
+    if !oauth::has_scope(&grant.scopes, "write:accounts") {
+        return error(StatusCode::FORBIDDEN, "This action requires write scope");
+    }
+    let Ok(pod) = state.stores.pod(user.id) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
+    };
+    let id = webid::webid(&user.username, &state.base_domain);
+    let document = webid::profile_document(&user.username, &state.base_domain);
+    let ensured = match crate::profile_sync::before_edit(state, &user).await {
+        Ok(ensured) => ensured,
+        Err(e) => {
+            tracing::error!(error = %e, user = %user.id, "a profile edit's pending row could not be made; the edit is refused");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
+        }
+    };
+    let written = pod.write(|w| {
+        let before = brolly_solid::profile::read(&*w, &id, &document);
+        let media = brolly_solid::profile::media(&*w, &id, &document);
+        let old = if predicate == brolly_domain::vocab::FOAF_DEPICTION {
+            media.depiction.clone()
+        } else {
+            media.image.clone()
+        };
+        let old_digest = old.as_deref().and_then(|t| digest_at(&*w, t));
+        point_profile_at(w, &id, &document, predicate, None)?;
+        Ok((
+            old_digest,
+            (before, media),
+            (
+                brolly_solid::profile::read(&*w, &id, &document),
+                brolly_solid::profile::media(&*w, &id, &document),
+            ),
+        ))
+    });
+    let (old_digest, before, after) = match written {
+        Ok(read) => read,
+        Err(e) => {
+            crate::profile_sync::abandon(state, &user, ensured).await;
+            tracing::error!(error = %e, "clearing a profile picture failed");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
+        }
+    };
+    if let Some(digest) = old_digest
+        && let Err(e) = crate::media::queue(
+            &state.pool,
+            user.id,
+            &[digest],
+            time::OffsetDateTime::now_utc(),
+            false,
+        )
+        .await
+    {
+        // The cleanup's backfill (`media requeue`) finds it again.
+        tracing::warn!(error = %e, user = %user.id, "a cleared profile picture was not queued for cleanup");
+    }
+    crate::profile_sync::after_edit(
+        state,
+        &user,
+        ensured,
+        crate::profile_sync::Wrote::Replaced,
+        (&before.0, &before.1),
+        (&after.0, &after.1),
+    )
+    .await;
+    let author = author_for(state, &user).await;
     Json(translate::account(&author, &state.base_domain)).into_response()
 }
 
@@ -1937,9 +2416,32 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
         .route("/api/v1/media", upload.clone())
         .route("/api/v2/media", upload)
         .route("/api/v1/media/{id}", get(get_media).put(update_media))
+        // Two images and the text fields (stage 4d, P8): the multipart path
+        // is bounded as a whole; JSON and form bodies keep FORM_LIMIT inside.
         .route(
             "/api/v1/accounts/update_credentials",
-            axum::routing::patch(update_credentials),
+            axum::routing::patch(update_credentials).layer(axum::extract::DefaultBodyLimit::max(
+                2 * max_upload_bytes + FORM_LIMIT,
+            )),
+        )
+        // Registered always; with media off each answers the wildcard's 404
+        // first (stage 4d, P8). Every other method keeps the wildcard's 404,
+        // never axum's 405.
+        .route(
+            "/api/v1/profile/avatar",
+            axum::routing::delete(delete_profile_avatar)
+                .get(unmatched)
+                .post(unmatched)
+                .put(unmatched)
+                .patch(unmatched),
+        )
+        .route(
+            "/api/v1/profile/header",
+            axum::routing::delete(delete_profile_header)
+                .get(unmatched)
+                .post(unmatched)
+                .put(unmatched)
+                .patch(unmatched),
         )
         .route("/api/v1/follow_requests", get(follow_requests))
         .route("/api/v1/notifications", get(notifications))

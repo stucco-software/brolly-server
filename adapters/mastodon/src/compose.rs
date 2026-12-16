@@ -385,6 +385,7 @@ mod tests {
                 discoverable: true,
                 created_at: String::new(),
                 avatar: None,
+                header: None,
             };
             let status = crate::translate::status(&note, &author, "brolly.test");
             assert_eq!(

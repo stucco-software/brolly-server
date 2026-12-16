@@ -2637,3 +2637,527 @@ async fn a_write_to_another_file_publishes_nothing() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(commits(&h.db.pool).await.len(), before);
 }
+
+// --- Mastodon and ActivityPub (Task 5.4, P8) -----------------------------------
+
+const BOUNDARY: &str = "----brollymedia";
+
+/// One multipart part: a text field, or a file with its type.
+enum Part<'a> {
+    Text(&'a str, &'a str),
+    File(&'a str, &'a str, Vec<u8>),
+}
+
+fn multipart(parts: &[Part<'_>]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for part in parts {
+        match part {
+            Part::Text(name, value) => body.extend_from_slice(
+                format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
+            ),
+            Part::File(name, content_type, bytes) => {
+                body.extend_from_slice(
+                    format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"f\"\r\nContent-Type: {content_type}\r\n\r\n").as_bytes(),
+                );
+                body.extend_from_slice(bytes);
+                body.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    body
+}
+
+/// A Mastodon API request with a body.
+async fn mastodon_with(
+    h: &Harness,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    host: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Reply {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, host)
+        .header(header::CONTENT_TYPE, content_type);
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    send(h, request.body(Body::from(body)).unwrap()).await
+}
+
+/// A multipart `update_credentials`.
+async fn update_credentials(h: &Harness, token: &str, parts: &[Part<'_>]) -> Reply {
+    mastodon_with(
+        h,
+        "PATCH",
+        "/api/v1/accounts/update_credentials",
+        Some(token),
+        BASE,
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+        multipart(parts),
+    )
+    .await
+}
+
+/// A Mastodon media upload; its id and IRI.
+async fn mastodon_upload(
+    h: &Harness,
+    token: &str,
+    bytes: Vec<u8>,
+    alt: Option<&str>,
+) -> (String, String) {
+    let mut parts = vec![Part::File("file", "image/png", bytes)];
+    if let Some(alt) = alt {
+        parts.push(Part::Text("description", alt));
+    }
+    let r = mastodon_with(
+        h,
+        "POST",
+        "/api/v1/media",
+        Some(token),
+        BASE,
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+        multipart(&parts),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let json = r.json();
+    (
+        json["id"].as_str().unwrap().to_string(),
+        json["url"].as_str().unwrap().to_string(),
+    )
+}
+
+/// Whether `iri` has a `.meta` at all.
+fn has_meta(h: &Harness, user: uuid::Uuid, iri: &str) -> bool {
+    h.stores
+        .pod(user)
+        .unwrap()
+        .read(|r| r.meta(&format!("{iri}.meta")))
+        .unwrap()
+        .is_some()
+}
+
+fn alt_of(h: &Harness, user: uuid::Uuid, iri: &str) -> Option<String> {
+    h.stores
+        .pod(user)
+        .unwrap()
+        .read(|r| Ok(brolly_store::media::alt(r, iri)))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_mastodon_upload_is_marked_and_queued_with_media_on() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let bytes = png();
+    let (_, iri) = mastodon_upload(&h, &token, bytes.clone(), None).await;
+    let mark = mark_of(&h, user, &iri).expect("marked");
+    assert_eq!(mark.via, brolly_store::media::Via::Mastodon);
+    let (due_at, legacy) = queued(&h, user, &digest_of(&bytes)).await;
+    assert!(due_at > time::OffsetDateTime::now_utc() + time::Duration::hours(23));
+    assert!(!legacy);
+}
+
+#[tokio::test]
+async fn a_mastodon_upload_has_no_meta_without_alt_with_media_off() {
+    // Pinned media off: the behaviour under test is media off (stage 4d).
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let (_, iri) = mastodon_upload(&h, &token, png(), None).await;
+    assert!(!has_meta(&h, user, &iri));
+    let (_, with_alt) = mastodon_upload(&h, &token, png_of(1), Some("a cat")).await;
+    assert_eq!(alt_of(&h, user, &with_alt).as_deref(), Some("a cat"));
+    assert!(mark_of(&h, user, &with_alt).is_none());
+}
+
+#[tokio::test]
+async fn changing_alt_text_keeps_the_mark() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let (id, iri) = mastodon_upload(&h, &token, png(), Some("first")).await;
+    let r = mastodon_with(
+        &h,
+        "PUT",
+        &format!("/api/v1/media/{id}"),
+        Some(&token),
+        BASE,
+        "application/x-www-form-urlencoded",
+        b"description=second".to_vec(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(alt_of(&h, user, &iri).as_deref(), Some("second"));
+    assert_eq!(
+        mark_of(&h, user, &iri).map(|m| m.via),
+        Some(brolly_store::media::Via::Mastodon)
+    );
+}
+
+#[tokio::test]
+async fn multipart_update_credentials_sets_avatar_and_header_with_text_fields() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let r = update_credentials(
+        &h,
+        &token,
+        &[
+            Part::Text("display_name", "Alice Avatar"),
+            Part::File("avatar", "image/png", png_of(1)),
+            Part::File("header", "image/png", png_of(2)),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let account = r.json();
+    assert_eq!(account["display_name"], "Alice Avatar");
+    let avatar = account["avatar"].as_str().unwrap().to_string();
+    let header = account["header"].as_str().unwrap().to_string();
+    assert_eq!(account["header_static"], json!(header));
+    assert_ne!(avatar, header);
+    assert!(anonymous_reads(&h, &path_in_pod(&avatar)).await);
+    assert!(anonymous_reads(&h, &path_in_pod(&header)).await);
+    assert_eq!(
+        profile_iris(&h, user, brolly_domain::vocab::FOAF_DEPICTION),
+        std::slice::from_ref(&avatar)
+    );
+    assert_eq!(
+        profile_iris(&h, user, brolly_domain::vocab::AS2_IMAGE),
+        std::slice::from_ref(&header)
+    );
+    assert_eq!(actor(&h).await["image"]["url"], json!(header));
+}
+
+#[tokio::test]
+async fn multipart_avatar_only_updates_only_the_avatar() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let r = update_credentials(
+        &h,
+        &token,
+        &[
+            Part::Text("display_name", "Alice"),
+            Part::File("header", "image/png", png_of(2)),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let header = r.json()["header"].clone();
+    let r = update_credentials(&h, &token, &[Part::File("avatar", "image/png", png_of(1))]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let account = r.json();
+    assert!(account["avatar"].is_string());
+    assert_eq!(account["header"], header);
+    assert_eq!(account["display_name"], "Alice");
+}
+
+#[tokio::test]
+async fn a_non_image_avatar_is_422_with_the_mastodon_message() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let r = update_credentials(
+        &h,
+        &token,
+        &[Part::File(
+            "avatar",
+            "application/pdf",
+            b"%PDF-1.4".to_vec(),
+        )],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    assert_eq!(
+        r.json()["error"],
+        "Validation failed: Avatar content type is invalid"
+    );
+}
+
+#[tokio::test]
+async fn an_avatar_over_the_upload_limit_is_413() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let mut bytes = png();
+    bytes.resize(brolly_domain::media::MAX_UPLOAD_BYTES + 1, 7);
+    let r = update_credentials(&h, &token, &[Part::File("avatar", "image/png", bytes)]).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.text());
+}
+
+#[tokio::test]
+async fn a_mastodon_avatar_reaches_bluesky_when_eligible() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let mut bytes = png();
+    bytes.resize(10 * 1024, 7);
+    let r = update_credentials(
+        &h,
+        &token,
+        &[Part::File("avatar", "image/png", bytes.clone())],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let cid = brolly_atproto::blob::cid_of(&digest_of(&bytes)).unwrap();
+    profile_record_until(&h, |r| r["avatar"]["ref"]["$link"] == json!(cid)).await;
+}
+
+#[tokio::test]
+async fn the_previous_marked_avatar_is_queued_due_now() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let first = png_of(1);
+    let r = update_credentials(
+        &h,
+        &token,
+        &[Part::File("avatar", "image/png", first.clone())],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = update_credentials(&h, &token, &[Part::File("avatar", "image/png", png_of(2))]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let (due_at, _) = queued(&h, user, &digest_of(&first)).await;
+    assert!(due_at <= time::OffsetDateTime::now_utc());
+}
+
+#[tokio::test]
+async fn delete_profile_avatar_clears_it_and_answers_the_account() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let r = update_credentials(&h, &token, &[Part::File("avatar", "image/png", png())]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = mastodon(&h, "DELETE", "/api/v1/profile/avatar", &token).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.json()["avatar"].is_null());
+    assert!(profile_iris(&h, user, brolly_domain::vocab::FOAF_DEPICTION).is_empty());
+}
+
+#[tokio::test]
+async fn delete_profile_header_clears_it() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let r = update_credentials(&h, &token, &[Part::File("header", "image/png", png())]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = mastodon(&h, "DELETE", "/api/v1/profile/header", &token).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.json()["header"].is_null());
+    assert!(profile_iris(&h, user, brolly_domain::vocab::AS2_IMAGE).is_empty());
+}
+
+#[tokio::test]
+async fn delete_profile_avatar_is_404_with_media_off() {
+    for media in [false, true] {
+        let h = harness_with(brolly_test_support::one_write_path(), true, media).await;
+        let (user, _) = a_member(&h, "alice").await;
+        let token = mastodon_token(&h, user).await;
+        let not_found = json!({"error": "Record not found"});
+        if !media {
+            for token in [Some(token.as_str()), None] {
+                for path in ["/api/v1/profile/avatar", "/api/v1/profile/header"] {
+                    let r =
+                        mastodon_with(&h, "DELETE", path, token, BASE, "text/plain", vec![]).await;
+                    assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}: {}", r.text());
+                    assert_eq!(r.json(), not_found);
+                }
+            }
+        }
+        // Never 405, media on or off.
+        for method in ["GET", "POST", "PUT", "PATCH"] {
+            let r = mastodon_with(
+                &h,
+                method,
+                "/api/v1/profile/avatar",
+                Some(&token),
+                BASE,
+                "text/plain",
+                vec![],
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{method} (media {media})");
+            assert_eq!(r.json(), not_found);
+        }
+    }
+}
+
+#[tokio::test]
+async fn json_and_form_bodies_answer_as_before_with_media_on_and_off() {
+    for media in [false, true] {
+        let h = harness_with(brolly_test_support::one_write_path(), true, media).await;
+        let (user, _) = a_member(&h, "alice").await;
+        let token = mastodon_token(&h, user).await;
+        let uri = "/api/v1/accounts/update_credentials";
+        let r = mastodon_with(
+            &h,
+            "PATCH",
+            uri,
+            Some(&token),
+            BASE,
+            "application/json",
+            br#"{"display_name":"Json"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(r.json()["display_name"], "Json");
+        let r = mastodon_with(
+            &h,
+            "PATCH",
+            uri,
+            Some(&token),
+            BASE,
+            "application/x-www-form-urlencoded",
+            b"display_name=Form".to_vec(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(r.json()["display_name"], "Form");
+
+        let over = vec![b' '; 2 * 1024 * 1024 + 1];
+        let r = mastodon_with(
+            &h,
+            "PATCH",
+            uri,
+            Some(&token),
+            BASE,
+            "application/json",
+            over.clone(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            r.text(),
+            "Failed to buffer the request body: length limit exceeded"
+        );
+        // Before the host and the credential, as the extractor answered.
+        let r = mastodon_with(
+            &h,
+            "PATCH",
+            uri,
+            None,
+            &format!("alice.{BASE}"),
+            "application/json",
+            over,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            r.text(),
+            "Failed to buffer the request body: length limit exceeded"
+        );
+
+        let exact = vec![b' '; 2 * 1024 * 1024];
+        let r = mastodon_with(
+            &h,
+            "PATCH",
+            uri,
+            Some(&token),
+            BASE,
+            "application/json",
+            exact,
+        )
+        .await;
+        assert_ne!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "media {media}");
+    }
+}
+
+#[tokio::test]
+async fn with_media_off_a_multipart_body_changes_nothing_and_answers_200() {
+    // Pinned media off: SPEC CONFLICT 7 (stage 4d).
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let before = mastodon(&h, "GET", "/api/v1/accounts/verify_credentials", &token)
+        .await
+        .json();
+    let r = update_credentials(
+        &h,
+        &token,
+        &[
+            Part::Text("display_name", "Changed"),
+            Part::File("avatar", "image/png", png()),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["display_name"], before["display_name"]);
+    assert_eq!(r.json()["avatar"], before["avatar"]);
+    assert!(profile_iris(&h, user, brolly_domain::vocab::FOAF_DEPICTION).is_empty());
+}
+
+#[tokio::test]
+async fn with_media_off_as_image_never_shows_as_header_or_actor_image() {
+    // Pinned media off: the behaviour under test is media off (stage 4d).
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let r = patch_profile(
+        &h,
+        &cookie,
+        brolly_domain::vocab::AS2_IMAGE,
+        &format!("<https://alice.{BASE}/~/header.png>"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let token = mastodon_token(&h, user).await;
+    let account = mastodon(&h, "GET", "/api/v1/accounts/verify_credentials", &token)
+        .await
+        .json();
+    assert!(account["header"].is_null(), "{account}");
+    assert!(actor(&h).await.get("image").is_none());
+}
+
+/// A compose naming `media_id`.
+async fn compose(h: &Harness, token: &str, media_id: &str) -> Reply {
+    mastodon_with(
+        h,
+        "POST",
+        "/api/v1/statuses",
+        Some(token),
+        BASE,
+        "application/x-www-form-urlencoded",
+        format!("status=hello&media_ids[]={media_id}").into_bytes(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_compose_race_cleanup_first_is_422_with_nothing_stored() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let (id, iri) = mastodon_upload(&h, &token, png(), None).await;
+    let pod_of = h.stores.pod(user).unwrap();
+    brolly_server::record_write::seam::before_compose_write(user, 1, move || {
+        let (pod_of, iri) = (pod_of.clone(), iri.clone());
+        async move {
+            // What the cleanup does.
+            pod_of.write(|w| w.remove(&iri).map(|_| ())).unwrap();
+        }
+    });
+    let r = compose(&h, &token, &id).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    assert_eq!(
+        r.json()["error"],
+        "Validation failed: Media attachment not found"
+    );
+    let notes = h
+        .stores
+        .pod(user)
+        .unwrap()
+        .read(|r| {
+            Ok(r.members(&format!("https://alice.{BASE}/~/notes/"))
+                .unwrap_or_default())
+        })
+        .unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+}

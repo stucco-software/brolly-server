@@ -46,6 +46,9 @@ http-body = "1.1"
 # `stream::unfold` for a streamed file body and `StreamExt::next` for a
 # streamed upload (stage 4d, P1). The 0.3.34 copy axum and reqwest already link.
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+# `Limited`, for update_credentials' form bound under its larger multipart
+# limit (stage 4d, P8). The 0.1.5 copy axum already links.
+http-body-util = "0.1.5"
 tokio = { version = "1.53.1", features = ["full"] }
 askama = "0.14"
 tower-http = { version = "0.7.0", features = ["fs"] }
