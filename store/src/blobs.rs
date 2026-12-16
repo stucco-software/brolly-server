@@ -11,7 +11,7 @@
 //! compute it. Every read is scoped to one pod's directory for that reason.
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -44,6 +44,44 @@ pub struct Orphan {
     pub bytes: u64,
 }
 
+/// The first bytes an upload helper sniffs (spec P4).
+pub const PREFIX_LEN: usize = 64;
+
+/// Why [`Incoming::write`] refused a chunk.
+#[derive(Debug)]
+pub enum Write {
+    /// `written + chunk` would pass the cutoff; nothing of the chunk landed.
+    Cutoff,
+    Io(StoreError),
+}
+
+/// An upload arriving: a temp under `{blobs}/incoming/`, hashed as it grows.
+/// Dropped before [`finish`](Self::finish), it removes its temp.
+///
+/// Cancellation: a dropped handler future drops its `Incoming`, whose `Drop`
+/// removes the temp. A future dropped while `finish` runs on the blocking
+/// pool leaves the task to finish; its [`Staged`] then drops with the
+/// discarded output and removes the temp.
+pub struct Incoming {
+    blobs: PathBuf,
+    temp: PathBuf,
+    file: std::fs::File,
+    hasher: Sha256,
+    written: u64,
+    cutoff: u64,
+    prefix: Vec<u8>,
+}
+
+/// A finished upload: complete bytes, fsynced, under their temp name. The
+/// temp stays until this is dropped, so [`place`](Self::place) can run again
+/// after a concurrent release (spec 5a, R12): a stream can't be replayed.
+pub struct Staged {
+    blobs: PathBuf,
+    temp: PathBuf,
+    digest: String,
+    byte_size: u64,
+}
+
 /// A hex SHA-256, and nothing else.
 ///
 /// The digest reaches `get`/`remove` from a triple in the pod, and a pod's
@@ -60,10 +98,56 @@ impl BlobStore {
         Ok(Self { dir })
     }
 
-    /// Two levels of fanout, so a pod with many blobs does not end up with one
-    /// directory holding every file.
     fn path(&self, digest: &str) -> Option<PathBuf> {
-        is_digest(digest).then(|| self.dir.join(&digest[..2]).join(&digest[2..]))
+        digest_path(&self.dir, digest)
+    }
+
+    /// Begin a streamed upload (stage 4d, P1): a fresh temp under
+    /// `{blobs}/incoming/`, created with `create_new`, refusing any chunk
+    /// that would take it past `cutoff` bytes.
+    ///
+    /// The `incoming/` directory is covered by [`sweep_temp`](Self::sweep_temp)
+    /// (it walks every subdirectory and matches `.tmp-`), and skipped by
+    /// [`orphans`](Self::orphans) (`"incoming" + name` is never 64 hex). The
+    /// sweep's one-hour bound cannot catch a live upload: every write moves
+    /// the temp's mtime, and the upload helper's idle bound ends a stalled
+    /// one long before.
+    pub fn incoming(&self, cutoff: u64) -> Result<Incoming, StoreError> {
+        let dir = self.dir.join("incoming");
+        std::fs::create_dir_all(&dir)?;
+        let temp = dir.join(format!("{}.tmp-upload", fresh_ulid()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        Ok(Incoming {
+            blobs: self.dir.clone(),
+            temp,
+            file,
+            hasher: Sha256::new(),
+            written: 0,
+            cutoff,
+            prefix: Vec::with_capacity(PREFIX_LEN),
+        })
+    }
+
+    /// The bytes of `digest`, as an open handle and its length, for a
+    /// streamed read. `None` for an absent or malformed digest, as
+    /// [`get`](Self::get). Safe against a concurrent release: a digest path
+    /// is only ever made whole (rename or link) and never rewritten, and on
+    /// Unix an unlinked file stays readable through a handle opened before.
+    pub fn open_blob(&self, digest: &str) -> Result<Option<(std::fs::File, u64)>, StoreError> {
+        let Some(path) = self.path(digest) else {
+            return Ok(None);
+        };
+        match std::fs::File::open(&path) {
+            Ok(file) => {
+                let len = file.metadata()?.len();
+                Ok(Some((file, len)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Store bytes, returning their digest.
@@ -227,6 +311,108 @@ impl BlobStore {
             })
             .collect()
     }
+}
+
+impl Incoming {
+    /// Append `chunk`, unless it would take the upload past its cutoff; then
+    /// nothing of it is written.
+    pub fn write(&mut self, chunk: &[u8]) -> Result<(), Write> {
+        let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        if self.written.saturating_add(len) > self.cutoff {
+            return Err(Write::Cutoff);
+        }
+        self.file
+            .write_all(chunk)
+            .map_err(|e| Write::Io(e.into()))?;
+        self.hasher.update(chunk);
+        let room = PREFIX_LEN
+            .saturating_sub(self.prefix.len())
+            .min(chunk.len());
+        self.prefix.extend_from_slice(&chunk[..room]);
+        self.written = self.written.saturating_add(len);
+        Ok(())
+    }
+
+    /// The first [`PREFIX_LEN`] bytes, or every byte so far if fewer.
+    pub fn prefix(&self) -> &[u8] {
+        &self.prefix
+    }
+
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// fsync the temp and hand it over. Blocking: call on the blocking pool.
+    pub fn finish(mut self) -> Result<Staged, StoreError> {
+        self.file.sync_all()?;
+        let digest = hex(&std::mem::take(&mut self.hasher).finalize());
+        // Taken, so `Drop` (which skips an empty path) leaves the temp to `Staged`.
+        let temp = std::mem::take(&mut self.temp);
+        Ok(Staged {
+            blobs: self.blobs.clone(),
+            temp,
+            digest,
+            byte_size: self.written,
+        })
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if !self.temp.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+}
+
+impl Staged {
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub fn byte_size(&self) -> u64 {
+        self.byte_size
+    }
+
+    /// Hard-link the temp onto the digest path if absent, then fsync the
+    /// fanout. `AlreadyExists` is success: a digest path only ever holds
+    /// complete bytes (H1). Idempotent. Blocking.
+    pub fn place(&self) -> Result<(), StoreError> {
+        let path = digest_path(&self.blobs, &self.digest)
+            .ok_or_else(|| StoreError::Io("computed digest was not a digest".into()))?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| StoreError::Io("a digest path has no fanout directory".into()))?;
+        std::fs::create_dir_all(parent)?;
+        match std::fs::hard_link(&self.temp, &path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+
+    /// The recorded metadata for this upload, typed as the pod records it.
+    pub fn meta(&self, recorded_type: String) -> crate::resources::BlobMeta {
+        crate::resources::BlobMeta {
+            digest: self.digest.clone(),
+            media_type: recorded_type,
+            byte_size: self.byte_size,
+        }
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.temp);
+    }
+}
+
+/// Two levels of fanout, so a pod with many blobs does not end up with one
+/// directory holding every file.
+fn digest_path(dir: &Path, digest: &str) -> Option<PathBuf> {
+    is_digest(digest).then(|| dir.join(&digest[..2]).join(&digest[2..]))
 }
 
 /// H1's durable write: temp file, `fsync`, rename onto the digest path, then

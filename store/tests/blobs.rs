@@ -411,3 +411,228 @@ fn orphans_are_the_blobs_no_record_names() {
     assert_eq!(blobs.orphans(&[]).unwrap().len(), 1);
     assert!(blobs.orphans(&[kept]).unwrap().is_empty());
 }
+
+// --- streamed uploads (stage 4d, P1) ---------------------------------------------
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn incoming_dir(base: &Path, user: Uuid) -> PathBuf {
+    base.join("users")
+        .join(user.to_string())
+        .join("blobs")
+        .join("incoming")
+}
+
+fn incoming_entries(base: &Path, user: Uuid) -> Vec<String> {
+    match std::fs::read_dir(incoming_dir(base, user)) {
+        Ok(entries) => entries
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn stage(blobs: &brolly_store::BlobStore, bytes: &[u8]) -> brolly_store::blobs::Staged {
+    let mut incoming = blobs.incoming(u64::MAX).unwrap();
+    incoming.write(bytes).unwrap();
+    incoming.finish().unwrap()
+}
+
+#[test]
+fn an_upload_exactly_at_the_cutoff_is_accepted() {
+    let (_dir, manager) = manager();
+    let blobs = manager.blobs(Uuid::new_v4()).unwrap();
+    let bytes = b"0123456789abcdef".repeat(3);
+    let mut incoming = blobs.incoming(bytes.len() as u64).unwrap();
+    for chunk in bytes.chunks(16) {
+        incoming.write(chunk).unwrap();
+    }
+    let staged = incoming.finish().unwrap();
+    assert_eq!(staged.digest(), sha256_hex(&bytes));
+    assert_eq!(staged.byte_size(), bytes.len() as u64);
+}
+
+#[test]
+fn one_byte_past_the_cutoff_is_refused_and_leaves_no_temp() {
+    let (dir, manager) = manager();
+    let user = Uuid::new_v4();
+    let blobs = manager.blobs(user).unwrap();
+    let mut incoming = blobs.incoming(10).unwrap();
+    incoming.write(b"0123456789").unwrap();
+    assert!(matches!(
+        incoming.write(b"x"),
+        Err(brolly_store::blobs::Write::Cutoff)
+    ));
+    assert_eq!(incoming.written(), 10);
+    drop(incoming);
+    assert!(incoming_entries(dir.path(), user).is_empty());
+}
+
+#[test]
+fn an_incoming_dropped_mid_write_leaves_no_temp() {
+    let (dir, manager) = manager();
+    let user = Uuid::new_v4();
+    let blobs = manager.blobs(user).unwrap();
+    let mut incoming = blobs.incoming(1000).unwrap();
+    incoming.write(b"half an upload").unwrap();
+    assert_eq!(incoming_entries(dir.path(), user).len(), 1);
+    drop(incoming);
+    assert!(incoming_entries(dir.path(), user).is_empty());
+}
+
+#[test]
+fn the_prefix_is_the_first_64_bytes_across_chunks() {
+    let (_dir, manager) = manager();
+    let blobs = manager.blobs(Uuid::new_v4()).unwrap();
+    let bytes: Vec<u8> = (0..110u8).collect();
+    let mut incoming = blobs.incoming(1000).unwrap();
+    incoming.write(&bytes[..10]).unwrap();
+    assert_eq!(incoming.prefix(), &bytes[..10]);
+    incoming.write(&bytes[10..]).unwrap();
+    assert_eq!(incoming.prefix(), &bytes[..64]);
+}
+
+#[test]
+fn place_links_the_digest_path_and_is_idempotent() {
+    let (_dir, manager) = manager();
+    let blobs = manager.blobs(Uuid::new_v4()).unwrap();
+    let staged = stage(&blobs, b"placed bytes");
+    staged.place().unwrap();
+    staged.place().unwrap();
+    assert_eq!(
+        blobs.get(staged.digest()).unwrap().as_deref(),
+        Some(&b"placed bytes"[..])
+    );
+}
+
+#[test]
+fn place_onto_bytes_put_already_wrote_is_success() {
+    let (_dir, manager) = manager();
+    let blobs = manager.blobs(Uuid::new_v4()).unwrap();
+    let digest = blobs.put(b"already here").unwrap();
+    let staged = stage(&blobs, b"already here");
+    assert_eq!(staged.digest(), digest);
+    staged.place().unwrap();
+}
+
+#[test]
+fn finish_on_an_existing_digest_dedups() {
+    let (dir, manager) = manager();
+    let user = Uuid::new_v4();
+    let blobs = manager.blobs(user).unwrap();
+    let digest = blobs.put(b"dedup me").unwrap();
+    let staged = stage(&blobs, b"dedup me");
+    staged.place().unwrap();
+    drop(staged);
+    let files: Vec<_> = fanout_files(dir.path(), user)
+        .into_iter()
+        .filter(|(path, _)| !path.starts_with(incoming_dir(dir.path(), user)))
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(files[0].1, digest[2..]);
+    assert_eq!(
+        blobs.get(&digest).unwrap().as_deref(),
+        Some(&b"dedup me"[..])
+    );
+}
+
+#[test]
+fn a_staged_upload_dropped_after_place_keeps_the_blob_and_removes_the_temp() {
+    let (dir, manager) = manager();
+    let user = Uuid::new_v4();
+    let blobs = manager.blobs(user).unwrap();
+    let staged = stage(&blobs, b"keep me");
+    staged.place().unwrap();
+    let digest = staged.digest().to_owned();
+    drop(staged);
+    assert!(incoming_entries(dir.path(), user).is_empty());
+    assert_eq!(
+        blobs.get(&digest).unwrap().as_deref(),
+        Some(&b"keep me"[..])
+    );
+}
+
+#[test]
+fn place_again_after_a_release_restores_the_blob() {
+    let (_dir, manager) = manager();
+    let blobs = manager.blobs(Uuid::new_v4()).unwrap();
+    let staged = stage(&blobs, b"released under us");
+    staged.place().unwrap();
+    blobs.remove(staged.digest()).unwrap();
+    assert!(!blobs.contains(staged.digest()));
+    staged.place().unwrap();
+    assert!(blobs.contains(staged.digest()));
+}
+
+#[test]
+fn open_blob_answers_the_bytes_and_their_length() {
+    use std::io::Read as _;
+    let (_dir, manager) = manager();
+    let blobs = manager.blobs(Uuid::new_v4()).unwrap();
+    let digest = blobs.put(b"open me").unwrap();
+    let (mut file, len) = blobs.open_blob(&digest).unwrap().unwrap();
+    assert_eq!(len, 7);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"open me");
+}
+
+#[test]
+fn open_blob_is_none_for_absent_and_malformed_digests() {
+    let (_dir, manager) = manager();
+    let blobs = manager.blobs(Uuid::new_v4()).unwrap();
+    assert!(blobs.open_blob("../x").unwrap().is_none());
+    assert!(blobs.open_blob(&"a".repeat(63)).unwrap().is_none());
+    assert!(blobs.open_blob(&"a".repeat(64)).unwrap().is_none());
+}
+
+#[test]
+fn a_handle_opened_before_remove_reads_every_byte() {
+    use std::io::Read as _;
+    let (_dir, manager) = manager();
+    let blobs = manager.blobs(Uuid::new_v4()).unwrap();
+    let bytes = vec![7u8; 100_000];
+    let digest = blobs.put(&bytes).unwrap();
+    let (mut file, len) = blobs.open_blob(&digest).unwrap().unwrap();
+    blobs.remove(&digest).unwrap();
+    assert!(!blobs.contains(&digest));
+    let mut read = Vec::new();
+    file.read_to_end(&mut read).unwrap();
+    assert_eq!(len, 100_000);
+    assert_eq!(read, bytes);
+}
+
+#[test]
+fn sweep_temp_removes_a_stale_upload_temp_in_incoming() {
+    let (dir, manager) = manager();
+    let user = Uuid::new_v4();
+    let blobs = manager.blobs(user).unwrap();
+    let incoming = incoming_dir(dir.path(), user);
+    std::fs::create_dir_all(&incoming).unwrap();
+    let temp = incoming.join("01ABANDONED.tmp-upload");
+    std::fs::write(&temp, b"stalled").unwrap();
+    let file = std::fs::File::options().write(true).open(&temp).unwrap();
+    file.set_times(
+        std::fs::FileTimes::new()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200)),
+    )
+    .unwrap();
+    assert_eq!(blobs.sweep_temp(Duration::ZERO).unwrap(), 1);
+    assert!(!temp.exists());
+}
+
+#[test]
+fn orphans_never_lists_an_upload_temp() {
+    let (_dir, manager) = manager();
+    let blobs = manager.blobs(Uuid::new_v4()).unwrap();
+    let mut incoming = blobs.incoming(1000).unwrap();
+    incoming.write(b"in flight").unwrap();
+    assert!(blobs.orphans(&[]).unwrap().is_empty());
+    drop(incoming);
+}
