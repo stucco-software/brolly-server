@@ -616,3 +616,291 @@ async fn cleanup_one(
         .map_err(|e| e.to_string())?;
     Ok(turn)
 }
+
+// --- the cutover, the backfill, the index step (P7, P10) -------------------------------
+
+/// At startup with the switch on (P10): the first such start records the
+/// cutover and a backfill row per member; every later start is a no-op.
+/// Answers whether this start was the first.
+pub async fn cutover(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    // One transaction, so the cutover and its backfill rows land together.
+    let mut tx = pool.begin().await?;
+    let first: Option<i32> = sqlx::query_scalar(
+        "INSERT INTO media_cutover (cutover_at) VALUES (now()) \
+         ON CONFLICT (singleton) DO NOTHING RETURNING 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if first.is_some() {
+        sqlx::query(
+            "INSERT INTO media_backfill (user_id) SELECT id FROM users ON CONFLICT DO NOTHING",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(first.is_some())
+}
+
+/// Backfills one pass takes at most.
+pub const BACKFILLS_PER_TICK: i64 = 20;
+/// Index rebuilds one pass takes at most.
+pub const INDEX_REBUILDS_PER_TICK: i64 = 20;
+
+/// One member's backfill outcome.
+enum Backfill {
+    Done,
+    Skipped,
+}
+
+/// One pass over the members still to backfill (P10): each under its lock
+/// (`try_lock`, so a busy member waits for a later tick) and
+/// `REPAIR_TIMEOUT`. Answers how many finished.
+pub async fn backfill_step(state: &crate::AppState, now: OffsetDateTime) -> usize {
+    let members: Vec<Uuid> = match sqlx::query_scalar(
+        "SELECT b.user_id FROM media_backfill b \
+          WHERE NOT EXISTS (SELECT 1 FROM atproto_dirty_repos d WHERE d.user_id = b.user_id) \
+          ORDER BY b.user_id LIMIT $1",
+    )
+    .bind(BACKFILLS_PER_TICK)
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(members) => members,
+        Err(e) => {
+            tracing::error!(error = %e, "the media backfill cannot read its members");
+            return 0;
+        }
+    };
+    let mut done = 0;
+    for member in members {
+        let Some(held) = state.member_locks.try_lock(member) else {
+            continue;
+        };
+        let turn =
+            crate::member_locks::finish_holding(held, backfill_one(state.clone(), member, now));
+        match tokio::time::timeout(crate::recovery::REPAIR_TIMEOUT, turn).await {
+            Ok(Ok(Ok(Backfill::Done))) => done += 1,
+            Ok(Ok(Ok(Backfill::Skipped))) => {}
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(user = %member, error = %e, "a member's media backfill failed; a later pass retries it");
+            }
+            _ => {
+                tracing::warn!(user = %member, "a member's media backfill outlasted its timeout or its task; a later pass retries it");
+            }
+        }
+    }
+    done
+}
+
+/// A pre-media upload the backfill marks.
+struct Legacy {
+    iri: String,
+    digest: String,
+    uploaded_at: Option<OffsetDateTime>,
+}
+
+/// One member's backfill, under their lock: the index, then queue rows
+/// (legacy, due now) before the marks, so a crash between them leaves rows
+/// over unmarked files, which the cleanup ignores and the retry requeues.
+async fn backfill_one(
+    state: crate::AppState,
+    member: Uuid,
+    now: OffsetDateTime,
+) -> Result<Backfill, String> {
+    use brolly_store::media::{self, Mark, Via};
+    use brolly_store::resources::{Kind, PodRead as _};
+    use time::format_description::well_known::Rfc3339;
+
+    let Some(user) = brolly_identity::db::find_by_id(&state.pool, member)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        // Deleted since the read: the row went with them.
+        return Ok(Backfill::Skipped);
+    };
+    if brolly_atproto::books::is_dirty(&state.pool, user.id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(Backfill::Skipped);
+    }
+    // 1. The index (a member with no repo has none to build).
+    rebuild_index(&state.pool, &state.stores, user.id).await?;
+    // 2. The minted uploads with no mark.
+    let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
+    let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
+    let found = {
+        let pod = pod.clone();
+        tokio::task::spawn_blocking(move || {
+            pod.read(|r| {
+                let container = format!("{root}media/");
+                let mut found = Vec::new();
+                for iri in r.members(&container)? {
+                    let Some(name) = iri.strip_prefix(&container) else {
+                        continue;
+                    };
+                    if !brolly_mastodon::status_id::is_note_id(name) {
+                        continue;
+                    }
+                    let Some(meta) = r.meta(&iri)? else {
+                        continue;
+                    };
+                    let (Kind::NonRdfSource, Some(blob)) = (&meta.kind, &meta.blob) else {
+                        continue;
+                    };
+                    if !brolly_domain::media::is_allowed_media_type(
+                        brolly_domain::syntax::media_type_of(&blob.media_type),
+                    ) || media::mark(r, &iri)?.is_some()
+                    {
+                        continue;
+                    }
+                    found.push(Legacy {
+                        digest: blob.digest.clone(),
+                        uploaded_at: OffsetDateTime::parse(&meta.modified, &Rfc3339).ok(),
+                        iri,
+                    });
+                }
+                Ok(found)
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+    };
+    // 3. Queued, legacy, due now.
+    let digests: Vec<String> = found.iter().map(|f| f.digest.clone()).collect();
+    queue(&state.pool, user.id, &digests, now, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    // 4. Marked, keeping their alt text.
+    if !found.is_empty() {
+        tokio::task::spawn_blocking(move || {
+            pod.write(|w| {
+                for file in &found {
+                    let mark = Mark {
+                        via: Via::Mastodon,
+                        uploaded_at: file.uploaded_at,
+                    };
+                    let quads = media::description(
+                        &*w,
+                        &file.iri,
+                        media::alt(&*w, &file.iri).as_deref(),
+                        Some(&mark),
+                    )?;
+                    w.set_description(&file.iri, &quads)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    }
+    // 5. Their avatar reaches Bluesky on the next pending step.
+    brolly_atproto::profile_pending::mark(&state.pool, user.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    // 6. Done.
+    sqlx::query("DELETE FROM media_backfill WHERE user_id = $1")
+        .bind(user.id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Backfill::Done)
+}
+
+/// One pass over the members whose index is stale (P7): each under its
+/// lock (`try_lock`), skipping a dirty member or one still backfilling, and
+/// rebuilding only if the index is still not exact under the lock. Answers
+/// how many were rebuilt.
+pub async fn index_step(state: &crate::AppState) -> usize {
+    let members =
+        match brolly_atproto::blob_index::stale(&state.pool, INDEX_REBUILDS_PER_TICK).await {
+            Ok(members) => members,
+            Err(e) => {
+                tracing::error!(error = %e, "the index step cannot read the stale members");
+                return 0;
+            }
+        };
+    let mut rebuilt = 0;
+    for member in members {
+        let Some(held) = state.member_locks.try_lock(member) else {
+            continue;
+        };
+        let turn = crate::member_locks::finish_holding(held, index_one(state.clone(), member));
+        match tokio::time::timeout(crate::recovery::REPAIR_TIMEOUT, turn).await {
+            Ok(Ok(Ok(true))) => rebuilt += 1,
+            Ok(Ok(Ok(false))) => {}
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(user = %member, error = %e, "a member's blob index was not rebuilt; a later pass retries it");
+            }
+            _ => {
+                tracing::warn!(user = %member, "a member's blob index rebuild outlasted its timeout or its task; a later pass retries it");
+            }
+        }
+    }
+    rebuilt
+}
+
+/// One member's rebuild, under their lock. Answers whether it rebuilt.
+async fn index_one(state: crate::AppState, member: Uuid) -> Result<bool, String> {
+    if brolly_atproto::books::is_dirty(&state.pool, member)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(false);
+    }
+    let backfilling: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM media_backfill WHERE user_id = $1)")
+            .bind(member)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    if backfilling || index_exact(&state.pool, &state.stores, member).await? {
+        return Ok(false);
+    }
+    Ok(matches!(
+        rebuild_index(&state.pool, &state.stores, member).await?,
+        Rebuilt::Rebuilt { .. }
+    ))
+}
+
+/// Queue every marked file in the member's `/~/media/`, due now
+/// (`brolly-admin media requeue`): rebuilds the queue from the marks. The
+/// earlier due time and legacy win, so a requeue never pulls a legacy
+/// deletion forward. Answers how many digests were queued.
+pub async fn requeue(
+    pool: &PgPool,
+    stores: &brolly_store::StoreManager,
+    user: &brolly_identity::db::User,
+    base_domain: &str,
+) -> Result<usize, String> {
+    use brolly_store::resources::PodRead as _;
+    let root = brolly_identity::routing::storage_root(&user.username, base_domain);
+    let container = format!("{root}media/");
+    let digests = stores
+        .pod(user.id)
+        .and_then(|pod| {
+            pod.read(|r| {
+                let mut digests = std::collections::BTreeSet::new();
+                for iri in r.members(&container)? {
+                    if !brolly_store::media::in_media(&root, &iri)
+                        || brolly_store::media::mark(r, &iri)?.is_none()
+                    {
+                        continue;
+                    }
+                    if let Some(blob) = r.meta(&iri)?.and_then(|m| m.blob) {
+                        digests.insert(blob.digest);
+                    }
+                }
+                Ok(digests)
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let digests: Vec<String> = digests.into_iter().collect();
+    queue(pool, user.id, &digests, OffsetDateTime::now_utc(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(digests.len())
+}

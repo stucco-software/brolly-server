@@ -24,6 +24,7 @@ USAGE:
     brolly-admin atproto resync <username>|--all
     brolly-admin atproto relocate <username>|--all --force
     brolly-admin atproto blob-index <username>|--all
+    brolly-admin media requeue <username>|--all
     brolly-admin whoami <username>
     brolly-admin quota <username> [<size>|default]
     brolly-admin agent-account <handle> [--email <address>]
@@ -82,6 +83,14 @@ COMMANDS:
                  every active member. A dirty member is refused: the
                  server's recovery pass repairs them first. Runs with the
                  server STOPPED.
+    media requeue
+                 Queue every marked upload in a member's /~/media/ for the
+                 media cleanup (stage 4d, P9), due now: rebuilds the queue
+                 from the marks in the pod. The cleanup still keeps
+                 anything referenced, linked or less than a day old, and a
+                 requeue never brings a logged legacy deletion forward.
+                 --all does every active member. Runs with the server
+                 STOPPED.
     whoami       Print what a member's identity resolves to.
     quota        Print a member's quota, or set it: a size like 5G, 512M
                  or 1.5G (binary units; plain digits are bytes), or the
@@ -175,6 +184,7 @@ async fn main() -> ExitCode {
         "plc-retry" => plc_retry(&pool, &args).await,
         "blob-sweep" => blob_sweep(&pool, &args).await,
         "atproto" => atproto(&pool, &base_domain, &args).await,
+        "media" => media(&pool, &base_domain, &args).await,
         "whoami" => whoami(&pool, &base_domain, &args).await,
         "quota" => quota(&pool, &args).await,
         "agent-account" => agent_account(&pool, &base_domain, &args).await,
@@ -777,6 +787,45 @@ async fn blob_index(pool: &sqlx::PgPool, args: &[String]) -> ExitCode {
             Ok(brolly_server::media::Rebuilt::Rebuilt { rows, dereferenced }) => {
                 println!("indexed {username}: {rows} rows, {dereferenced} dereferenced");
             }
+            Err(e) => {
+                eprintln!("{username}: {e}");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        eprintln!("{failed} failure(s)");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// `media requeue <username>|--all` (stage 4d, P9): queue each member's
+/// marked uploads, due now. No member lock: the server is stopped.
+async fn media(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> ExitCode {
+    let (Some("requeue"), Some(target)) = (args.get(1).map(String::as_str), args.get(2)) else {
+        eprintln!("usage: brolly-admin media requeue <username>|--all");
+        return ExitCode::FAILURE;
+    };
+    let (all, usernames) = match targets(pool, target).await {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    let stores = match admin_stores() {
+        Ok(stores) => stores,
+        Err(code) => return code,
+    };
+    let mut failed = 0usize;
+    for username in usernames {
+        let Ok(user) = member(pool, &username).await else {
+            failed += 1;
+            continue;
+        };
+        if all && !stores.pod_exists(user.id) {
+            continue;
+        }
+        match brolly_server::media::requeue(pool, &stores, &user, base_domain).await {
+            Ok(queued) => println!("requeued {username}: {queued} upload(s)"),
             Err(e) => {
                 eprintln!("{username}: {e}");
                 failed += 1;

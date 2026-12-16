@@ -65,6 +65,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let layout_cutover_ms =
         brolly_atproto::layout::cutover(&pool, brolly_atproto::layout::now_ms()).await?;
 
+    // Media's switch (stage 4d, P11), read once. The first start with it on
+    // records the cutover and schedules every member's backfill (P10).
+    let media_sync = brolly_server::media::MEDIA_SYNC;
+    if media_sync {
+        brolly_server::media::cutover(&pool).await?;
+    }
+
     let data_dir = std::env::var("BROLLY_DATA_DIR").unwrap_or_else(|_| "data".to_string());
     // The ATProto layout's guard installed (stage 4c, H0).
     let stores = brolly_server::open_stores(
@@ -219,7 +226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // One profile's switch (stage 4c, part e, P7).
         profile_sync: brolly_server::profile_sync::PROFILE_SYNC,
         // Media's switch (stage 4d, P11).
-        media_sync: brolly_server::media::MEDIA_SYNC,
+        media_sync,
         max_blob_bytes,
         relocations: Default::default(),
         layout_cutover_ms,

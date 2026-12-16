@@ -198,11 +198,23 @@ pub struct PassReport {
     /// Pending profiles the step reached after its [`PROFILE_BUDGET`] was
     /// spent: not attempted, still pending, left for a later tick.
     pub profiles_deferred: usize,
+    /// Members whose media backfill finished this tick (stage 4d, P10).
+    pub backfilled: usize,
+    /// Members whose blob index was rebuilt (P7).
+    pub indexed: usize,
+    /// Protocol uploads the cleanup deleted (P9).
+    pub cleaned: usize,
+    /// Cleanup rows that kept their files.
+    pub cleanup_kept: usize,
+    /// Cleanup rows left for a later tick: a busy, dirty or inexact member,
+    /// or the step's budget spent.
+    pub cleanup_deferred: usize,
 }
 
 /// One pass: up to [`DIRTY_PER_PASS`] dirty members, then up to
 /// [`RELOCATIONS_PER_TICK`] unrelocated ones the first half didn't take,
-/// then, with one profile on, up to [`PROFILES_PER_TICK`] pending profiles.
+/// then, with one profile on, up to [`PROFILES_PER_TICK`] pending profiles,
+/// then, with media on, the media backfill, index and cleanup steps.
 pub async fn pass(state: &AppState) -> PassReport {
     let (mut report, handled) = repair_dirty(state).await;
     relocate_some(state, &handled, &mut report).await;
@@ -210,6 +222,17 @@ pub async fn pass(state: &AppState) -> PassReport {
     // must not overtake.
     if state.profile_sync {
         publish_pending(state, &mut report).await;
+    }
+    // Media (stage 4d, P7, P9, P10): the backfill first, so the index and
+    // the cleanup see its marks; the cleanup last, on exact indexes.
+    if state.media_sync {
+        let now = time::OffsetDateTime::now_utc();
+        report.backfilled = crate::media::backfill_step(state, now).await;
+        report.indexed = crate::media::index_step(state).await;
+        let cleaned = crate::media::cleanup_step(state, now).await;
+        report.cleaned = cleaned.deleted;
+        report.cleanup_kept = cleaned.kept;
+        report.cleanup_deferred = cleaned.deferred;
     }
     report
 }

@@ -3591,3 +3591,353 @@ async fn the_race_post_first_keeps_the_file() {
     cleanup(&h, now() + time::Duration::hours(25)).await;
     assert!(exists(&h, user, &iri), "referenced");
 }
+
+// --- the cutover, the backfill, the index step, the pass (Task 6.2, P7, P10) ------
+
+/// The same database, stores and pods with media's switch flipped: a new
+/// state, and a router built from it.
+fn switched(h: Harness, media_sync: bool) -> Harness {
+    let state = AppState {
+        media_sync,
+        ..h.state.clone()
+    };
+    Harness {
+        router: app(state.clone(), "server/static"),
+        state,
+        ..h
+    }
+}
+
+async fn cutover_and_backfill(h: &Harness) -> usize {
+    brolly_server::media::cutover(&h.db.pool).await.unwrap();
+    brolly_server::media::backfill_step(&h.state, now()).await
+}
+
+fn modified_of(h: &Harness, user: uuid::Uuid, iri: &str) -> time::OffsetDateTime {
+    let modified = h
+        .stores
+        .pod(user)
+        .unwrap()
+        .read(|r| r.meta(iri))
+        .unwrap()
+        .unwrap()
+        .modified;
+    time::OffsetDateTime::parse(&modified, &time::format_description::well_known::Rfc3339).unwrap()
+}
+
+/// Postgres keeps microseconds; `at` has nanoseconds.
+fn assert_close(stored: Option<time::OffsetDateTime>, at: time::OffsetDateTime) {
+    let stored = stored.expect("logged");
+    assert!(
+        (stored - at).abs() < time::Duration::milliseconds(1),
+        "{stored} vs {at}"
+    );
+}
+
+async fn logged_at(h: &Harness, user: uuid::Uuid, digest: &str) -> Option<time::OffsetDateTime> {
+    sqlx::query_scalar("SELECT logged_at FROM media_cleanup WHERE user_id = $1 AND digest = $2")
+        .bind(user)
+        .bind(digest)
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap()
+}
+
+/// A member with a Mastodon upload made with media off, then media on, the
+/// cutover and the backfill run: the harness, the member, the token, the
+/// upload's id, IRI and digest.
+async fn a_legacy_upload(
+    alt: Option<&str>,
+) -> (Harness, uuid::Uuid, String, String, String, String) {
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let bytes = png();
+    let (id, iri) = mastodon_upload(&h, &token, bytes.clone(), alt).await;
+    assert!(mark_of(&h, user, &iri).is_none(), "media off marks nothing");
+    let h = switched(h, true);
+    (h, user, token, id, iri, digest_of(&bytes))
+}
+
+#[tokio::test]
+async fn the_first_start_with_media_on_fills_the_backfill_once() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    a_user(&h, "alice").await;
+    a_user(&h, "bob").await;
+    assert!(brolly_server::media::cutover(&h.db.pool).await.unwrap());
+    assert!(!brolly_server::media::cutover(&h.db.pool).await.unwrap());
+    let (users, backfills, cutovers): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM media_backfill), \
+                (SELECT count(*) FROM media_cutover)",
+    )
+    .fetch_one(&h.db.pool)
+    .await
+    .unwrap();
+    assert!(users >= 2);
+    assert_eq!(backfills, users, "one row per user");
+    assert_eq!(cutovers, 1);
+    // A member made after the cutover is not backfilled by a later start.
+    a_user(&h, "carol").await;
+    assert!(!brolly_server::media::cutover(&h.db.pool).await.unwrap());
+    let backfills_after: i64 = sqlx::query_scalar("SELECT count(*) FROM media_backfill")
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(backfills_after, users);
+}
+
+#[tokio::test]
+async fn the_backfill_rebuilds_marks_minted_uploads_keeps_alt_and_marks_the_profile_pending() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let bytes = png();
+    let (_, iri) = mastodon_upload(&h, &token, bytes.clone(), Some("a heron")).await;
+    let notes = pod(
+        &h,
+        "PUT",
+        "/~/media/notes.txt",
+        Some(&cookie),
+        Some(("text/plain", b"not an upload".to_vec())),
+    )
+    .await;
+    assert!(notes.status.is_success(), "{}", notes.text());
+    let photo = pod(
+        &h,
+        "PUT",
+        "/~/photos/x.png",
+        Some(&cookie),
+        Some(("image/png", png_of(7))),
+    )
+    .await;
+    assert!(photo.status.is_success(), "{}", photo.text());
+    let modified = modified_of(&h, user, &iri);
+    assert_eq!(
+        brolly_atproto::blob_index::stamp(&h.db.pool, user)
+            .await
+            .unwrap(),
+        None,
+        "media off never stamps"
+    );
+
+    let h = switched(h, true);
+    assert_eq!(cutover_and_backfill(&h).await, 1);
+
+    let mark = mark_of(&h, user, &iri).expect("the minted upload is marked");
+    assert_eq!(mark.via, brolly_store::media::Via::Mastodon);
+    assert_eq!(mark.uploaded_at, Some(modified));
+    assert_eq!(alt_of(&h, user, &iri).as_deref(), Some("a heron"));
+    let root = brolly_identity::routing::storage_root("alice", BASE);
+    assert!(mark_of(&h, user, &format!("{root}media/notes.txt")).is_none());
+    assert!(mark_of(&h, user, &format!("{root}photos/x.png")).is_none());
+    let (due_at, legacy) = queued(&h, user, &digest_of(&bytes)).await;
+    assert!(legacy);
+    assert!(due_at <= now());
+    assert_eq!(rows(&h, user).await, 1, "only the minted upload is queued");
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM atproto_profile_pending WHERE user_id = $1)",
+    )
+    .bind(user)
+    .fetch_one(&h.db.pool)
+    .await
+    .unwrap();
+    assert!(
+        pending,
+        "the profile is pending, so the avatar reaches Bluesky"
+    );
+    let (stamp, head) = stamp_and_head(&h, user).await;
+    assert_eq!(stamp.as_deref(), Some(head.as_str()));
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM media_backfill WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_legacy_row_is_logged_on_first_look_and_deleted_no_sooner_than_a_day_later() {
+    let (h, user, _, _, iri, digest) = a_legacy_upload(None).await;
+    cutover_and_backfill(&h).await;
+    // The file is new here, so the first look is a day on (a real legacy
+    // upload is older than a day already).
+    let first = now() + time::Duration::hours(25);
+    let report = cleanup(&h, first).await;
+    assert_eq!(report.legacy_logged, 1, "{report:?}");
+    assert_eq!(report.deleted, 0);
+    assert!(exists(&h, user, &iri));
+    assert_close(logged_at(&h, user, &digest).await, first);
+
+    cleanup(&h, first + time::Duration::hours(23)).await;
+    assert!(exists(&h, user, &iri), "a day hasn't passed since the log");
+    let report = cleanup(&h, first + time::Duration::hours(25)).await;
+    assert_eq!(report.deleted, 1, "{report:?}");
+    assert!(!exists(&h, user, &iri));
+    assert_eq!(rows(&h, user).await, 0);
+}
+
+#[tokio::test]
+async fn a_requeue_due_now_cannot_pull_a_logged_legacy_deletion_forward() {
+    let (h, user, _, _, iri, digest) = a_legacy_upload(None).await;
+    cutover_and_backfill(&h).await;
+    let first = now() + time::Duration::hours(25);
+    cleanup(&h, first).await;
+    assert_close(logged_at(&h, user, &digest).await, first);
+    // What `media requeue` does: due now, not legacy.
+    let queued_n =
+        brolly_server::media::requeue(&h.db.pool, &h.stores, &user_of(&h, user).await, BASE)
+            .await
+            .unwrap();
+    assert_eq!(queued_n, 1);
+    let (_, legacy) = queued(&h, user, &digest).await;
+    assert!(legacy, "legacy is sticky");
+    cleanup(&h, first + time::Duration::hours(1)).await;
+    assert!(exists(&h, user, &iri), "the first log's day still stands");
+    assert_close(logged_at(&h, user, &digest).await, first);
+}
+
+#[tokio::test]
+async fn a_legacy_upload_attached_to_a_status_is_kept() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (user, _) = a_member(&h, "alice").await;
+    let token = mastodon_token(&h, user).await;
+    let (id, iri) = mastodon_upload(&h, &token, png(), None).await;
+    let r = compose(&h, &token, &id).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let h = switched(h, true);
+    cutover_and_backfill(&h).await;
+    let later = now() + time::Duration::hours(25);
+    let report = cleanup(&h, later).await;
+    assert_eq!(report.legacy_logged, 0, "{report:?}");
+    assert!(exists(&h, user, &iri));
+    cleanup(&h, later + time::Duration::hours(25)).await;
+    assert!(exists(&h, user, &iri), "linked by the note");
+}
+
+#[tokio::test]
+async fn after_a_lost_step_8_the_cleanup_skips_until_the_repair_and_a_rebuild() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (blob, iri) = uploaded(&h, user, &cookie, png()).await;
+    post(&h, &cookie, "3kaaaaaaaaaab", &[blob]).await;
+    // The lost step 8: the stamp left a rev behind and the member dirty.
+    sqlx::query("UPDATE atproto_record_blob_heads SET rev = '2222222222222' WHERE user_id = $1")
+        .bind(user)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    brolly_atproto::books::mark_dirty(&h.db.pool, user)
+        .await
+        .unwrap();
+    // So a cleanup that trusted the index would delete.
+    sqlx::query("DELETE FROM atproto_record_blobs WHERE user_id = $1")
+        .bind(user)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let later = now() + time::Duration::hours(25);
+    let report = cleanup(&h, later).await;
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert!(exists(&h, user, &iri));
+
+    let pass = brolly_server::recovery::pass(&h.state).await;
+    assert_eq!(pass.cleared, 1, "{pass:?}");
+    assert!(
+        !brolly_atproto::books::is_dirty(&h.db.pool, user)
+            .await
+            .unwrap()
+    );
+    brolly_server::media::index_step(&h.state).await;
+    let (stamp, head) = stamp_and_head(&h, user).await;
+    assert_eq!(stamp.as_deref(), Some(head.as_str()), "rebuilt");
+    cleanup(&h, later).await;
+    assert!(exists(&h, user, &iri), "referenced by the post");
+}
+
+#[tokio::test]
+async fn switch_off_then_on_deletes_nothing_a_record_names_before_the_rebuild() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (blob, first_iri) = uploaded(&h, user, &cookie, png_of(1)).await;
+    post(&h, &cookie, "3kaaaaaaaaaac", &[blob]).await;
+
+    // Off: a Mastodon upload, named by a Bluesky post nobody verifies.
+    let h = switched(h, false);
+    let token = mastodon_token(&h, user).await;
+    let bytes = png_of(2);
+    let (_, second_iri) = mastodon_upload(&h, &token, bytes.clone(), None).await;
+    let digest = digest_of(&bytes);
+    let second = json!({
+        "$type": "blob",
+        "ref": {"$link": brolly_atproto::blob::cid_of(&digest).unwrap()},
+        "mimeType": "image/png",
+        "size": bytes.len(),
+    });
+    post(&h, &cookie, "3kaaaaaaaaaad", &[second]).await;
+
+    // On again: everything queued due now, as a requeue would.
+    let h = switched(h, true);
+    let first_digest = digest_of(&png_of(1));
+    due_now(&h, user, &first_digest).await;
+    due_now(&h, user, &digest).await;
+    let later = now() + time::Duration::hours(25);
+    let report = cleanup(&h, later).await;
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert!(exists(&h, user, &first_iri));
+    assert!(exists(&h, user, &second_iri));
+
+    assert_eq!(brolly_server::media::index_step(&h.state).await, 1);
+    due_now(&h, user, &first_digest).await;
+    due_now(&h, user, &digest).await;
+    let report = cleanup(&h, later).await;
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert!(exists(&h, user, &first_iri));
+    assert!(exists(&h, user, &second_iri));
+}
+
+#[tokio::test]
+async fn recovery_pass_runs_the_media_steps_only_with_media_on() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let digest = digest_of(&png());
+    due_now(&h, user, &digest).await;
+    // A stale index, and a backfill row, neither of which the pass may touch.
+    let plain = json!({
+        "$type": "app.bsky.feed.post",
+        "text": "no picture",
+        "createdAt": "2026-12-16T00:00:00.000Z",
+    });
+    let r = create_record(&h, &cookie, "app.bsky.feed.post", "3kaaaaaaaaaae", plain).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    sqlx::query("INSERT INTO media_backfill (user_id) VALUES ($1)")
+        .bind(user)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let before = queued(&h, user, &digest).await;
+    let report = brolly_server::recovery::pass(&h.state).await;
+    assert_eq!(
+        (
+            report.backfilled,
+            report.indexed,
+            report.cleaned,
+            report.cleanup_kept,
+            report.cleanup_deferred
+        ),
+        (0, 0, 0, 0, 0),
+        "{report:?}"
+    );
+    assert_eq!(queued(&h, user, &digest).await, before);
+    assert_eq!(rows(&h, user).await, 1);
+    let backfills: i64 = sqlx::query_scalar("SELECT count(*) FROM media_backfill")
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(backfills, 1);
+    assert_eq!(
+        brolly_atproto::blob_index::stamp(&h.db.pool, user)
+            .await
+            .unwrap(),
+        None
+    );
+}
