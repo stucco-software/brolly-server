@@ -144,3 +144,152 @@ async fn a_settings_document_is_registered_and_readable_as_turtle() {
     let read = brolly_server::social::moderation(&pod.read_store(), &root, "2026-12-17T11:00:00Z");
     assert!(read.blocks(&format!("https://bob.{BASE}/actor")));
 }
+
+// --- favourites and boosts through the one delivery path (T2–T4) ----------------
+
+#[tokio::test]
+async fn a_solid_like_goes_only_to_the_notes_owner() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &alice).await;
+    let note = iri_of(&post_status(&h, &bob, "status=hi").await);
+
+    publish(&h, &alice, &json!({"type": "Like", "object": note})).await;
+
+    assert!(inbox_types(&h, &bob).contains(&"Like".to_string()));
+    assert!(
+        !inbox_types(&h, &carol).contains(&"Like".to_string()),
+        "a favourite is between the two of them"
+    );
+}
+
+#[tokio::test]
+async fn with_the_switch_off_a_like_still_reaches_followers() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &alice).await;
+    let note = iri_of(&post_status(&h, &bob, "status=hi").await);
+
+    let like = publish(&h, &alice, &json!({"type": "Like", "object": note})).await;
+
+    assert!(inbox_types(&h, &carol).contains(&"Like".to_string()));
+    // And its id is today's UUIDv4.
+    assert!(
+        uuid::Uuid::parse_str(like["id"].as_str().unwrap().rsplit('/').next().unwrap()).is_ok()
+    );
+}
+
+#[tokio::test]
+async fn an_announce_id_is_a_ulid() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let note = iri_of(&post_status(&h, &bob, "status=hi").await);
+    let announce = publish(
+        &h,
+        &alice,
+        &json!({"type": "Announce", "object": note, "to": [public()]}),
+    )
+    .await;
+    let id = announce["id"].as_str().unwrap();
+    assert!(
+        brolly_mastodon::status_id::is_note_id(id.rsplit('/').next().unwrap()),
+        "{id}"
+    );
+
+    // Off, an Announce keeps its UUIDv4.
+    let h = h.switched(false);
+    let announce = publish(
+        &h,
+        &alice,
+        &json!({"type": "Announce", "object": note, "to": [public()]}),
+    )
+    .await;
+    let id = announce["id"].as_str().unwrap();
+    assert!(
+        uuid::Uuid::parse_str(id.rsplit('/').next().unwrap()).is_ok(),
+        "{id}"
+    );
+}
+
+#[tokio::test]
+async fn a_public_announce_is_readable_anonymously_through_solid() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let note = iri_of(&post_status(&h, &bob, "status=hi").await);
+    let announce = publish(
+        &h,
+        &alice,
+        &json!({"type": "Announce", "object": note, "to": [public()]}),
+    )
+    .await;
+    let path = announce["id"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(&format!("https://alice.{BASE}"))
+        .unwrap()
+        .to_string();
+    let reply = send(
+        &h,
+        axum::http::Request::builder()
+            .uri(&path)
+            .header(axum::http::header::HOST, format!("alice.{BASE}"))
+            .header(axum::http::header::ACCEPT, "text/turtle")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+}
+
+#[tokio::test]
+async fn undo_of_a_like_removes_it_from_the_authors_pod() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let note = iri_of(&post_status(&h, &bob, "status=hi").await);
+    let like = publish(&h, &alice, &json!({"type": "Like", "object": note})).await;
+    let like_id = like["id"].as_str().unwrap().to_string();
+    assert!(members_of(&h, &alice, &alice.outbox()).contains(&like_id));
+    assert!(members_of(&h, &bob, &bob.inbox()).contains(&like_id));
+
+    publish(&h, &alice, &json!({"type": "Undo", "object": like_id})).await;
+
+    let outbox = members_of(&h, &alice, &alice.outbox());
+    assert!(!outbox.contains(&like_id), "the Like is still listed");
+    assert!(
+        record(&h, &alice, &like_id).is_none(),
+        "the Like resource remains"
+    );
+    assert!(
+        !inbox_types(&h, &alice).contains(&"Undo".to_string())
+            && !outbox
+                .iter()
+                .any(|a| record(&h, &alice, a).is_some_and(|r| r["type"] == "Undo")),
+        "the Undo was stored"
+    );
+    assert!(
+        !members_of(&h, &bob, &bob.inbox()).contains(&like_id),
+        "the recipient's copy remains"
+    );
+    assert!(!inbox_types(&h, &bob).contains(&"Undo".to_string()));
+}
+
+#[tokio::test]
+async fn undoing_a_self_favourite_clears_the_authors_inbox_copy() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let note = iri_of(&post_status(&h, &alice, "status=me").await);
+    let like = publish(&h, &alice, &json!({"type": "Like", "object": note})).await;
+    let like_id = like["id"].as_str().unwrap().to_string();
+    assert!(members_of(&h, &alice, &alice.inbox()).contains(&like_id));
+
+    publish(&h, &alice, &json!({"type": "Undo", "object": like_id})).await;
+    assert!(!members_of(&h, &alice, &alice.inbox()).contains(&like_id));
+    assert!(!inbox_types(&h, &alice).contains(&"Undo".to_string()));
+}

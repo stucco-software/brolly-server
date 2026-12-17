@@ -40,13 +40,24 @@ use crate::follow_lifecycle;
 /// So a `Create`'s object gets a freshly minted note id. Any other activity's
 /// embedded object becomes its `id` string, because there `object` names
 /// something that already exists.
-fn as_activity(body: &Value, actor: &str, base: &str, now: &str) -> Value {
+///
+/// With `ulid_announce` (Mastodon Tier 1, spec T2), an `Announce`'s id is a
+/// ULID, as a note's is, so ADR 0015's status id covers the boost. Every
+/// other activity keeps its UUIDv4.
+fn as_activity(body: &Value, actor: &str, base: &str, now: &str, ulid_announce: bool) -> Value {
     const ACTIVITY_TYPES: [&str; 8] = [
         "Create", "Follow", "Like", "Announce", "Delete", "Undo", "Accept", "Reject",
     ];
 
     let kind = body["type"].as_str().unwrap_or("Note");
-    let id = format!("{base}/~/activities/{}", uuid::Uuid::new_v4());
+    let id = if kind == "Announce" && ulid_announce {
+        format!(
+            "{base}/~/activities/{}",
+            brolly_mastodon::status_id::mint_note_id()
+        )
+    } else {
+        format!("{base}/~/activities/{}", uuid::Uuid::new_v4())
+    };
 
     if ACTIVITY_TYPES.contains(&kind) {
         let mut activity = body.clone();
@@ -94,7 +105,7 @@ fn as_activity(body: &Value, actor: &str, base: &str, now: &str) -> Value {
 /// [`as_activity`], stamped now, for the server's own activities: the answer
 /// to a follow request (BR2), at once or on approval.
 pub(crate) fn as_activity_now(body: &Value, actor: &str, base: &str) -> Value {
-    as_activity(body, actor, base, &now())
+    as_activity(body, actor, base, &now(), false)
 }
 
 /// A fresh note IRI in the author's pod.
@@ -260,7 +271,7 @@ pub async fn publish(
 
     let base = format!("https://{username}.{}", state.base_domain);
     let actor = webid::actor(&username, &state.base_domain);
-    let activity = as_activity(&payload, &actor, &base, &now());
+    let activity = as_activity(&payload, &actor, &base, &now(), state.mastodon_tier_1);
 
     match deliver(&state, &caller, &actor, &activity).await {
         Ok(()) => (
@@ -369,10 +380,28 @@ pub async fn deliver(
     // loop's first `.await`, and no member's delivery waits on the author's
     // lock.
     let deleting = activity["type"] == "Delete";
+    // Mastodon Tier 1 (spec T4): an Undo of the author's own Like or
+    // Announce removes it, in the same write, and stores nothing else. The
+    // undone activity is read first, so its object routes the Undo.
+    let tier_1 = state.mastodon_tier_1;
+    let undone = if tier_1 {
+        undone_social(&author_pod.read_store(), activity, &author_outbox, &base)
+    } else {
+        None
+    };
     #[cfg(feature = "test-hooks")]
     crate::record_write::seam::run_before_compose_write(author.id).await;
     let check_media = state.media_sync;
     let stored = author_pod.write(|w| {
+        if let Some((undone_id, _)) = &undone {
+            // Out of the outbox, out of the author's own inbox (the copy a
+            // self-favourite or self-boost delivered there), and the
+            // resource itself: unfavourite leaves no trace.
+            brolly_activitypub::inbox::remove(w, &author_outbox, undone_id).map_err(rollback)?;
+            brolly_activitypub::inbox::remove(w, &author_inbox, undone_id).map_err(rollback)?;
+            w.remove(undone_id)?;
+            return Ok(());
+        }
         if deleting {
             // The note goes first, read from this transaction before the
             // removal takes it: its attachments name the media the composer
@@ -397,6 +426,7 @@ pub async fn deliver(
                 &author.username,
                 &state.base_domain,
                 check_media,
+                tier_1,
             )?;
             follow_lifecycle::on_sent(w, actor, activity)
         }
@@ -413,7 +443,14 @@ pub async fn deliver(
     }
 
     // Bound before the loop, so no read of the pod is held across its awaits.
-    let inboxes = recipients(state, &author_pod.read_store(), actor, activity);
+    let inboxes = recipients(
+        state,
+        &author_pod.read_store(),
+        actor,
+        activity,
+        tier_1,
+        undone.as_ref().map(|(_, record)| record),
+    );
     for inbox in inboxes {
         let Ok(url) = url::Url::parse(&inbox) else {
             continue;
@@ -493,7 +530,26 @@ fn grant_access(
     username: &str,
     base_domain: &str,
     check_media: bool,
+    tier_1: bool,
 ) -> Result<(), StoreError> {
+    let actor = webid::actor(username, base_domain);
+    let author = webid::webid(username, base_domain);
+    let followers = webid::followers(username, base_domain);
+    // A boost's access follows its addressing, as a post's does (spec T2):
+    // the activity resource only, from its own `to`/`cc`.
+    if tier_1 && activity["type"] == "Announce" {
+        let snapshot = local_follower_webids(w, &actor, base_domain);
+        let grants = brolly_mastodon::compose::read_grants(
+            activity,
+            &followers,
+            &snapshot,
+            |addressed: &str| webid_of(addressed, base_domain),
+        );
+        if let Some(id) = activity["id"].as_str() {
+            write_acl(w, id, &author, &grants)?;
+        }
+        return Ok(());
+    }
     if activity["type"] != "Create"
         || !activity
             .get("object")
@@ -504,9 +560,6 @@ fn grant_access(
     let note = &activity["object"];
 
     let base = format!("https://{username}.{base_domain}");
-    let actor = webid::actor(username, base_domain);
-    let author = webid::webid(username, base_domain);
-    let followers = webid::followers(username, base_domain);
     // The snapshot is taken in the same write that stores the post, so the
     // grants and the note can never disagree about who followed whom at
     // compose time — the snapshot is the model (spec 4, H5).
@@ -634,12 +687,65 @@ fn media_of(store: &impl PodRead, activity: &Value, base: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The author's own `Like` or `Announce` an `Undo` names (Mastodon Tier 1,
+/// spec T4): an IRI under their `/~/activities/`, of that type, in their
+/// outbox. Its id and record, or `None` for anything else.
+fn undone_social(
+    store: &impl PodRead,
+    activity: &Value,
+    outbox: &str,
+    base: &str,
+) -> Option<(String, Value)> {
+    if activity["type"] != "Undo" {
+        return None;
+    }
+    let target = activity["object"].as_str()?;
+    if !minted_under(target, &format!("{base}/~/activities/")) {
+        return None;
+    }
+    brolly_store::collection::received_at(store, outbox, target)?;
+    let record = brolly_store::collection::read_record(store, target)?;
+    matches!(record["type"].as_str(), Some("Like" | "Announce"))
+        .then(|| (target.to_string(), record))
+}
+
+/// The local actors a `to` or `cc` names, as inboxes (spec T6): a mention
+/// reaches its member whether or not they follow the author.
+fn addressed_inboxes(state: &AppState, actor: &str, activity: &Value) -> Vec<String> {
+    let object = activity.get("object").filter(|o| o.is_object());
+    let mut inboxes = Vec::new();
+    for value in [Some(activity), object].into_iter().flatten() {
+        for field in ["to", "cc"] {
+            let entries: Vec<&str> = match value.get(field) {
+                Some(Value::String(s)) => vec![s.as_str()],
+                Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            };
+            for entry in entries {
+                if entry == actor || webid_of(entry, &state.base_domain).is_none() {
+                    continue;
+                }
+                inboxes.push(inbox_for(entry));
+            }
+        }
+    }
+    inboxes
+}
+
 /// Which inboxes this activity is for.
+///
+/// With Mastodon Tier 1 (spec T3, T4, T6): a `Like` goes to the note's
+/// owner only, not the liker's followers; an `Undo` of one the author's own
+/// `Like` (`undone`) goes to its note's owner, of an `Announce` to the
+/// followers and the owner; and every local actor addressed in `to`/`cc`
+/// is a recipient.
 fn recipients(
     state: &AppState,
     author_pod: &impl PodRead,
     actor: &str,
     activity: &Value,
+    tier_1: bool,
+    undone: Option<&Value>,
 ) -> Vec<String> {
     // An answer to a Follow is between the two of them; it is not a post for
     // the author's followers. Its object is the Follow's id, which is on the
@@ -664,16 +770,34 @@ fn recipients(
             .collect();
     }
 
-    // U6: a direct message is not for every follower; delivering it would
-    // put it in their home timelines.
-    let mut inboxes: Vec<String> = if for_followers(actor, activity) {
-        follows::followers(author_pod, actor)
-            .into_iter()
-            .map(|follower| inbox_for(&follower))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    if tier_1 {
+        let owner_of = |value: &Value| {
+            value["object"]
+                .as_str()
+                .and_then(|target| inbox_of_actor_or_note(state, target))
+        };
+        if activity["type"] == "Like" {
+            return owner_of(activity).into_iter().collect();
+        }
+        if let Some(undone) = undone {
+            let mut inboxes: Vec<String> = owner_of(undone).into_iter().collect();
+            if undone["type"] == "Announce" {
+                inboxes.extend(
+                    follows::followers(author_pod, actor)
+                        .into_iter()
+                        .map(|follower| inbox_for(&follower)),
+                );
+            }
+            inboxes.sort();
+            inboxes.dedup();
+            return inboxes;
+        }
+    }
+
+    let mut inboxes: Vec<String> = follows::followers(author_pod, actor)
+        .into_iter()
+        .map(|follower| inbox_for(&follower))
+        .collect();
 
     // A Follow, Like or Delete also goes to whoever it is *about*, who is
     // usually not a follower — that is the whole point of the notification.
@@ -681,6 +805,10 @@ fn recipients(
         && let Some(inbox) = inbox_of_actor_or_note(state, target)
     {
         inboxes.push(inbox);
+    }
+
+    if tier_1 {
+        inboxes.extend(addressed_inboxes(state, actor, activity));
     }
 
     inboxes.sort();
@@ -765,36 +893,6 @@ fn server_error() -> Response {
         .into_response()
 }
 
-/// Is this activity for the author's followers (U6)? Yes when it, or the
-/// object it carries, addresses the followers collection or the public, and
-/// when it carries no addressing at all (a Solid client's bare activity,
-/// delivered to followers as before). A direct message, addressed to named
-/// actors only, is not: delivering it to every follower's inbox would put it
-/// in their home timelines.
-fn for_followers(actor: &str, activity: &Value) -> bool {
-    let followers = format!("{}/followers", actor.trim_end_matches("/actor"));
-    let object = activity.get("object").filter(|o| o.is_object());
-    let mut addressed = false;
-    for value in [Some(activity), object].into_iter().flatten() {
-        for field in ["to", "cc"] {
-            let entries: Vec<&str> = match value.get(field) {
-                Some(Value::String(s)) => vec![s.as_str()],
-                Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
-                Some(_) => Vec::new(),
-                None => continue,
-            };
-            addressed = true;
-            if entries
-                .iter()
-                .any(|e| *e == followers || brolly_mastodon::translate::is_public(e))
-            {
-                return true;
-            }
-        }
-    }
-    !addressed
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,6 +907,7 @@ mod tests {
             ACTOR,
             BASE,
             "2026-08-26T12:00:00Z",
+            false,
         );
 
         assert_eq!(activity["type"], "Create");
@@ -829,6 +928,7 @@ mod tests {
             ACTOR,
             BASE,
             "2026-08-26T12:00:00Z",
+            false,
         );
         let object = activity["object"]["id"].as_str().expect("an object IRI");
         assert!(
@@ -845,6 +945,7 @@ mod tests {
                 ACTOR,
                 BASE,
                 "2026-08-26T12:00:00Z",
+                false,
             );
             assert_eq!(activity["type"], kind, "{kind} was rewrapped");
             assert_eq!(activity["object"], "https://bob.brolly.test/actor");
@@ -860,6 +961,7 @@ mod tests {
             ACTOR,
             BASE,
             "2026-08-26T12:00:00Z",
+            false,
         );
         assert_eq!(activity["actor"], ACTOR);
     }
@@ -874,6 +976,7 @@ mod tests {
             ACTOR,
             BASE,
             "2026-08-26T12:00:00Z",
+            false,
         );
         let id = activity["object"]["id"].as_str().expect("an object IRI");
         assert!(
@@ -902,6 +1005,7 @@ mod tests {
             ACTOR,
             BASE,
             "2026-08-26T12:00:00Z",
+            false,
         );
         assert_eq!(activity["object"]["attributedTo"], ACTOR);
     }
@@ -913,6 +1017,7 @@ mod tests {
             ACTOR,
             BASE,
             "2026-08-26T12:00:00Z",
+            false,
         );
         let id = activity["object"]["id"].as_str().expect("an object IRI");
         assert!(id.starts_with("https://alice.brolly.test/~/notes/"), "{id}");
@@ -929,6 +1034,7 @@ mod tests {
                 ACTOR,
                 BASE,
                 "2026-08-26T12:00:00Z",
+                false,
             );
             assert_eq!(
                 activity["object"], "https://bob.brolly.test/~/notes/1",
@@ -945,6 +1051,7 @@ mod tests {
             ACTOR,
             BASE,
             "2026-08-26T12:00:00Z",
+            false,
         );
         assert!(activity["object"].is_object());
     }
@@ -969,7 +1076,7 @@ mod tests {
             json!({"type": "Delete", "object": {"type": "Tombstone", "id": "https://alice.brolly.test/~/notes/1"}}),
             json!({"type": "Like", "object": "https://bob.brolly.test/~/notes/1"}),
         ] {
-            let activity = as_activity(&body, ACTOR, BASE, "2026-08-26T12:00:00Z");
+            let activity = as_activity(&body, ACTOR, BASE, "2026-08-26T12:00:00Z", false);
             assert_eq!(authored(&activity, BASE), Ok(()), "{activity}");
         }
     }
