@@ -197,3 +197,38 @@ pub fn remove(w: &mut PodWrite<'_>, inbox: &str, activity: &str) -> Result<(), I
     }
     Ok(())
 }
+
+/// Drop an activity from an inbox together with the embedded object graph
+/// [`deliver`] stored for it, as `Delete` processing does (Mastodon Tier 1,
+/// spec T11). The object goes only when it was a copy (outside this pod's
+/// root): the member's own note is theirs, whoever's activity named it.
+pub fn remove_with_object(
+    w: &mut PodWrite<'_>,
+    inbox: &str,
+    activity: &str,
+) -> Result<(), InboxError> {
+    let object = read_activity(&*w, activity)
+        .and_then(|record| record["object"]["id"].as_str().map(str::to_string));
+    remove(w, inbox, activity)?;
+    if let Some(object) = object
+        && !w.under_root(&object)?
+    {
+        w.clear_graph(&object)?;
+    }
+    Ok(())
+}
+
+/// Drop every activity `actor` sent from an inbox, with the note graphs
+/// they carried (spec T11: a block purges both inboxes). Returns how many.
+pub fn purge_actor(w: &mut PodWrite<'_>, inbox: &str, actor: &str) -> Result<usize, InboxError> {
+    let doomed: Vec<String> = members(&*w, inbox)
+        .into_iter()
+        .filter(|activity| {
+            read_activity(&*w, activity).is_some_and(|record| record["actor"] == actor)
+        })
+        .collect();
+    for activity in &doomed {
+        remove_with_object(w, inbox, activity)?;
+    }
+    Ok(doomed.len())
+}

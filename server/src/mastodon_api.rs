@@ -482,16 +482,39 @@ pub(crate) fn relationship(
         }
         _ => (false, false, false, false),
     };
+    // Mastodon Tier 1 (spec T11): the viewer's blocks and mutes, and
+    // whether the other's document blocks the viewer (only the boolean
+    // leaves the server).
+    let (blocking, blocked_by, muting, muting_notifications) = match (other, pod) {
+        (Some(other), Some(pod)) if state.mastodon_tier_1 => {
+            let now = crate::social::now_stamp();
+            let mine = crate::social::moderation(
+                &pod.read_store(),
+                &crate::social::root_of(state, viewer),
+                &now,
+            );
+            let me = webid::actor(&viewer.username, &state.base_domain);
+            let them = webid::actor(&other.username, &state.base_domain);
+            let mute = mine.mute_of(&them);
+            (
+                mine.blocks(&them),
+                crate::social::author_blocks(state, other, &me),
+                mute.is_some(),
+                mute.is_some_and(|m| m.hide_notifications),
+            )
+        }
+        _ => (false, false, false, false),
+    };
     json!({
         "id": other_id,
         "following": following,
         "showing_reblogs": following,
         "notifying": false,
         "followed_by": followed_by,
-        "blocking": false,
-        "blocked_by": false,
-        "muting": false,
-        "muting_notifications": false,
+        "blocking": blocking,
+        "blocked_by": blocked_by,
+        "muting": muting,
+        "muting_notifications": muting_notifications,
         "requested": requested,
         "requested_by": requested_by,
         "domain_blocking": false,
@@ -712,6 +735,18 @@ async fn follow_or_unfollow(
             "You can't follow yourself",
         );
     }
+    // Mastodon Tier 1 (spec T11): no follow across a block, either way.
+    if follow
+        && state.mastodon_tier_1
+        && crate::social::blocks_between(
+            state,
+            &user,
+            &webid::actor(&target.username, &state.base_domain),
+        )
+        .await
+    {
+        return error(StatusCode::FORBIDDEN, "This action is not allowed");
+    }
     let Ok(pod) = state.stores.pod(user.id) else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
     };
@@ -857,7 +892,7 @@ pub async fn home_timeline(
     let mut renderer = crate::social::Renderer::new(&state, Some(&user));
     let mut statuses = Vec::with_capacity(rows.len());
     for row in rows {
-        if let Some(status) = renderer.row(&row).await {
+        if let Some(status) = renderer.timeline_row(&row).await {
             statuses.push(status);
         }
     }
@@ -930,7 +965,7 @@ pub async fn public_timeline(
     let mut renderer = crate::social::Renderer::new(&state, viewer.as_ref());
     let mut statuses = Vec::with_capacity(rows.len());
     for row in rows {
-        if let Some(status) = renderer.row(&row).await {
+        if let Some(status) = renderer.timeline_row(&row).await {
             statuses.push(status);
         }
     }
@@ -1055,7 +1090,10 @@ pub async fn status(
                 )
             {
                 let booster = renderer.author_of_user(&user).await;
-                if let Some(status) = renderer.boost(&activity, &booster).await {
+                let blocked = renderer
+                    .blocked(&webid::actor(&user.username, &state.base_domain))
+                    .await;
+                if !blocked && let Some(status) = renderer.boost(&activity, &booster).await {
                     return Json(status).into_response();
                 }
             }
@@ -1063,6 +1101,13 @@ pub async fn status(
         return not_found();
     };
     if !crate::social::can_read(&state, &user, &pod, viewer.as_ref(), &iri, &note) {
+        return not_found();
+    }
+    // Mastodon Tier 1 (spec T11): a block either way is U1's 404.
+    if renderer
+        .blocked(&webid::actor(&user.username, &state.base_domain))
+        .await
+    {
         return not_found();
     }
 
@@ -2843,6 +2888,19 @@ pub(crate) async fn notifications_for(
                 && !settings.dismissed.contains(&n.id)
         });
     }
+    // Blocked accounts never notify; muted ones don't when the mute hides
+    // notifications (spec T11).
+    if tier_1 {
+        let mut renderer = crate::social::Renderer::new(state, Some(user));
+        let mut kept = Vec::with_capacity(entries.len());
+        for notification in entries {
+            let actor = webid::actor(&notification.username, &state.base_domain);
+            if !renderer.hides_notifications(&actor) && !renderer.blocked(&actor).await {
+                kept.push(notification);
+            }
+        }
+        entries = kept;
+    }
     entries.sort_by(|a, b| b.id.cmp(&a.id));
     Ok(entries)
 }
@@ -2971,6 +3029,43 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
         .route("/api/v1/accounts/{id}/followers", get(account_followers))
         .route("/api/v1/accounts/{id}/following", get(account_following))
         .route("/api/v1/accounts/{id}/follow", post(follow_account))
+        .route(
+            "/api/v1/accounts/{id}/block",
+            only(post(crate::mastodon_moderation::block), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/accounts/{id}/unblock",
+            only(post(crate::mastodon_moderation::unblock), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/accounts/{id}/mute",
+            only(post(crate::mastodon_moderation::mute), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/accounts/{id}/unmute",
+            only(post(crate::mastodon_moderation::unmute), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/blocks",
+            only(get(crate::mastodon_moderation::blocks), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/mutes",
+            only(get(crate::mastodon_moderation::mutes), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/domain_blocks",
+            only(
+                get(crate::mastodon_moderation::domain_blocks)
+                    .post(crate::mastodon_moderation::block_domain)
+                    .delete(crate::mastodon_moderation::unblock_domain),
+                &[Method::GET, Method::POST, Method::DELETE],
+            ),
+        )
+        .route(
+            "/api/v1/reports",
+            only(post(crate::mastodon_moderation::report), &[Method::POST]),
+        )
         .route("/api/v1/accounts/{id}/unfollow", post(unfollow_account))
         .route("/api/v1/timelines/home", get(home_timeline))
         .route("/api/v1/timelines/public", get(public_timeline))

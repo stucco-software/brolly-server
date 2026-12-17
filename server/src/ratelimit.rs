@@ -38,6 +38,9 @@ pub enum Gate {
     /// username: ten attempts per fifteen minutes, so the front end's delete
     /// page cannot be used to guess a member's password.
     ServicePassword,
+    /// `POST /api/v1/reports` (Mastodon Tier 1, spec T12), keyed by member:
+    /// ten an hour.
+    Report,
 }
 
 impl Gate {
@@ -47,6 +50,7 @@ impl Gate {
             Gate::Signup => 5,
             Gate::PasswordChange => 5,
             Gate::ServicePassword => 10,
+            Gate::Report => 10,
         }
     }
 
@@ -57,6 +61,8 @@ impl Gate {
             Gate::PasswordChange => Duration::from_secs(60),
             // One every 90 s refills ten in fifteen minutes.
             Gate::ServicePassword => Duration::from_secs(90),
+            // One every six minutes refills ten in an hour.
+            Gate::Report => Duration::from_secs(6 * 60),
         }
     }
 }

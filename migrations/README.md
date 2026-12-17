@@ -13,6 +13,7 @@ tracks what applied.
 | `ap_*` | `brolly-activitypub` |
 | `mastodon_*` | `brolly-mastodon` |
 | `media_*` | `brolly-server` |
+| `reports*` | `brolly-server` |
 
 ## Rules
 

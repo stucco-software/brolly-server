@@ -887,6 +887,26 @@ async fn deliver_locally(state: &AppState, inbox: &str, activity: &Value, receiv
         return;
     };
 
+    // Mastodon Tier 1 (spec T11): nothing crosses a block, either way,
+    // except a Delete, an Undo or a Reject, which only remove. A Follow from someone
+    // the recipient blocks is answered with a Reject and records no edge.
+    if state.mastodon_tier_1
+        && !matches!(
+            activity["type"].as_str(),
+            Some("Delete" | "Undo" | "Reject")
+        )
+        && let Some(author) = activity["actor"].as_str()
+        && author != webid::actor(&user.username, &state.base_domain)
+        && crate::social::blocks_between(state, &user, author).await
+    {
+        if activity["type"] == "Follow"
+            && let Some(follow) = activity["id"].as_str()
+        {
+            follow_lifecycle::reject_at_once(state, &user, follow).await;
+        }
+        return;
+    }
+
     // A Follow arriving establishes the relationship in the recipient's pod,
     // which is what delivery reads to resolve recipients next time: a
     // follower, or a request waiting on approval when the account is locked.

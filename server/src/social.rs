@@ -45,6 +45,14 @@ pub struct Directory {
     rebuilding: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
+impl Directory {
+    /// Drop the snapshot, so the next read rebuilds (a member's opt-in
+    /// shows at once).
+    pub async fn invalidate(&self) {
+        *self.cached.write().await = None;
+    }
+}
+
 /// One directory build and when it was made.
 type Snapshot = (std::time::Instant, std::sync::Arc<Vec<DirectoryEntry>>);
 
@@ -269,17 +277,75 @@ pub struct Renderer<'a> {
     users: HashMap<String, Option<User>>,
     authors: HashMap<String, Option<translate::Author>>,
     pins: Option<HashSet<String>>,
+    /// The viewer's blocks and mutes (spec T11), read once; none without a
+    /// viewer or with the switch off.
+    moderation: Moderation,
+    /// Whether each author blocks the viewer, read lazily, once per author.
+    blocked_by: HashMap<String, bool>,
 }
 
 impl<'a> Renderer<'a> {
     pub fn new(state: &'a AppState, viewer: Option<&User>) -> Self {
+        let moderation = match viewer {
+            Some(viewer) if state.mastodon_tier_1 => match state.stores.pod(viewer.id) {
+                Ok(pod) => moderation(&pod.read_store(), &root_of(state, viewer), &now_stamp()),
+                Err(_) => Moderation::default(),
+            },
+            _ => Moderation::default(),
+        };
         Self {
             state,
             viewer: viewer.cloned(),
             users: HashMap::new(),
             authors: HashMap::new(),
             pins: None,
+            moderation,
+            blocked_by: HashMap::new(),
         }
+    }
+
+    /// Does the viewer mute `actor` (spec T11)?
+    pub fn muted(&self, actor: &str) -> bool {
+        self.moderation.mute_of(actor).is_some()
+    }
+
+    /// Does the viewer mute `actor` with their notifications hidden?
+    pub fn hides_notifications(&self, actor: &str) -> bool {
+        self.moderation
+            .mute_of(actor)
+            .is_some_and(|mute| mute.hide_notifications)
+    }
+
+    /// Is there a block between the viewer and `actor`, either way (spec
+    /// T11)? The author's side is read from their pod once per request.
+    pub async fn blocked(&mut self, actor: &str) -> bool {
+        let Some(viewer) = self.viewer.clone() else {
+            return false;
+        };
+        if !self.state.mastodon_tier_1 {
+            return false;
+        }
+        if self.moderation.blocks(actor) {
+            return true;
+        }
+        if let Some(hit) = self.blocked_by.get(actor) {
+            return *hit;
+        }
+        let me = webid::actor(&viewer.username, &self.state.base_domain);
+        let theirs = match crate::mastodon_api::local_username(self.state, actor) {
+            Some(username) => match self.user(&username).await {
+                Some(author) => author_blocks(self.state, &author, &me),
+                None => false,
+            },
+            None => false,
+        };
+        self.blocked_by.insert(actor.to_string(), theirs);
+        theirs
+    }
+
+    /// Hidden from the viewer's timelines: blocked either way, or muted.
+    pub async fn hidden_in_timeline(&mut self, actor: &str) -> bool {
+        self.muted(actor) || self.blocked(actor).await
     }
 
     pub fn viewer(&self) -> Option<&User> {
@@ -422,13 +488,21 @@ impl<'a> Renderer<'a> {
         translate::try_status_with(note, author, &self.state.base_domain, &context)
     }
 
-    /// A local note by IRI, if it exists and the viewer may read it.
+    /// A local note by IRI, if it exists and the viewer may read it (spec
+    /// U1), and, with Tier 1, no block stands between them (spec T11's
+    /// `visible`).
     pub async fn readable(&mut self, iri: &str) -> Option<(User, Value)> {
         let owner = self.owner_of(iri).await?;
         let pod = self.state.stores.pod(owner.id).ok()?;
         let note = brolly_store::collection::read_record(&pod.read_store(), iri)?;
-        can_read(self.state, &owner, &pod, self.viewer.as_ref(), iri, &note)
-            .then_some((owner, note))
+        if !can_read(self.state, &owner, &pod, self.viewer.as_ref(), iri, &note) {
+            return None;
+        }
+        let actor = webid::actor(&owner.username, &self.state.base_domain);
+        if self.blocked(&actor).await {
+            return None;
+        }
+        Some((owner, note))
     }
 
     /// A boost as a Status (spec T2): its target must exist and be readable
@@ -439,6 +513,28 @@ impl<'a> Renderer<'a> {
         let author = self.author_of_user(&owner).await;
         let status = self.status(&note, &author).await?;
         translate::boost(activity, booster, status, &self.state.base_domain)
+    }
+
+    /// One row of a timeline the viewer's blocks and mutes apply to (spec
+    /// T11): hidden when its author, or a boost's original author, is
+    /// blocked either way or muted.
+    pub async fn timeline_row(&mut self, row: &brolly_mastodon::timeline::Row) -> Option<Value> {
+        if self.state.mastodon_tier_1 && self.viewer.is_some() {
+            if self.hidden_in_timeline(&row.author_actor).await {
+                return None;
+            }
+            let original = match &row.boost_of {
+                Some(target) => self.owner_of(target).await,
+                None => None,
+            };
+            if let Some(owner) = original {
+                let actor = webid::actor(&owner.username, &self.state.base_domain);
+                if self.muted(&actor) {
+                    return None;
+                }
+            }
+        }
+        self.row(row).await
     }
 
     /// One timeline row as a Status: a note or, with Tier 1, a boost.
@@ -558,4 +654,35 @@ pub fn forget_backfill_marker(state: &AppState) {
     if let Err(error) = brolly_store::index::clear_backfill_marker(state.stores.instance()) {
         tracing::error!(%error, "could not clear the reply index marker");
     }
+}
+
+// --- blocks (spec T11) ------------------------------------------------------------
+
+/// Does `author`'s moderation document block `actor`?
+pub fn author_blocks(state: &AppState, author: &User, actor: &str) -> bool {
+    match state.stores.pod(author.id) {
+        Ok(pod) => {
+            moderation(&pod.read_store(), &root_of(state, author), &now_stamp()).blocks(actor)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Is there a block between a local `member` and `actor`, either way? The
+/// member's document, then, when `actor` is a local member, theirs.
+pub async fn blocks_between(state: &AppState, member: &User, actor: &str) -> bool {
+    if author_blocks(state, member, actor) {
+        return true;
+    }
+    let Some(username) = crate::mastodon_api::local_username(state, actor) else {
+        return false;
+    };
+    let Ok(Some(other)) = db::find_by_username(&state.pool, &username).await else {
+        return false;
+    };
+    author_blocks(
+        state,
+        &other,
+        &webid::actor(&member.username, &state.base_domain),
+    )
 }

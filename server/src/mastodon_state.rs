@@ -27,6 +27,7 @@ use crate::social::{self, Renderer};
 const TIMELINES: [&str; 2] = ["home", "notifications"];
 
 /// Change a member's Mastodon settings under their pod's write lock.
+#[allow(clippy::result_large_err)] // a `Response` is the refusal, as in pod.rs
 fn update_settings<T>(
     state: &AppState,
     user: &User,

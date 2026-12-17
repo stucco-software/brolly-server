@@ -532,6 +532,9 @@ async fn who_did(
         if !seen.insert(actor.clone()) {
             continue;
         }
+        if renderer.blocked(&actor).await {
+            continue;
+        }
         if let Some(author) = renderer.author(&actor).await {
             accounts.push(translate::account(&author, &state.base_domain));
         }
@@ -710,6 +713,9 @@ pub async fn tag_timeline(
         if only_media && note["attachment"].as_array().is_none_or(Vec::is_empty) {
             continue;
         }
+        if renderer.muted(&webid::actor(&owner.username, &state.base_domain)) {
+            continue;
+        }
         let author = renderer.author_of_user(&owner).await;
         if let Some(status) = renderer.status(&note, &author).await {
             statuses.push(status);
@@ -879,6 +885,13 @@ pub async fn account_statuses(
         return not_found();
     };
     let mut renderer = Renderer::new(&state, viewer.as_ref());
+    // A block either way empties the list (spec T11).
+    if renderer
+        .blocked(&webid::actor(&owner.username, &state.base_domain))
+        .await
+    {
+        return Json(Vec::<Value>::new()).into_response();
+    }
 
     if truthy(query.pinned.as_deref()) {
         let pins = {

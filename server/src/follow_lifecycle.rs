@@ -148,6 +148,18 @@ pub(crate) async fn accept_at_once(state: &AppState, user: &User, follow: &str) 
     }
 }
 
+/// Answer `follow` with a `Reject` from `user`, recording nothing (spec
+/// T11: a Follow from someone the recipient blocks).
+pub(crate) async fn reject_at_once(state: &AppState, user: &User, follow: &str) {
+    let me = webid::actor(&user.username, &state.base_domain);
+    let base = format!("https://{}.{}", user.username, state.base_domain);
+    let reject =
+        crate::outbox::as_activity_now(&json!({"type": "Reject", "object": follow}), &me, &base);
+    if let Err(e) = Box::pin(crate::outbox::deliver(state, user, &me, &reject)).await {
+        tracing::error!(error = ?e, "the automatic Reject failed");
+    }
+}
+
 /// An `Accept` or `Reject` arriving at the follower.
 ///
 /// It counts only for a `Follow` this member sent to the answer's actor, and
