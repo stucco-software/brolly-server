@@ -1165,7 +1165,8 @@ fn finish_a_new_collection(
 /// binary addressed to a container or an auxiliary is still [`LdpError::NotRdf`],
 /// because those targets never take one whatever is there. Replacing a binary
 /// with new bytes is the same kind and unaffected; the description triples
-/// live in its `.meta` now (spec 5d, H6), so they survive the replacement.
+/// live in its `.meta` now (spec 5d, H6), so they survive the replacement,
+/// all but a protocol upload's mark (stage 4d, P3), which a replace drops.
 ///
 /// Every refusal comes before the first write.
 ///
@@ -1243,6 +1244,16 @@ pub fn put_in(
                     byte_size: blob.byte_size,
                 }),
             )?;
+            // A protocol upload overwritten through Solid is the member's
+            // now: its mark goes, the rest of its description stays (stage
+            // 4d, P3), so the cleanup never takes the member's own bytes.
+            // Only a replace can find one: protocol uploads mint new paths.
+            // Harmless with media off, which writes no mark.
+            if written == Written::Replaced
+                && let Some(quads) = brolly_store::media::unmarked(&*w, &resource)?
+            {
+                w.set_description(&resource, &quads)?;
+            }
             Some(blob.digest.as_str())
         }
     };

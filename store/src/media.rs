@@ -179,6 +179,33 @@ pub fn description(
     Ok(quads)
 }
 
+/// `resource`'s `.meta` with its mark taken out, or `None` when it carries
+/// none. A Solid overwrite of a marked file's bytes writes it, so the file
+/// is the member's from then on and the cleanup never judges it (stage 4d,
+/// P3). Everything else in the `.meta`, alt text included, is kept.
+pub fn unmarked(r: &impl PodRead, resource: &str) -> Result<Option<Vec<Quad>>, StoreError> {
+    let graph = meta_graph(resource);
+    let subject = NamedOrBlankNode::NamedNode(iri(resource));
+    let all: Vec<Quad> = r
+        .quads_for_pattern(
+            None,
+            None,
+            None,
+            Some(GraphNameRef::NamedNode(graph.as_ref())),
+        )
+        .map(|quad| quad.map_err(StoreError::from))
+        .collect::<Result<_, _>>()?;
+    let is_mark = |q: &Quad| {
+        q.subject == subject
+            && (q.predicate.as_str() == vocab::BROLLY_UPLOADED_VIA
+                || q.predicate.as_str() == vocab::BROLLY_UPLOADED_AT)
+    };
+    if !all.iter().any(is_mark) {
+        return Ok(None);
+    }
+    Ok(Some(all.into_iter().filter(|q| !is_mark(q)).collect()))
+}
+
 /// The composer's public shape (outbox `write_acl`, `ReadGrant::Public`):
 /// `#owner` Read/Write/Control for the owner, `#read-0` Read for
 /// `foaf:Agent`, both `accessTo` the resource.
