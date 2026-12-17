@@ -2263,3 +2263,611 @@ async fn with_moderation_off_the_confirm_page_is_unchanged() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+// --- Task 5.1: the queue, the detail page and the media route ---------------------
+
+async fn console_from(h: &Harness, m: &Member, uri: &str, form: &str, origin: &str) -> Reply {
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    let cookie = session(h, m).await;
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::HOST, BASE)
+        .header(header::ORIGIN, origin)
+        .header(
+            header::COOKIE,
+            format!("{}={cookie}", brolly_identity::extract::SESSION_COOKIE),
+        )
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(form.to_string()))
+        .unwrap();
+    send(h, request).await
+}
+
+fn enc(s: &str) -> String {
+    form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[tokio::test]
+async fn the_queue_lists_open_reports_for_admins() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=spam").await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    let queue = console(&h, &keeper, "GET", "/admin/reports", None).await;
+    assert_eq!(queue.status, StatusCode::OK, "{}", queue.body);
+    assert!(queue.body.contains(&format!("/admin/reports/{report}")));
+    assert!(queue.body.contains("@bob"));
+    assert!(queue.body.contains("Reports (1)"), "the tab counts");
+    let overview = console(&h, &keeper, "GET", "/admin", None).await;
+    assert!(overview.body.contains("Open reports"));
+    console(
+        &h,
+        &keeper,
+        "POST",
+        &format!("/admin/reports/{report}/dismiss"),
+        Some("reason=fine"),
+    )
+    .await;
+    let queue = console(&h, &keeper, "GET", "/admin/reports", None).await;
+    assert!(!queue.body.contains(&format!("/admin/reports/{report}")));
+    let resolved = console(&h, &keeper, "GET", "/admin/reports?resolved=1", None).await;
+    assert!(resolved.body.contains(&format!("/admin/reports/{report}")));
+}
+
+#[tokio::test]
+async fn members_and_moderation_off_get_404() {
+    let paths = [
+        "/admin/reports".to_string(),
+        format!("/admin/reports/{}", uuid::Uuid::nil()),
+        format!("/admin/reports/{}/media?iri=x", uuid::Uuid::nil()),
+        "/admin/moderation".to_string(),
+        format!("/admin/moderation/{}/restore", uuid::Uuid::nil()),
+        "/admin/users/bob/limit".to_string(),
+        "/admin/users/bob/remove".to_string(),
+    ];
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    member(&h, "bob").await;
+    for path in &paths {
+        let reply = console(&h, &alice, "GET", path, None).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "member at {path}");
+    }
+    let h = moderation_off().await;
+    let keeper = admin(&h, "keeper").await;
+    member(&h, "bob").await;
+    for path in &paths {
+        let reply = console(&h, &keeper, "GET", path, None).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "off at {path}");
+    }
+    for path in [
+        "/admin/users/bob/limit",
+        "/admin/users/bob/unlimit",
+        "/admin/users/bob/remove",
+    ] {
+        let reply = console(&h, &keeper, "POST", path, Some("")).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "off POST {path}");
+    }
+    let page = console(&h, &keeper, "GET", "/admin", None).await;
+    assert!(!page.body.contains("Reports ("));
+    assert!(!page.body.contains("Open reports"));
+    let page = console(&h, &keeper, "GET", "/admin/users", None).await;
+    assert!(!page.body.contains("/limit"));
+}
+
+#[tokio::test]
+async fn the_detail_shows_now_and_when_reported() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let one = post_status(&h, &bob, "status=first+offending+words").await;
+    let two = post_status(&h, &bob, "status=second+offending+words").await;
+    let three = post_status(&h, &bob, "status=third+offending+words").await;
+    let report = file_report(&h, &alice, &bob, &[&one, &two, &three]).await;
+    let page = console(
+        &h,
+        &keeper,
+        "GET",
+        &format!("/admin/reports/{report}"),
+        None,
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("first offending words"));
+    assert!(page.body.contains("please look"), "the comment");
+    assert!(page.body.contains("<strong>Now:</strong> live"));
+    // The snapshot differs from the live note: edited since.
+    sqlx::query(
+        "UPDATE report_evidence SET object = jsonb_set(object, '{content}', '\"<p>older</p>\"') WHERE iri = $1",
+    )
+    .bind(iri_of(&one))
+    .execute(&h.db.pool)
+    .await
+    .unwrap();
+    remove(&h, &keeper, &bob, &iri_of(&two)).await.unwrap();
+    delete(&h, &format!("/api/v1/statuses/{}", sid(&three)), &bob.token).await;
+    let page = console(
+        &h,
+        &keeper,
+        "GET",
+        &format!("/admin/reports/{report}"),
+        None,
+    )
+    .await;
+    assert!(
+        page.body.contains("live, edited since the report"),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("removed by a moderator"));
+    assert!(page.body.contains("deleted by the author"));
+    // The snapshot is still what the reporter saw.
+    assert!(page.body.contains("third offending words"));
+}
+
+#[tokio::test]
+async fn a_followers_only_post_shows_live_to_an_unaddressed_admin() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    let status = post_status(&h, &bob, "status=for+followers&visibility=private").await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    let page = console(
+        &h,
+        &keeper,
+        "GET",
+        &format!("/admin/reports/{report}"),
+        None,
+    )
+    .await;
+    assert!(
+        page.body.contains("<strong>Now:</strong> live"),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("for followers"));
+}
+
+#[tokio::test]
+async fn the_evidence_is_sanitized_on_render() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=hello").await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    sqlx::query(
+        "UPDATE report_evidence SET object = jsonb_set(object, '{content}', to_jsonb('<p>kept</p><script>alert(1)</script><img src=x onerror=alert(2)>'::text))",
+    )
+    .execute(&h.db.pool)
+    .await
+    .unwrap();
+    let page = console(
+        &h,
+        &keeper,
+        "GET",
+        &format!("/admin/reports/{report}"),
+        None,
+    )
+    .await;
+    assert!(page.body.contains("kept"));
+    assert!(!page.body.contains("<script>alert"), "{}", page.body);
+    assert!(!page.body.contains("onerror"));
+}
+
+#[tokio::test]
+async fn the_media_route_streams_reported_attachments_only() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let (media, slug) = upload(&h, &bob).await;
+    let (_, other) = upload(&h, &bob).await;
+    let status = post_status(
+        &h,
+        &bob,
+        &format!("status=look&visibility=public&media_ids[]={media}"),
+    )
+    .await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    let url = format!("{}media/{slug}", root_of(&bob));
+    let path = format!("/admin/reports/{report}/media?iri={}", enc(&url));
+    let got = console(&h, &keeper, "GET", &path, None).await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+    assert_eq!(got.body, "PNG-BYTES");
+    let unreported = format!(
+        "/admin/reports/{report}/media?iri={}",
+        enc(&format!("{}media/{other}", root_of(&bob)))
+    );
+    assert_eq!(
+        console(&h, &keeper, "GET", &unreported, None).await.status,
+        StatusCode::NOT_FOUND
+    );
+    // A member never gets it.
+    assert_eq!(
+        console(&h, &alice, "GET", &path, None).await.status,
+        StatusCode::NOT_FOUND
+    );
+    // After removal, from the hold.
+    remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    let got = console(&h, &keeper, "GET", &path, None).await;
+    assert_eq!(got.status, StatusCode::OK);
+    assert_eq!(got.body, "PNG-BYTES");
+}
+
+// --- Task 5.2: actions from a report, and the member remove page --------------------
+
+#[tokio::test]
+async fn remove_from_a_report_resolves_it() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=spam").await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    let done = console(
+        &h,
+        &keeper,
+        "POST",
+        &format!("/admin/reports/{report}/remove"),
+        Some(&format!("iri={}&reason=spam", enc(&iri_of(&status)))),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert!(done.body.contains("removed"));
+    assert!(!public_ids(&h).await.contains(&sid(&status)));
+    let row = mdb::report(&h.db.pool, report).await.unwrap().unwrap();
+    assert_eq!(row.resolution.as_deref(), Some("actioned"));
+    let log = mdb::actions(&h.db.pool, Some(bob.id), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(log[0].action, "remove_post");
+    assert_eq!(log[0].report_id, Some(report));
+}
+
+#[tokio::test]
+async fn an_iri_outside_the_report_is_400() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=spam").await;
+    let other = post_status(&h, &bob, "status=fine").await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    let refused = console(
+        &h,
+        &keeper,
+        "POST",
+        &format!("/admin/reports/{report}/remove"),
+        Some(&format!("iri={}&reason=x", enc(&iri_of(&other)))),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert!(
+        refused
+            .body
+            .contains("that post isn&#39;t part of this report")
+            || refused.body.contains("that post isn't part of this report"),
+        "{}",
+        refused.body
+    );
+    assert!(public_ids(&h).await.contains(&sid(&other)));
+}
+
+#[tokio::test]
+async fn the_member_page_removes_a_record_by_at_uri_and_by_pod_url() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let (bob, cookie) = repo_member(&h, "bob").await;
+    create_record(&h, &cookie, RKEY, a_post("one")).await;
+    create_record(&h, &cookie, "3lccccccccccc", a_post("two")).await;
+    let page = console(&h, &keeper, "GET", "/admin/users/bob/remove", None).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let did = did_of(&h, &bob).await;
+    let at = format!("at://{did}/{POST_NSID}/{RKEY}");
+    let done = console(
+        &h,
+        &keeper,
+        "POST",
+        "/admin/users/bob/remove",
+        Some(&format!("iri={}&reason=x", enc(&at))),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert_ne!(get_record(&h, &bob, RKEY).await.status, StatusCode::OK);
+    let done = console(
+        &h,
+        &keeper,
+        "POST",
+        "/admin/users/bob/remove",
+        Some(&format!(
+            "iri={}&reason=x",
+            enc(&record_iri(&bob, "3lccccccccccc"))
+        )),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert_ne!(
+        get_record(&h, &bob, "3lccccccccccc").await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn the_member_page_refuses_another_members_iri() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    member(&h, "bob").await;
+    let status = post_status(&h, &alice, "status=mine").await;
+    let refused = console(
+        &h,
+        &keeper,
+        "POST",
+        "/admin/users/bob/remove",
+        Some(&format!("iri={}&reason=x", enc(&iri_of(&status)))),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert!(
+        refused.body.contains("a post the instance can remove"),
+        "{}",
+        refused.body
+    );
+    assert!(public_ids(&h).await.contains(&sid(&status)));
+}
+
+#[tokio::test]
+async fn dismiss_and_resolve_log_and_resolve() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=meh").await;
+    let first = file_report(&h, &alice, &bob, &[&status]).await;
+    let second = file_report(&h, &alice, &bob, &[&status]).await;
+    let done = console(
+        &h,
+        &keeper,
+        "POST",
+        &format!("/admin/reports/{first}/dismiss"),
+        Some("reason=not+a+rule"),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    let done = console(
+        &h,
+        &keeper,
+        "POST",
+        &format!("/admin/reports/{second}/resolve"),
+        Some("reason=talked+to+them"),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER);
+    let a = mdb::report(&h.db.pool, first).await.unwrap().unwrap();
+    let b = mdb::report(&h.db.pool, second).await.unwrap().unwrap();
+    assert_eq!(a.resolution.as_deref(), Some("dismissed"));
+    assert_eq!(b.resolution.as_deref(), Some("actioned"));
+    let log = mdb::actions(&h.db.pool, Some(bob.id), None, 10)
+        .await
+        .unwrap();
+    let kinds: Vec<&str> = log.iter().map(|r| r.action.as_str()).collect();
+    assert_eq!(kinds, vec!["resolve_report", "dismiss_report"]);
+    // A second dismissal is refused: it's resolved.
+    let again = console(
+        &h,
+        &keeper,
+        "POST",
+        &format!("/admin/reports/{first}/dismiss"),
+        Some("reason=again"),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn limit_guard_refuses_self_and_last_admin() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let refused = console(
+        &h,
+        &keeper,
+        "POST",
+        "/admin/users/keeper/limit",
+        Some("reason=x"),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert!(
+        refused.body.contains("your own account"),
+        "{}",
+        refused.body
+    );
+    let refused = console(&h, &keeper, "POST", "/admin/users/keeper/disable", Some("")).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    // The page works, and limiting someone else does.
+    let page = console(&h, &keeper, "GET", "/admin/users/bob/limit", None).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("name=\"reason\""));
+    let done = console(
+        &h,
+        &keeper,
+        "POST",
+        "/admin/users/bob/limit",
+        Some("reason=x"),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(moderation::limited(&h.state).await.contains(&bob.id));
+    let users = console(&h, &keeper, "GET", "/admin/users", None).await;
+    assert!(users.body.contains("/admin/users/bob/unlimit"));
+    let done = console(
+        &h,
+        &keeper,
+        "POST",
+        "/admin/users/bob/unlimit",
+        Some("reason=y"),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(!moderation::limited(&h.state).await.contains(&bob.id));
+}
+
+#[tokio::test]
+async fn every_new_post_is_refused_cross_origin() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=x").await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    let nil = uuid::Uuid::nil();
+    for path in [
+        format!("/admin/reports/{report}/remove"),
+        format!("/admin/reports/{report}/dismiss"),
+        format!("/admin/reports/{report}/resolve"),
+        "/admin/users/bob/remove".to_string(),
+        "/admin/users/bob/limit".to_string(),
+        "/admin/users/bob/unlimit".to_string(),
+        format!("/admin/moderation/{nil}/restore"),
+    ] {
+        let refused = console_from(&h, &keeper, &path, "reason=x", "https://evil.example").await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let row = mdb::report(&h.db.pool, report).await.unwrap().unwrap();
+    assert!(row.resolved_at.is_none());
+}
+
+#[tokio::test]
+async fn a_reason_over_1000_is_400() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=x").await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    let long = "a".repeat(1001);
+    for (path, form) in [
+        (
+            format!("/admin/reports/{report}/dismiss"),
+            format!("reason={long}"),
+        ),
+        (
+            format!("/admin/reports/{report}/remove"),
+            format!("iri={}&reason={long}", enc(&iri_of(&status))),
+        ),
+        (
+            "/admin/users/bob/limit".to_string(),
+            format!("reason={long}"),
+        ),
+        (
+            "/admin/users/bob/disable".to_string(),
+            format!("reason={long}"),
+        ),
+    ] {
+        let refused = console(&h, &keeper, "POST", &path, Some(&form)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path}");
+        assert!(
+            refused.body.contains("a reason is at most 1000 characters"),
+            "{path}: {}",
+            refused.body
+        );
+    }
+    assert!(user_of(&h, &bob).await.is_active());
+    assert!(public_ids(&h).await.contains(&sid(&status)));
+}
+
+// --- Task 5.3: the moderation log, restore and retry ---------------------------------
+
+#[tokio::test]
+async fn the_log_lists_newest_first_and_filters_by_member() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    limit(&h, &keeper, &alice).await;
+    limit(&h, &keeper, &bob).await;
+    unlimit(&h, &keeper, &bob).await;
+    let log = console(&h, &keeper, "GET", "/admin/moderation", None).await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    let unlimit_at = log.body.find("unlimit").unwrap();
+    let alice_at = log.body.find("@alice").unwrap();
+    assert!(unlimit_at < alice_at, "newest first");
+    let only_bob = console(&h, &keeper, "GET", "/admin/moderation?member=bob", None).await;
+    assert!(only_bob.body.contains("@bob"));
+    assert!(!only_bob.body.contains("<td>@alice</td>"));
+}
+
+#[tokio::test]
+async fn restore_from_the_log() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=wrongly+removed&visibility=public").await;
+    let removed = remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    let log = console(&h, &keeper, "GET", "/admin/moderation", None).await;
+    let restore_path = format!("/admin/moderation/{}/restore", removed.action_id);
+    assert!(log.body.contains(&restore_path));
+    let page = console(&h, &keeper, "GET", &restore_path, None).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("wrongly removed"));
+    assert!(page.body.contains("sent to followers again"));
+    let done = console(&h, &keeper, "POST", &restore_path, Some("reason=sorry")).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(public_ids(&h).await.contains(&sid(&status)));
+    // Twice is refused.
+    let again = console(&h, &keeper, "POST", &restore_path, Some("reason=again")).await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn restore_of_a_non_removal_is_404() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    limit(&h, &keeper, &bob).await;
+    let log = mdb::actions(&h.db.pool, Some(bob.id), None, 1)
+        .await
+        .unwrap();
+    let path = format!("/admin/moderation/{}/restore", log[0].id);
+    assert_eq!(
+        console(&h, &keeper, "GET", &path, None).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        console(&h, &keeper, "POST", &path, Some("reason=x"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn an_old_pending_row_shows_interrupted_with_retry() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=x").await;
+    sqlx::query(
+        "INSERT INTO moderation_actions (id, moderator_id, moderator_name, action, target_id, target_name, subject_iri, outcome, created_at) \
+         VALUES ($1, $2, 'keeper', 'remove_post', $3, 'bob', $4, 'pending', now() - interval '20 minutes')",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(keeper.id)
+    .bind(bob.id)
+    .bind(iri_of(&status))
+    .execute(&h.db.pool)
+    .await
+    .unwrap();
+    let log = console(&h, &keeper, "GET", "/admin/moderation", None).await;
+    assert!(log.body.contains("interrupted"), "{}", log.body);
+    assert!(log.body.contains("/admin/users/bob/remove?iri="));
+    assert!(log.body.contains(">Retry<"));
+}

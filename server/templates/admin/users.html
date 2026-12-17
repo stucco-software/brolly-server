@@ -71,7 +71,18 @@
               {% else %}
               <a href="/admin/users/{{ member.username }}/disable" aria-label="Disable @{{ member.username }}">Disable</a>
               {% endif %}
-              <a href="/admin/users/{{ member.username }}/delete" aria-label="Delete @{{ member.username }}">Delete</a>
+              <a href="/admin/users/{{ member.username }}/delete" aria-label="Delete @{{ member.username }}">Delete</a>{% if moderation %}
+              {% if member.limited %}
+              <mark class="chip chip-disabled">limited</mark>
+              <form method="post" action="/admin/users/{{ member.username }}/unlimit" class="inline-form">
+                <button type="submit" aria-label="Unlimit @{{ member.username }}">Unlimit</button>
+              </form>
+              {% else %}
+              <a href="/admin/users/{{ member.username }}/limit" aria-label="Limit @{{ member.username }}">Limit</a>
+              {% endif %}
+              <a href="/admin/users/{{ member.username }}/remove" aria-label="Remove a post of @{{ member.username }}">Remove a post</a>
+              <a href="/admin/moderation?member={{ member.username }}" aria-label="Moderation log for @{{ member.username }}">Log</a>
+              {%- endif %}
             </td>
           </tr>
           {% endfor %}

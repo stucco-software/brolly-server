@@ -77,7 +77,7 @@ pub async fn bootstrap(pool: &sqlx::PgPool) -> Result<(), DbError> {
 /// **404, not 403**: 403 confirms both that the surface exists and that they
 /// found a real URL, which on an instance whose admin set is one person is a
 /// disclosure with nothing on the other side of the trade.
-async fn require_admin(
+pub(crate) async fn require_admin(
     state: &AppState,
     headers: &HeaderMap,
     path: &str,
@@ -96,11 +96,11 @@ async fn require_admin(
 
 /// What a member sees at any of these paths, and what an admin sees at a
 /// mistyped one. Deliberately identical to the router's own miss.
-fn not_found() -> Response {
+pub(crate) fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
 
-fn server_error() -> Response {
+pub(crate) fn server_error() -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         "Something went wrong. Try again.",
@@ -111,7 +111,7 @@ fn server_error() -> Response {
 /// One tab in the console.
 pub struct Tab {
     pub href: &'static str,
-    pub label: &'static str,
+    pub label: String,
     pub current: bool,
 }
 
@@ -126,10 +126,35 @@ fn tabs(current: &str) -> Vec<Tab> {
     .into_iter()
     .map(|(href, label)| Tab {
         href,
-        label,
+        label: label.to_string(),
         current: href == current,
     })
     .collect()
+}
+
+/// The console's tabs, with instance moderation's two (spec 2026-12-18, M8)
+/// when it is on: "Reports (n)" with the open count, and "Moderation log".
+pub(crate) async fn console_tabs(state: &AppState, current: &str) -> Vec<Tab> {
+    let mut tabs = tabs(current);
+    if state.instance_moderation {
+        let open = crate::moderation_db::count_open(&state.pool)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "counting open reports failed");
+                0
+            });
+        tabs.push(Tab {
+            href: "/admin/reports",
+            label: format!("Reports ({open})"),
+            current: current == "/admin/reports",
+        });
+        tabs.push(Tab {
+            href: "/admin/moderation",
+            label: "Moderation log".to_string(),
+            current: current == "/admin/moderation",
+        });
+    }
+    tabs
 }
 
 // --- overview ----------------------------------------------------------------
@@ -149,6 +174,8 @@ struct OverviewPage<'a> {
     federation: bool,
     /// Whether `did:plc` operations reach the real directory.
     plc_submit: bool,
+    /// Open reports (spec 2026-12-18, M8); `None` with moderation off.
+    open_reports: Option<i64>,
 }
 
 /// `GET /admin`
@@ -164,15 +191,27 @@ pub async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Resp
         tracing::error!("admin overview could not count accounts");
         return server_error();
     };
+    let open_reports = if state.instance_moderation {
+        match crate::moderation_db::count_open(&state.pool).await {
+            Ok(n) => Some(n),
+            Err(e) => {
+                tracing::error!(error = %e, "admin overview could not count open reports");
+                return server_error();
+            }
+        }
+    } else {
+        None
+    };
 
     render(&OverviewPage {
         chrome: state.chrome(),
-        tabs: tabs("/admin"),
+        tabs: console_tabs(&state, "/admin").await,
         base_domain: &state.base_domain,
         members,
         admins,
         federation: brolly_activitypub::FEDERATION_ENABLED,
         plc_submit: state.plc_client.is_some(),
+        open_reports,
     })
 }
 
@@ -202,6 +241,9 @@ struct MemberView {
     /// just submitted and had refused.
     quota_entered: String,
     quota_error: Option<String>,
+    /// Limited by the instance's moderators (spec 2026-12-18, M6). Always
+    /// false with moderation off.
+    limited: bool,
 }
 
 #[derive(Template)]
@@ -210,6 +252,8 @@ struct UsersPage<'a> {
     chrome: Chrome<'a>,
     tabs: Vec<Tab>,
     members: Vec<MemberView>,
+    /// Instance moderation's per-member links (spec 2026-12-18, M8).
+    moderation: bool,
 }
 
 /// A size an admin submitted for one member and had refused: the row it
@@ -231,6 +275,11 @@ async fn users_page<'a>(
     })?;
     // Every member's usage, measured off the async workers in one go.
     let usages = crate::pod::pods_bytes(state, rows.iter().map(|row| row.id).collect()).await;
+    let limited = if state.instance_moderation {
+        crate::moderation::limited(state).await
+    } else {
+        Default::default()
+    };
     let members = rows
         .into_iter()
         .zip(usages)
@@ -264,13 +313,15 @@ async fn users_page<'a>(
                 quota_note,
                 quota_entered,
                 quota_error,
+                limited: limited.contains(&row.id),
             }
         })
         .collect();
     Ok(UsersPage {
         chrome: state.chrome(),
-        tabs: tabs("/admin/users"),
+        tabs: console_tabs(state, "/admin/users").await,
         members,
+        moderation: state.instance_moderation,
     })
 }
 
@@ -462,7 +513,7 @@ async fn agents_page(
     };
     Ok(AgentsPage {
         chrome: state.chrome(),
-        tabs: tabs("/admin/agents"),
+        tabs: console_tabs(state, "/admin/agents").await,
         links,
         password,
         pair,
@@ -818,7 +869,7 @@ async fn invites_page<'a>(
     };
     Ok(InvitesPage {
         chrome: state.chrome(),
-        tabs: tabs("/admin/invites"),
+        tabs: console_tabs(state, "/admin/invites").await,
         invites,
         minted,
         register_url: format!("https://{}/register", state.base_domain),
@@ -981,7 +1032,7 @@ struct ConfirmPage<'a> {
     report: Option<uuid::Uuid>,
 }
 
-fn confirm_page<'a>(
+async fn confirm_page<'a>(
     state: &'a AppState,
     action: Action,
     username: &str,
@@ -1000,6 +1051,17 @@ fn confirm_page<'a>(
             "Disable",
             None,
         ),
+        Action::Limit => (
+            format!("Limit @{username}?"),
+            vec![
+                "Their posts leave the public and tag timelines, the directory and search for anyone who doesn't follow them.",
+                "Their mentions, favourites and boosts don't notify anyone who doesn't follow them.",
+                "Followers see them as before. Nothing is deleted, and they can still post.",
+                "They are told, with the reason. Unlimit them from the members page.",
+            ],
+            "Limit",
+            None,
+        ),
         Action::Delete => (
             format!("Delete @{username}?"),
             vec![
@@ -1014,7 +1076,7 @@ fn confirm_page<'a>(
     };
     ConfirmPage {
         chrome: state.chrome(),
-        tabs: tabs("/admin/users"),
+        tabs: console_tabs(state, "/admin/users").await,
         heading,
         consequences,
         action: format!("/admin/users/{username}/{}", action.verb()),
@@ -1065,6 +1127,8 @@ impl ReportQuery {
 enum Action {
     Disable,
     Delete,
+    /// Instance moderation's limit (spec 2026-12-18, M6).
+    Limit,
 }
 
 impl Action {
@@ -1072,13 +1136,14 @@ impl Action {
         match self {
             Action::Disable => "disable",
             Action::Delete => "delete",
+            Action::Limit => "limit",
         }
     }
 }
 
 /// The member a path names, or the response that ends the request: 404 for
 /// nobody (an admin, so no disclosure), 500 for a failed lookup.
-async fn member(state: &AppState, username: &str) -> Result<User, Response> {
+pub(crate) async fn member(state: &AppState, username: &str) -> Result<User, Response> {
     match db::find_by_username(&state.pool, username).await {
         Ok(Some(member)) => Ok(member),
         Ok(None) => Err(not_found()),
@@ -1090,7 +1155,11 @@ async fn member(state: &AppState, username: &str) -> Result<User, Response> {
 }
 
 /// Why an admin may not take `target` away, if they may not.
-async fn guard(state: &AppState, admin: &User, target: &User) -> Result<Option<String>, Response> {
+pub(crate) async fn guard(
+    state: &AppState,
+    admin: &User,
+    target: &User,
+) -> Result<Option<String>, Response> {
     if admin.id == target.id {
         return Ok(Some("You can't do this to your own account.".into()));
     }
@@ -1109,7 +1178,7 @@ async fn guard(state: &AppState, admin: &User, target: &User) -> Result<Option<S
     Ok(None)
 }
 
-fn refused_action(
+async fn refused_action(
     state: &AppState,
     action: Action,
     username: &str,
@@ -1118,7 +1187,7 @@ fn refused_action(
 ) -> Response {
     (
         StatusCode::BAD_REQUEST,
-        render(&confirm_page(state, action, username, Some(error), report)),
+        render(&confirm_page(state, action, username, Some(error), report).await),
     )
         .into_response()
 }
@@ -1146,13 +1215,7 @@ async fn confirm(
         Ok(error) => error,
         Err(response) => return response,
     };
-    render(&confirm_page(
-        &state,
-        action,
-        &target.username,
-        error,
-        report,
-    ))
+    render(&confirm_page(&state, action, &target.username, error, report).await)
 }
 
 /// `GET /admin/users/{username}/disable`
@@ -1164,6 +1227,101 @@ pub async fn disable_confirm(
 ) -> Response {
     let report = ReportQuery::id(query);
     confirm(state, headers, username, Action::Disable, report).await
+}
+
+/// `GET /admin/users/{username}/limit` — instance moderation (spec
+/// 2026-12-18, M6, M8); 404 with it off.
+pub async fn limit_confirm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    username: Result<Path<String>, PathRejection>,
+    query: Result<Query<ReportQuery>, QueryRejection>,
+) -> Response {
+    if !state.instance_moderation {
+        return not_found();
+    }
+    let report = ReportQuery::id(query);
+    confirm(state, headers, username, Action::Limit, report).await
+}
+
+/// `POST /admin/users/{username}/limit`
+pub async fn limit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    username: Result<Path<String>, PathRejection>,
+    form: Result<Form<ModerationForm>, FormRejection>,
+) -> Response {
+    if !state.instance_moderation {
+        return not_found();
+    }
+    let admin = match require_admin(&state, &headers, "/admin/users").await {
+        Ok(admin) => admin,
+        Err(response) => return response,
+    };
+    let Ok(Path(username)) = username else {
+        return not_found();
+    };
+    let target = match member(&state, &username).await {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let form = form.map(|Form(f)| f).unwrap_or_default();
+    let report = form.report();
+    match guard(&state, &admin, &target).await {
+        Ok(None) => {}
+        Ok(Some(error)) => {
+            return refused_action(&state, Action::Limit, &target.username, error, report).await;
+        }
+        Err(response) => return response,
+    }
+    // A report id that names nothing is dropped, not an error.
+    let report = match report {
+        Some(id) => match crate::moderation_db::report(&state.pool, id).await {
+            Ok(found) => found.map(|_| id),
+            Err(_) => return server_error(),
+        },
+        None => None,
+    };
+    match crate::moderation::limit_account(&state, &admin, &target, &form.reason, report).await {
+        Ok(_) => Redirect::to("/admin/users").into_response(),
+        Err(crate::moderation::ActionError::Refused(error)) => {
+            refused_action(&state, Action::Limit, &target.username, error, report).await
+        }
+        Err(crate::moderation::ActionError::NotFound) => not_found(),
+        Err(crate::moderation::ActionError::Failed(_)) => server_error(),
+    }
+}
+
+/// `POST /admin/users/{username}/unlimit`
+pub async fn unlimit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    username: Result<Path<String>, PathRejection>,
+    form: Result<Form<ModerationForm>, FormRejection>,
+) -> Response {
+    if !state.instance_moderation {
+        return not_found();
+    }
+    let admin = match require_admin(&state, &headers, "/admin/users").await {
+        Ok(admin) => admin,
+        Err(response) => return response,
+    };
+    let Ok(Path(username)) = username else {
+        return not_found();
+    };
+    let target = match member(&state, &username).await {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let form = form.map(|Form(f)| f).unwrap_or_default();
+    match crate::moderation::unlimit_account(&state, &admin, &target, &form.reason).await {
+        Ok(_) => Redirect::to("/admin/users").into_response(),
+        Err(crate::moderation::ActionError::Refused(error)) => {
+            refused_action(&state, Action::Limit, &target.username, error, None).await
+        }
+        Err(crate::moderation::ActionError::NotFound) => not_found(),
+        Err(crate::moderation::ActionError::Failed(_)) => server_error(),
+    }
 }
 
 /// `GET /admin/users/{username}/delete`
@@ -1215,7 +1373,8 @@ pub async fn disable(
                 &target.username,
                 error,
                 form.report(),
-            );
+            )
+            .await;
         }
         Err(response) => return response,
     }
@@ -1228,7 +1387,8 @@ pub async fn disable(
                 &target.username,
                 error,
                 form.report(),
-            );
+            )
+            .await;
         }
     };
     match crate::provision::disable_account(&state.pool, &state.commits, &target).await {
@@ -1305,7 +1465,7 @@ pub async fn delete(
     match guard(&state, &admin, &target).await {
         Ok(None) => {}
         Ok(Some(error)) => {
-            return refused_action(&state, Action::Delete, &target.username, error, None);
+            return refused_action(&state, Action::Delete, &target.username, error, None).await;
         }
         Err(response) => return response,
     }
@@ -1316,11 +1476,14 @@ pub async fn delete(
             &target.username,
             format!("Type {} to confirm.", target.username),
             None,
-        );
+        )
+        .await;
     }
     let why = match form_reason(&state, &form) {
         Ok(why) => why,
-        Err(error) => return refused_action(&state, Action::Delete, &target.username, error, None),
+        Err(error) => {
+            return refused_action(&state, Action::Delete, &target.username, error, None).await;
+        }
     };
     // The log row comes first, `pending` (spec M1): a crash mid-delete
     // leaves a trace of who started it.
@@ -1386,7 +1549,7 @@ pub async fn integrations(State(state): State<AppState>, headers: HeaderMap) -> 
     let front = &state.front_end;
     render(&IntegrationsPage {
         chrome: state.chrome(),
-        tabs: tabs("/admin/integrations"),
+        tabs: console_tabs(&state, "/admin/integrations").await,
         service_api: front.service_token_hash.is_some(),
         api_base: format!("https://{}/internal/v1/", state.base_domain),
         handoffs: vec![

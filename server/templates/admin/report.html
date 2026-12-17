@@ -1,0 +1,132 @@
+{% extends "base.html" %}
+
+{% block title %}Report — {{ chrome.instance_name }}{% endblock %}
+
+{% block nav %}{% include "admin/_nav.html" %}{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <div class="dashboard dashboard-wide">
+    <h1>Report about {% if let Some(target) = report.target %}@{{ target }}{% else %}a deleted account{% endif %}</h1>
+    {% include "admin/_tabs.html" %}
+
+    {% if let Some(error) = error %}
+    <p class="error" role="alert">{{ error }}</p>
+    {% endif %}
+    {% if let Some(notice) = notice %}
+    <p class="notice" role="status">{{ notice }}</p>
+    {% endif %}
+
+    <section class="dashboard-card dashboard-card-wide">
+      <dl class="facts">
+        <dt>Reported by</dt>
+        <dd>{{ report.reporter }}</dd>
+        <dt>Filed</dt>
+        <dd>{{ report.filed }}{% if report.forwarded %} <span class="hint">(the reporter asked to forward it)</span>{% endif %}</dd>
+        <dt>Category</dt>
+        <dd>{{ report.category }}</dd>
+        <dt>Comment</dt>
+        <dd>{% if report.comment.is_empty() %}<span class="hint">none</span>{% else %}{{ report.comment }}{% endif %}</dd>
+        <dt>State</dt>
+        <dd>{% if let Some(resolution) = report.resolution %}{{ resolution }}{% if let Some(resolved) = report.resolved %}, {{ resolved }}{% endif %}{% else %}open{% endif %}</dd>
+      </dl>
+    </section>
+
+    <section class="dashboard-card dashboard-card-wide">
+      <h2>Reported posts</h2>
+      {% if statuses.is_empty() %}
+      <p class="hint">The report names no posts; it is about the account.</p>
+      {% endif %}
+      {% for status in statuses %}
+      <article class="report-status">
+        <p class="mono">{{ status.iri }}</p>
+        <p><strong>Now:</strong> {{ status.now }}{% if let Some(removal) = status.removal %} (<a href="/admin/moderation/{{ removal }}/restore">the removal</a>){% endif %}</p>
+        {% if let Some(outcome) = status.outcome %}
+        <p class="notice" role="status">{{ outcome }}</p>
+        {% endif %}
+        <p><strong>When reported:</strong></p>
+        {% if status.snapshot %}
+        <div class="report-snapshot">
+          {% if !status.spoiler.is_empty() %}<p><em>Content warning: {{ status.spoiler }}</em></p>{% endif %}
+          {{ status.content|safe }}
+          <p class="hint">{{ status.visibility }} {{ status.created }}</p>
+          {% for attachment in status.attachments %}
+          <p>
+            {% if attachment.gone %}
+            <span class="hint">{{ attachment.label }}: the author deleted this attachment</span>
+            {% else %}
+            <a href="{{ attachment.href }}">{{ attachment.label }}</a>
+            {% endif %}
+          </p>
+          {% endfor %}
+        </div>
+        {% else %}
+        <p class="hint">No snapshot: it couldn't be read when reported, or it has been purged.</p>
+        {% endif %}
+      </article>
+      {% endfor %}
+    </section>
+
+    {% if open %}
+    {% if let Some(target) = report.target %}
+    <section class="dashboard-card dashboard-card-wide">
+      <h2>Act on this report</h2>
+      {% if any_removable %}
+      <form method="post" action="/admin/reports/{{ report.id }}/remove" class="stack-form">
+        <fieldset>
+          <legend>Remove posts</legend>
+          {% for status in statuses %}{% if status.removable %}
+          <div class="field">
+            <input type="checkbox" id="iri-{{ loop.index }}" name="iri" value="{{ status.iri }}" checked>
+            <label for="iri-{{ loop.index }}" class="mono">{{ status.iri }}</label>
+          </div>
+          {% endif %}{% endfor %}
+        </fieldset>
+        <div class="field">
+          <label for="remove-reason">Reason <span class="hint">(the author is told)</span></label>
+          <textarea id="remove-reason" name="reason" maxlength="1000" rows="3"></textarea>
+        </div>
+        <button type="submit">Remove</button>
+      </form>
+      {% endif %}
+      <p>
+        <a href="/admin/users/{{ target }}/limit?report={{ report.id }}">Limit @{{ target }}</a>
+        <a href="/admin/users/{{ target }}/disable?report={{ report.id }}">Suspend @{{ target }}</a>
+      </p>
+    </section>
+    {% endif %}
+
+    <section class="dashboard-card dashboard-card-wide">
+      <h2>Close this report</h2>
+      <form method="post" action="/admin/reports/{{ report.id }}/dismiss" class="stack-form">
+        <div class="field">
+          <label for="dismiss-reason">Reason for dismissing</label>
+          <textarea id="dismiss-reason" name="reason" maxlength="1000" rows="2"></textarea>
+        </div>
+        <button type="submit">Dismiss</button>
+      </form>
+      <form method="post" action="/admin/reports/{{ report.id }}/resolve" class="stack-form">
+        <div class="field">
+          <label for="resolve-reason">What was done elsewhere</label>
+          <textarea id="resolve-reason" name="reason" maxlength="1000" rows="2"></textarea>
+        </div>
+        <button type="submit">Mark resolved</button>
+      </form>
+    </section>
+    {% endif %}
+
+    <section class="dashboard-card dashboard-card-wide">
+      <h2>Earlier actions on this account</h2>
+      {% if prior.is_empty() %}
+      <p class="hint">None.</p>
+      {% else %}
+      <ul>
+        {% for row in prior %}
+        <li>{{ row.when }}: {{ row.action }} ({{ row.outcome }}) by @{{ row.moderator }}{% if !row.reason.is_empty() %}: {{ row.reason }}{% endif %}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+
+{% block title %}Remove a post of @{{ username }} — {{ chrome.instance_name }}{% endblock %}
+
+{% block nav %}{% include "admin/_nav.html" %}{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <div class="dashboard dashboard-wide">
+    <h1>Remove a post of @{{ username }}</h1>
+    {% include "admin/_tabs.html" %}
+    <section class="dashboard-card dashboard-card-wide">
+      <ul>
+        <li>The post moves into the member's hold, a private folder in their pod only they can read. Nothing is deleted.</li>
+        <li>It leaves every timeline. A Mastodon post's followers lose their copies; a Bluesky record leaves the repository in a commit.</li>
+        <li>The member is told, with the reason. A moderator can restore it from the log.</li>
+      </ul>
+
+      {% if let Some(error) = error %}
+      <p class="error" role="alert">{{ error }}</p>
+      {% endif %}
+
+      <form method="post" action="/admin/users/{{ username }}/remove" class="stack-form">
+        <div class="field">
+          <label for="iri">The post: an at:// URI, or its address under /~/notes/ or /~/at/</label>
+          <input id="iri" name="iri" value="{{ iri }}" autocomplete="off" required>
+        </div>
+        <div class="field">
+          <label for="reason">Reason <span class="hint">(the member is told)</span></label>
+          <textarea id="reason" name="reason" maxlength="1000" rows="3"></textarea>
+        </div>
+        {% if let Some(report) = report %}
+        <input type="hidden" name="report" value="{{ report }}">
+        {% endif %}
+        <button type="submit">Remove</button>
+        <a href="/admin/users">Cancel</a>
+      </form>
+    </section>
+  </div>
+</div>
+{% endblock %}

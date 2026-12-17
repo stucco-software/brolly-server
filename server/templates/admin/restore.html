@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+
+{% block title %}Restore a post — {{ chrome.instance_name }}{% endblock %}
+
+{% block nav %}{% include "admin/_nav.html" %}{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <div class="dashboard dashboard-wide">
+    <h1>Restore a post of @{{ member }}?</h1>
+    {% include "admin/_tabs.html" %}
+    <section class="dashboard-card dashboard-card-wide">
+      <dl class="facts">
+        <dt>Was at</dt>
+        <dd class="mono">{{ subject }}</dd>
+        <dt>Held at</dt>
+        <dd class="mono">{{ held }}</dd>
+      </dl>
+
+      <ul>
+        <li>The post goes back where it was and onto the timelines again.</li>
+        <li>It isn't sent to followers again: those who lost their copy don't get it back.</li>
+        <li>A Bluesky record is committed again with a new version: replies and quotes that pointed at it don't re-attach.</li>
+        <li>The member is told.</li>
+      </ul>
+
+      {% if let Some(error) = error %}
+      <p class="error" role="alert">{{ error }}</p>
+      {% endif %}
+
+      {% if let Some(content) = content %}
+      <h2>What is held</h2>
+      <pre class="mono">{{ content }}</pre>
+
+      <form method="post" action="/admin/moderation/{{ action_id }}/restore" class="stack-form">
+        <div class="field">
+          <label for="reason">Reason <span class="hint">(the member is told)</span></label>
+          <textarea id="reason" name="reason" maxlength="1000" rows="3"></textarea>
+        </div>
+        <button type="submit">Restore</button>
+        <a href="/admin/moderation">Cancel</a>
+      </form>
+      {% endif %}
+    </section>
+  </div>
+</div>
+{% endblock %}

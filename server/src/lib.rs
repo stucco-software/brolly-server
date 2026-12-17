@@ -19,6 +19,7 @@ use tower_http::services::ServeDir;
 pub mod account;
 pub mod activitypub;
 pub mod admin;
+pub mod admin_moderation;
 pub mod appview;
 pub mod atproto_identity;
 pub mod atproto_oauth;
@@ -560,6 +561,12 @@ pub const SAME_ORIGIN_FORMS: &[&str] = &[
     "/admin/agents/link",
     "/admin/agents/unlink",
     "/admin/agents/credentials",
+    // Instance moderation (spec 2026-12-18, M8): acting on a report, and
+    // restoring from the log. `/admin/users/` already covers remove, limit
+    // and unlimit. Listed whatever the switch: with it off the routes answer
+    // 404, and a cross-origin post sees 403 first (the accepted exception).
+    "/admin/reports/",
+    "/admin/moderation/",
 ];
 
 /// Is `path` one the same-origin rule guards? An entry ending in `/` is a
@@ -883,6 +890,40 @@ pub fn app(state: AppState, static_dir: &str) -> Router {
             get(admin::disable_confirm).post(admin::disable),
         )
         .route("/admin/users/{username}/enable", post(admin::enable))
+        // Instance moderation (spec 2026-12-18, M8): registered always,
+        // 404 in the handler with the switch off.
+        .route(
+            "/admin/users/{username}/limit",
+            get(admin::limit_confirm).post(admin::limit),
+        )
+        .route("/admin/users/{username}/unlimit", post(admin::unlimit))
+        .route(
+            "/admin/users/{username}/remove",
+            get(admin_moderation::remove_confirm).post(admin_moderation::remove),
+        )
+        .route("/admin/reports", get(admin_moderation::reports))
+        .route("/admin/reports/{id}", get(admin_moderation::report))
+        .route(
+            "/admin/reports/{id}/media",
+            get(admin_moderation::report_media),
+        )
+        .route(
+            "/admin/reports/{id}/remove",
+            post(admin_moderation::report_remove),
+        )
+        .route(
+            "/admin/reports/{id}/dismiss",
+            post(admin_moderation::report_dismiss),
+        )
+        .route(
+            "/admin/reports/{id}/resolve",
+            post(admin_moderation::report_resolve),
+        )
+        .route("/admin/moderation", get(admin_moderation::moderation_log))
+        .route(
+            "/admin/moderation/{id}/restore",
+            get(admin_moderation::restore_confirm).post(admin_moderation::restore),
+        )
         .route(
             "/admin/users/{username}/delete",
             get(admin::delete_confirm).post(admin::delete),

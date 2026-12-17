@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+
+{% block title %}Moderation log — {{ chrome.instance_name }}{% endblock %}
+
+{% block nav %}{% include "admin/_nav.html" %}{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <div class="dashboard dashboard-wide">
+    <h1>Moderation log</h1>
+    {% include "admin/_tabs.html" %}
+    <section class="dashboard-card dashboard-card-wide">
+      <form method="get" action="/admin/moderation" class="inline-form">
+        <label for="member">Member</label>
+        <input id="member" name="member" value="{% if let Some(member) = member %}{{ member }}{% endif %}" placeholder="username">
+        <button type="submit">Filter</button>
+        {% if member.is_some() %}<a href="/admin/moderation">Everyone</a>{% endif %}
+      </form>
+
+      {% if rows.is_empty() %}
+      <p class="hint">Nothing logged.</p>
+      {% else %}
+      <table class="table">
+        <thead>
+          <tr>
+            <th scope="col">When</th>
+            <th scope="col">Action</th>
+            <th scope="col">Member</th>
+            <th scope="col">By</th>
+            <th scope="col">Reason</th>
+            <th scope="col">Outcome</th>
+            <th scope="col"></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in rows %}
+          <tr>
+            <td>{{ row.when }}</td>
+            <th scope="row">
+              {{ row.action }}
+              {% if let Some(subject) = row.subject %}<span class="mono hint">{{ subject }}</span>{% endif %}
+            </th>
+            <td>{% if let Some(target) = row.target %}@{{ target }}{% endif %}</td>
+            <td>@{{ row.moderator }}</td>
+            <td>{{ row.reason }}{% if let Some(report) = row.report %} <a href="/admin/reports/{{ report }}">report</a>{% endif %}</td>
+            <td>
+              {% if row.interrupted %}interrupted{% else %}{{ row.outcome }}{% endif %}
+              {% if row.reversed %}<span class="hint">(reversed)</span>{% endif %}
+              {% if let Some(error) = row.error %}<span class="hint">{{ error }}</span>{% endif %}
+            </td>
+            <td>
+              {% if row.restore %}<a href="/admin/moderation/{{ row.id }}/restore">Restore</a>{% endif %}
+              {% if let Some(retry) = row.retry %}<a href="{{ retry }}">Retry</a>{% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+
+      {% if let Some(next) = next %}
+      <p><a href="/admin/moderation?{{ next }}">Older entries</a></p>
+      {% endif %}
+    </section>
+  </div>
+</div>
+{% endblock %}

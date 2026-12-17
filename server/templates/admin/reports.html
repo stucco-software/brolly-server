@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+
+{% block title %}Reports — {{ chrome.instance_name }}{% endblock %}
+
+{% block nav %}{% include "admin/_nav.html" %}{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <div class="dashboard dashboard-wide">
+    <h1>Reports</h1>
+    {% include "admin/_tabs.html" %}
+    <section class="dashboard-card dashboard-card-wide">
+      <p class="lede">
+        {% if resolved %}
+        Resolved reports, newest first. <a href="/admin/reports">Open reports</a>
+        {% else %}
+        Open reports, newest first. <a href="/admin/reports?resolved=1">Resolved reports</a>
+        {% endif %}
+      </p>
+
+      {% if rows.is_empty() %}
+      <p class="hint">{% if resolved %}No resolved reports.{% else %}No open reports.{% endif %}</p>
+      {% else %}
+      <table class="table">
+        <thead>
+          <tr>
+            <th scope="col">About</th>
+            <th scope="col">Reported by</th>
+            <th scope="col">Category</th>
+            <th scope="col">Posts</th>
+            <th scope="col">Age</th>
+            {% if resolved %}<th scope="col">Resolution</th>{% endif %}
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in rows %}
+          <tr>
+            <th scope="row">
+              <a href="/admin/reports/{{ row.id }}">{% if let Some(target) = row.target %}@{{ target }}{% else %}account deleted{% endif %}</a>
+            </th>
+            <td>{{ row.reporter }}</td>
+            <td>{{ row.category }}</td>
+            <td>{{ row.posts }}</td>
+            <td>{{ row.age }}</td>
+            {% if resolved %}<td>{% if let Some(resolution) = row.resolution %}{{ resolution }}{% endif %}</td>{% endif %}
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+
+      {% if let Some(next) = next %}
+      <p><a href="/admin/reports?{{ next }}">Older reports</a></p>
+      {% endif %}
+    </section>
+  </div>
+</div>
+{% endblock %}

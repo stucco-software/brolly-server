@@ -18,7 +18,11 @@
 
       <dl class="facts">
         <dt>Accounts</dt>
-        <dd>{{ members }} member(s), {{ admins }} admin(s)</dd>
+        <dd>{{ members }} member(s), {{ admins }} admin(s)</dd>{% if let Some(open) = open_reports %}
+
+        <dt>Open reports</dt>
+        <dd><a href="/admin/reports">{{ open }}</a></dd>
+        {%- endif %}
 
         {# The posture an operator most needs and could least easily find. #}
         <dt>Federation</dt>
