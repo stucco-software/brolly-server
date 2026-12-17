@@ -275,7 +275,13 @@ async fn bot_and_discoverable_are_stored_too() {
     .await
     .json();
     assert_eq!(account["bot"], true);
-    assert_eq!(account["discoverable"], false);
+    // With tier 1, `discoverable` is the directory opt-in: `true` or `null`
+    // (spec D10), so an explicit `false` reads back as null.
+    if brolly_test_support::mastodon_tier_1() {
+        assert_eq!(account["discoverable"], serde_json::Value::Null);
+    } else {
+        assert_eq!(account["discoverable"], false);
+    }
 }
 
 #[tokio::test]
@@ -294,7 +300,12 @@ async fn a_new_account_is_unlocked_and_discoverable() {
     .await
     .json();
     assert_eq!(account["locked"], false);
-    assert_eq!(account["discoverable"], true);
+    // With tier 1, nobody is in the directory until they opt in (spec D10).
+    if brolly_test_support::mastodon_tier_1() {
+        assert_eq!(account["discoverable"], serde_json::Value::Null);
+    } else {
+        assert_eq!(account["discoverable"], true);
+    }
     assert_eq!(account["bot"], false);
 }
 

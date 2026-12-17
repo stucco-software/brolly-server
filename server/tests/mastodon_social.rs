@@ -578,6 +578,9 @@ async fn an_author_may_reblog_their_own_private_status() {
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     assert_eq!(reply.json()["reblog"]["id"], status["id"]);
+    // The boost never widens the post: it is followers-only too, even though
+    // the client asked for nothing and the default is public.
+    assert_eq!(reply.json()["visibility"], "private");
 }
 
 #[tokio::test]

@@ -1335,6 +1335,17 @@ async fn a_direct_post_with_no_recipients_grants_only_the_author() {
         &token,
     )
     .await;
+    if brolly_test_support::mastodon_tier_1() {
+        // Tier 1 parses mentions, so a direct post that names nobody is a
+        // mistake and is refused (spec D18) rather than stored for no one.
+        assert_eq!(
+            created.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "body: {}",
+            created.body
+        );
+        return;
+    }
     assert_eq!(created.status, StatusCode::OK, "body: {}", created.body);
     let note_id = created.json()["id"]
         .as_str()

@@ -232,7 +232,8 @@ pub async fn reblog(
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    let allowed = match translate::visibility_of(&note) {
+    let target_visibility = translate::visibility_of(&note);
+    let allowed = match target_visibility {
         "public" | "unlisted" => true,
         "private" => owner.id == user.id,
         _ => false,
@@ -264,6 +265,13 @@ pub async fn reblog(
                 .as_deref()
                 .filter(|v| matches!(*v, "public" | "unlisted" | "private"))
                 .unwrap_or("public");
+            // Boosting your own followers-only post never widens it: the
+            // Announce names the post's IRI, so it stays followers-only too.
+            let visibility = if target_visibility == "private" {
+                "private"
+            } else {
+                visibility
+            };
             let followers = webid::followers(&user.username, &state.base_domain);
             let (to, cc) = boost_audience(visibility, &followers);
             let announce = json!({
