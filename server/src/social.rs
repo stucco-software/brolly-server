@@ -285,6 +285,10 @@ impl<'a> Renderer<'a> {
         self.viewer.as_ref()
     }
 
+    pub fn base_domain(&self) -> &str {
+        &self.state.base_domain
+    }
+
     /// An active member by username, once per request.
     pub async fn user(&mut self, username: &str) -> Option<User> {
         if let Some(hit) = self.users.get(username) {

@@ -1279,3 +1279,169 @@ async fn with_the_switch_off_accounts_are_unchanged() {
     let statuses = get(&h, &statuses_uri(&alice, ""), None).await;
     assert_eq!(statuses.status, StatusCode::NOT_FOUND);
 }
+
+// --- Task 5.1: notifications -------------------------------------------------
+
+async fn notifications(h: &Harness, member: &Member, query: &str) -> Value {
+    let reply = get(
+        h,
+        &format!("/api/v1/notifications{query}"),
+        Some(&member.token),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    reply.json()
+}
+
+fn kinds(list: &Value) -> Vec<String> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["type"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_mention_notifies() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &alice, "status=hi%20%40bob").await;
+    let list = notifications(&h, &bob, "").await;
+    assert_eq!(kinds(&list), vec!["mention"]);
+    assert_eq!(list[0]["status"]["id"], status["id"]);
+    assert_eq!(list[0]["account"]["id"], alice.account_id());
+}
+
+#[tokio::test]
+async fn a_favourite_notifies_the_author_only() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &alice).await;
+    let id = sid(&post_status(&h, &bob, "status=hi").await);
+    post(
+        &h,
+        &format!("/api/v1/statuses/{id}/favourite"),
+        &alice.token,
+        "",
+    )
+    .await;
+    let list = notifications(&h, &bob, "").await;
+    assert_eq!(kinds(&list), vec!["favourite"]);
+    assert_eq!(list[0]["status"]["id"], id);
+    assert_eq!(notifications(&h, &carol, "").await, json!([]));
+}
+
+#[tokio::test]
+async fn a_reblog_notifies_with_the_original() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = sid(&post_status(&h, &bob, "status=hi").await);
+    post(
+        &h,
+        &format!("/api/v1/statuses/{id}/reblog"),
+        &alice.token,
+        "",
+    )
+    .await;
+    let list = notifications(&h, &bob, "").await;
+    assert_eq!(kinds(&list), vec!["reblog"]);
+    assert_eq!(list[0]["status"]["id"], id);
+}
+
+#[tokio::test]
+async fn own_actions_do_not_notify() {
+    let h = on().await;
+    let bob = member(&h, "bob").await;
+    let id = sid(&post_status(&h, &bob, "status=me%20%40bob").await);
+    post(
+        &h,
+        &format!("/api/v1/statuses/{id}/favourite"),
+        &bob.token,
+        "",
+    )
+    .await;
+    post(&h, &format!("/api/v1/statuses/{id}/reblog"), &bob.token, "").await;
+    assert_eq!(notifications(&h, &bob, "").await, json!([]));
+}
+
+#[tokio::test]
+async fn ids_sort_by_time_across_kinds() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    let id = sid(&post_status(&h, &bob, "status=hi").await);
+    follow(&h, &carol, &bob).await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{id}/favourite"),
+        &alice.token,
+        "",
+    )
+    .await;
+    let list = notifications(&h, &bob, "").await;
+    assert_eq!(kinds(&list), vec!["favourite", "follow"]);
+    let ids: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert!(ids[0] > ids[1]);
+    // Paging by the newer id finds the older.
+    let older = notifications(&h, &bob, &format!("?max_id={}", ids[0].replace('|', "%7C"))).await;
+    assert_eq!(kinds(&older), vec!["follow"]);
+}
+
+#[tokio::test]
+async fn follow_ids_keep_their_shape() {
+    let h = on().await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &bob).await;
+    let list = notifications(&h, &bob, "").await;
+    let id = list[0]["id"].as_str().unwrap();
+    assert_eq!(id.split('|').count(), 3, "{id}");
+    assert!(id.ends_with(&format!("|follow|{}", carol.account_id())));
+}
+
+#[tokio::test]
+async fn types_filter_the_new_kinds() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = sid(&post_status(&h, &bob, "status=hi").await);
+    post_status(&h, &alice, "status=%40bob%20hey").await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{id}/favourite"),
+        &alice.token,
+        "",
+    )
+    .await;
+    let only = notifications(&h, &bob, "?types[]=favourite").await;
+    assert_eq!(kinds(&only), vec!["favourite"]);
+    let without = notifications(&h, &bob, "?exclude_types[]=favourite").await;
+    assert_eq!(kinds(&without), vec!["mention"]);
+}
+
+#[tokio::test]
+async fn with_the_switch_off_only_follow_kinds_appear() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    let status = post_status(&h, &bob, "status=hi").await;
+    follow(&h, &carol, &bob).await;
+    publish(
+        &h,
+        &alice,
+        &json!({"type": "Like", "object": iri_of(&status)}),
+    )
+    .await;
+    assert_eq!(kinds(&notifications(&h, &bob, "").await), vec!["follow"]);
+}

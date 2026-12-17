@@ -2569,9 +2569,6 @@ pub async fn notifications(
     if !oauth::has_scope(&grant.scopes, "read:notifications") {
         return error(StatusCode::FORBIDDEN, "This action requires read scope");
     }
-    let Ok(pod) = state.stores.pod(user.id) else {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
-    };
     let query = query.as_deref();
     let one = |name: &str| repeated(query, name).into_iter().next();
     let types = repeated(query, "types");
@@ -2580,12 +2577,74 @@ pub async fn notifications(
         (types.is_empty() || types.iter().any(|t| t == kind)) && !excluded.iter().any(|t| t == kind)
     };
     let limit = page_limit(one("limit").and_then(|n| n.parse().ok()));
-    let me = webid::actor(&user.username, &state.base_domain);
+    let mut entries = match notifications_for(&state, &user, &wanted).await {
+        Ok(entries) => entries,
+        Err(refused) => return refused,
+    };
 
-    // Every wanted edge, by the local member it names. Bound before the
-    // awaits, so no read of the pod is held across them.
-    let mut found: Vec<(String, &str, String)> = Vec::new();
-    {
+    let max_id = one("max_id");
+    let since_id = one("since_id");
+    let min_id = one("min_id");
+    entries.retain(|n| {
+        max_id.as_ref().is_none_or(|max| n.id < *max)
+            && since_id.as_ref().is_none_or(|since| n.id > *since)
+            && min_id.as_ref().is_none_or(|min| n.id > *min)
+    });
+    // `min_id` pages forward from the cursor: the `limit` nearest above it,
+    // still answered newest first. A notification whose status is gone is
+    // dropped as it is rendered, so the page is filled past it.
+    let forward = min_id.is_some();
+    if forward {
+        entries.reverse();
+    }
+    let mut renderer = crate::social::Renderer::new(&state, Some(&user));
+    let mut out = Vec::new();
+    for notification in entries {
+        if out.len() == limit {
+            break;
+        }
+        if let Some(rendered) = render_notification(&mut renderer, &notification).await {
+            out.push(rendered);
+        }
+    }
+    if forward {
+        out.reverse();
+    }
+    Json(out).into_response()
+}
+
+/// One notification, before rendering (spec T9).
+pub(crate) struct Notification {
+    /// `"{time}|{kind}|{account id}"`, with `|{activity local id}` for the
+    /// activity kinds: ids sort as text by time.
+    pub id: String,
+    pub kind: &'static str,
+    /// Fixed width, nine fraction digits.
+    pub time: String,
+    pub username: String,
+    /// The status it is about, for the activity kinds.
+    pub status: Option<String>,
+}
+
+/// Every notification `user` has of the `wanted` kinds, newest first, by
+/// id. The follow kinds always; with Mastodon Tier 1 also mentions,
+/// favourites and boosts from the newest 2,000 inbox entries, minus what
+/// the member cleared or dismissed (spec T9).
+pub(crate) async fn notifications_for(
+    state: &AppState,
+    user: &User,
+    wanted: &(dyn Fn(&str) -> bool + Sync),
+) -> Result<Vec<Notification>, Response> {
+    let Ok(pod) = state.stores.pod(user.id) else {
+        return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable"));
+    };
+    let me = webid::actor(&user.username, &state.base_domain);
+    let tier_1 = state.mastodon_tier_1;
+
+    // Every wanted edge and activity, by the local member it names. Bound
+    // before the awaits, so no read of the pod is held across them.
+    let mut found: Vec<(String, &'static str, String, Option<(String, String)>)> = Vec::new();
+    let settings = {
         let read = pod.read_store();
         for (kind, role) in [
             ("follow", Role::Follower),
@@ -2593,18 +2652,82 @@ pub async fn notifications(
         ] {
             if wanted(kind) {
                 for edge in follows::edges(&read, &me, role) {
-                    if let Some(username) = local_username(&state, &edge.actor) {
+                    if let Some(username) = local_username(state, &edge.actor) {
                         let time = edge.since.unwrap_or_else(|| UNDATED.to_string());
-                        found.push((time, kind, username));
+                        found.push((time, kind, username, None));
                     }
                 }
             }
         }
-    }
-    // The ids need account ids, so the members behind the edges are read in
-    // one query, active only: a disabled follower is no notification, and
-    // dropping them here keeps a page full.
-    let usernames: Vec<&str> = found.iter().map(|(_, _, name)| name.as_str()).collect();
+        if tier_1 {
+            let inbox = webid::inbox(&user.username, &state.base_domain);
+            let own_notes = format!("https://{}.{}/~/notes/", user.username, state.base_domain);
+            let entries = brolly_store::collection::timeline(
+                &read,
+                &inbox,
+                &["Create", "Like", "Announce"],
+                NOTIFICATION_WINDOW,
+                None,
+            );
+            for entry in entries {
+                let kind = match entry.activity_type.as_str() {
+                    "Create" => "mention",
+                    "Like" => "favourite",
+                    "Announce" => "reblog",
+                    _ => continue,
+                };
+                if !wanted(kind) {
+                    continue;
+                }
+                let Some(activity) = brolly_store::collection::read_record(&read, &entry.activity)
+                else {
+                    continue;
+                };
+                let Some(actor) = activity["actor"].as_str() else {
+                    continue;
+                };
+                if actor == me {
+                    continue;
+                }
+                let status = if kind == "mention" {
+                    let note = &activity["object"];
+                    let names_me = note["tag"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|t| t["type"] == "Mention" && t["href"] == me.as_str());
+                    if !names_me {
+                        continue;
+                    }
+                    note["id"].as_str().map(str::to_string)
+                } else {
+                    // Checked on the string before anything is read.
+                    activity["object"]
+                        .as_str()
+                        .filter(|o| o.starts_with(&own_notes))
+                        .map(str::to_string)
+                };
+                let (Some(status), Some(username)) = (status, local_username(state, actor)) else {
+                    continue;
+                };
+                let local = entry
+                    .activity
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let time = brolly_mastodon::settings::fixed_width(&entry.received_at);
+                found.push((time, kind, username, Some((local, status))));
+            }
+            let root = crate::social::root_of(state, user);
+            Some(crate::social::mastodon_settings(&read, &root))
+        } else {
+            None
+        }
+    };
+    // The ids need account ids, so the members are read in one query,
+    // active only: a disabled member is no notification.
+    let usernames: Vec<&str> = found.iter().map(|(_, _, name, _)| name.as_str()).collect();
     let ids: std::collections::HashMap<String, uuid::Uuid> =
         match sqlx::query_as::<_, (String, uuid::Uuid)>(
             "SELECT username, id FROM users WHERE username = ANY($1) AND status = 'active'",
@@ -2616,58 +2739,66 @@ pub async fn notifications(
             Ok(rows) => rows.into_iter().collect(),
             Err(e) => {
                 tracing::error!(error = %e, "reading the members behind notifications failed");
-                return error(
+                return Err(error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Notifications unavailable",
-                );
+                ));
             }
         };
-    let mut entries: Vec<(String, &str, String, String)> = found
+    let mut entries: Vec<Notification> = found
         .into_iter()
-        .filter_map(|(time, kind, username)| {
+        .filter_map(|(time, kind, username, activity)| {
             let account = translate::encode_account_id(*ids.get(&username)?);
-            Some((format!("{time}|{kind}|{account}"), kind, time, username))
+            let (id, status) = match activity {
+                Some((local, status)) => (format!("{time}|{kind}|{account}|{local}"), Some(status)),
+                None => (format!("{time}|{kind}|{account}"), None),
+            };
+            Some(Notification {
+                id,
+                kind,
+                time,
+                username,
+                status,
+            })
         })
         .collect();
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
-
-    let max_id = one("max_id");
-    let since_id = one("since_id");
-    let min_id = one("min_id");
-    entries.retain(|(id, ..)| {
-        max_id.as_ref().is_none_or(|max| id < max)
-            && since_id.as_ref().is_none_or(|since| id > since)
-            && min_id.as_ref().is_none_or(|min| id > min)
-    });
-    // `min_id` pages forward from the cursor: the `limit` nearest above it,
-    // still answered newest first.
-    let page = if min_id.is_some() {
-        let skip = entries.len().saturating_sub(limit);
-        entries.split_off(skip)
-    } else {
-        entries.truncate(limit);
-        entries
-    };
-
-    let mut out = Vec::new();
-    for (id, kind, time, username) in page {
-        let Some(member) = db::find_by_username(&state.pool, &username)
-            .await
-            .ok()
-            .flatten()
-            .filter(User::is_active)
-        else {
-            continue;
-        };
-        let account = translate::account(&author_for(&state, &member).await, &state.base_domain);
-        out.push(json!({
-            "id": id,
-            "type": kind,
-            "created_at": millis(&time),
-            "account": account,
-        }));
+    if let Some(settings) = settings {
+        entries.retain(|n| {
+            settings
+                .cleared_before
+                .as_ref()
+                .is_none_or(|cleared| n.time > *cleared)
+                && !settings.dismissed.contains(&n.id)
+        });
     }
-    Json(out).into_response()
+    entries.sort_by(|a, b| b.id.cmp(&a.id));
+    Ok(entries)
+}
+
+/// How many inbox entries the activity kinds are found among (spec T9).
+const NOTIFICATION_WINDOW: usize = 2000;
+
+/// A notification as Mastodon's entity; `None` when its account or status
+/// is gone, or the status is no longer readable.
+pub(crate) async fn render_notification(
+    renderer: &mut crate::social::Renderer<'_>,
+    notification: &Notification,
+) -> Option<Value> {
+    let member = renderer.user(&notification.username).await?;
+    let author = renderer.author_of_user(&member).await;
+    let account = translate::account(&author, renderer.base_domain());
+    let mut rendered = json!({
+        "id": notification.id,
+        "type": notification.kind,
+        "created_at": millis(&notification.time),
+        "account": account,
+    });
+    if let Some(status) = &notification.status {
+        let (owner, note) = renderer.readable(status).await?;
+        let status_author = renderer.author_of_user(&owner).await;
+        rendered["status"] = renderer.status(&note, &status_author).await?;
+    }
+    Some(rendered)
 }
 
 // --- stubs and the catch-all -----------------------------------------------------
