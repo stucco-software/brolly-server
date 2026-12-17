@@ -472,9 +472,10 @@ async fn security_headers(
         .and_then(|h| h.to_str().ok())
         .is_some_and(|host| extract::subdomain_user(host, &state.base_domain).is_some());
     let mut response = next.run(request).await;
-    // Inserted, not appended: nothing else writes these headers, so there is
-    // no value to preserve, and a duplicate would be a spec violation either
-    // way.
+    // Inserted, not appended: a duplicate would be a spec violation. The one
+    // exception is a handler's own, stricter CSP: `getBlob` sends the
+    // reference's `default-src 'none'; sandbox` (stage 4d, P6), and that is
+    // kept. `X-Frame-Options` still keeps the frame out.
     let headers = response.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -485,10 +486,12 @@ async fn security_headers(
     } else {
         ("frame-ancestors 'none'", "DENY")
     };
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        axum::http::HeaderValue::from_static(frame_ancestors),
-    );
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            axum::http::HeaderValue::from_static(frame_ancestors),
+        );
+    }
     headers.insert(
         header::X_FRAME_OPTIONS,
         axum::http::HeaderValue::from_static(frame_options),

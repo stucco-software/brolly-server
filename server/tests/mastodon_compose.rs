@@ -2134,14 +2134,23 @@ async fn an_upload_over_the_limit_is_413_with_no_temp_left() {
 
 #[tokio::test]
 async fn a_non_media_upload_is_415_before_any_byte_is_stored() {
+    // A type the pod stores and an attachment may not be (ADR 0018):
+    // `application/pdf` is on the media list, so it is not this test's case.
     let h = harness().await;
     let (user, token) = a_member(&h, "alice").await;
-    let reply = upload_typed(&h, &token, "application/pdf", "%PDF-1.4").await;
+    let reply = upload_typed(&h, &token, "text/html", "<html>alert(1)</html>").await;
     assert_eq!(
         reply.status,
         StatusCode::UNSUPPORTED_MEDIA_TYPE,
         "{}",
         reply.body
+    );
+    assert_eq!(
+        reply.json()["error"],
+        format!(
+            "text/html is not a type an attachment may be; attachments may be: {}",
+            brolly_domain::media::ALLOWED_MEDIA_TYPES.join(", ")
+        )
     );
     let (temps, digests) = blob_files(&h, user);
     assert!(temps.is_empty(), "{temps:?}");
