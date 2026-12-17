@@ -19,6 +19,9 @@ rand = "0.10.2"
 tracing.workspace = true
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "uuid", "time"] }
 ammonia = "4.2.6"
+oxigraph = "0.5.9"
+regex = "1.13.1"
+unicode-normalization = "0.1.25"
 
 [dev-dependencies]
 tempfile = "3.27.0"

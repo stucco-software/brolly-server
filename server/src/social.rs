@@ -124,3 +124,83 @@ fn addresses(state: &AppState, note: &Value, viewer: &User) -> bool {
         _ => false,
     })
 }
+
+// --- the member's settings documents (spec T11, T13) ----------------------------
+
+use brolly_mastodon::settings::{self, MastodonSettings, Moderation};
+use brolly_store::resources::{Content, PodRead, PodWrite};
+
+/// Now, as an RFC 3339 stamp at the fixed width settings compare by.
+pub fn now_stamp() -> String {
+    crate::outbox::edge_now()
+}
+
+/// Every quad in one document's graph.
+fn document_quads(store: &impl PodRead, doc: &str) -> Vec<oxigraph_model::Quad> {
+    use oxigraph_model::{GraphNameRef, NamedNodeRef};
+    store
+        .quads_for_pattern(
+            None,
+            None,
+            None,
+            Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(doc))),
+        )
+        .filter_map(Result::ok)
+        .collect()
+}
+
+/// A member's blocks, mutes and domain blocks, as of `now` (a mute that has
+/// expired reads as absent). A missing document is none.
+pub fn moderation(store: &impl PodRead, root: &str, now: &str) -> Moderation {
+    let doc = settings::moderation_document(root);
+    settings::read_moderation(document_quads(store, &doc).into_iter(), &doc, now)
+}
+
+/// Replace the moderation document whole, inside the caller's write, and
+/// register it in the private type index the first time.
+pub fn write_moderation(
+    w: &mut PodWrite<'_>,
+    root: &str,
+    moderation: &Moderation,
+) -> Result<(), brolly_store::StoreError> {
+    let doc = settings::moderation_document(root);
+    let quads = settings::encode_moderation(moderation, &doc);
+    w.put(&doc, Content::Rdf(&quads))?;
+    brolly_store::type_index::register(
+        w,
+        root,
+        brolly_domain::vocab::BROLLY_MODERATION_SETTINGS,
+        &doc,
+        "mastodon-moderation",
+    )
+}
+
+/// A member's Mastodon settings. A missing document is the defaults.
+pub fn mastodon_settings(store: &impl PodRead, root: &str) -> MastodonSettings {
+    let doc = settings::mastodon_document(root);
+    settings::read_mastodon(document_quads(store, &doc).into_iter(), &doc)
+}
+
+/// Replace the Mastodon settings document whole, inside the caller's write,
+/// and register it the first time.
+pub fn write_mastodon_settings(
+    w: &mut PodWrite<'_>,
+    root: &str,
+    settings_doc: &MastodonSettings,
+) -> Result<(), brolly_store::StoreError> {
+    let doc = settings::mastodon_document(root);
+    let quads = settings::encode_mastodon(settings_doc, &doc);
+    w.put(&doc, Content::Rdf(&quads))?;
+    brolly_store::type_index::register(
+        w,
+        root,
+        brolly_domain::vocab::BROLLY_MASTODON_SETTINGS,
+        &doc,
+        "mastodon-settings",
+    )
+}
+
+/// A member's storage root, `https://{u}.{base}/~/`.
+pub fn root_of(state: &AppState, user: &User) -> String {
+    brolly_identity::routing::storage_root(&user.username, &state.base_domain)
+}

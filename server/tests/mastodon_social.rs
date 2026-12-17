@@ -97,3 +97,50 @@ async fn max_pinned_statuses_only_with_the_switch_on() {
         );
     }
 }
+
+// --- the settings documents (T11, T13) ------------------------------------------
+
+#[tokio::test]
+async fn a_settings_document_is_registered_and_readable_as_turtle() {
+    // Switch-independent: the documents are the member's, readable by their
+    // Solid apps, and registered in the private type index.
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let root = format!("https://alice.{BASE}/~/");
+    let pod = h.stores.pod(alice.id).unwrap();
+    pod.write(|w| {
+        brolly_server::social::write_moderation(
+            w,
+            &root,
+            &brolly_mastodon::settings::Moderation {
+                blocks: vec![brolly_mastodon::settings::Block {
+                    key: "k1".into(),
+                    agent: format!("https://bob.{BASE}/actor"),
+                    created: "2026-12-17T10:00:00.000000000Z".into(),
+                }],
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+
+    let reply = solid_get(&h, &alice, "/~/settings/moderation.ttl").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(reply.body.contains("Block"), "{}", reply.body);
+    assert!(
+        reply.body.contains("bob.brolly.test/actor"),
+        "{}",
+        reply.body
+    );
+
+    let index = solid_get(&h, &alice, "/~/settings/privateTypeIndex.ttl").await;
+    assert!(
+        index.body.contains("ModerationSettings") && index.body.contains("moderation.ttl"),
+        "{} {}",
+        index.status,
+        index.body
+    );
+    // And it reads back through the helper.
+    let read = brolly_server::social::moderation(&pod.read_store(), &root, "2026-12-17T11:00:00Z");
+    assert!(read.blocks(&format!("https://bob.{BASE}/actor")));
+}

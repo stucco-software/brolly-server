@@ -356,3 +356,89 @@ pub fn record(h: &Harness, member: &Member, iri: &str) -> Option<Value> {
 pub fn public() -> Value {
     json!("https://www.w3.org/ns/activitystreams#Public")
 }
+
+/// The `Authorization` and `DPoP` headers a Solid client sends for
+/// `method url` as `webid`: a token our issuer minted, and a proof bound to
+/// it (`social_graph.rs`'s shape).
+pub fn solid_headers(h: &Harness, webid: &str, method: &str, url: &str) -> (String, String) {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use p256::ecdsa::signature::Signer;
+    use sha2::Digest;
+    let key = p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).unwrap();
+    let sec1 = key.verifying_key().to_sec1_bytes();
+    let (x, y) = (B64.encode(&sec1[1..33]), B64.encode(&sec1[33..65]));
+    let jkt = brolly_identity::dpop::thumbprint(&brolly_identity::dpop::PublicJwk {
+        kty: "EC".into(),
+        crv: "P-256".into(),
+        x: x.clone(),
+        y: y.clone(),
+    });
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let token = brolly_solid::oidc::tokens::issue_access(
+        &h.state.provider_key,
+        &format!("https://{BASE}"),
+        webid,
+        "https://tasks.example/client",
+        "openid webid offline_access",
+        &jkt,
+        now,
+    )
+    .unwrap();
+    let header = json!({
+        "alg": "ES256", "typ": "dpop+jwt",
+        "jwk": {"kty": "EC", "crv": "P-256", "x": x, "y": y},
+    });
+    let claims = json!({
+        "htm": method, "htu": url, "jti": uuid::Uuid::new_v4().to_string(), "iat": now,
+        "ath": B64.encode(sha2::Sha256::digest(token.as_bytes())),
+    });
+    let signed = format!(
+        "{}.{}",
+        B64.encode(serde_json::to_vec(&header).unwrap()),
+        B64.encode(serde_json::to_vec(&claims).unwrap())
+    );
+    let signature: p256::ecdsa::Signature = key.sign(signed.as_bytes());
+    (
+        format!("DPoP {token}"),
+        format!("{signed}.{}", B64.encode(signature.to_bytes())),
+    )
+}
+
+/// A Solid GET of `path` in `member`'s pod, as them, asking for Turtle.
+pub async fn solid_get(h: &Harness, member: &Member, path: &str) -> Reply {
+    let host = format!("{}.{BASE}", member.username);
+    let (authorization, proof) =
+        solid_headers(h, &member.webid(), "GET", &format!("https://{host}{path}"));
+    send(
+        h,
+        Request::builder()
+            .uri(path)
+            .header(header::HOST, host)
+            .header(header::AUTHORIZATION, authorization)
+            .header("dpop", proof)
+            .header(header::ACCEPT, "text/turtle")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+/// A Mastodon call as `member` with a Solid token instead of a bearer one.
+pub async fn solid_api(h: &Harness, member: &Member, method: &str, uri: &str) -> Reply {
+    let path = uri.split('?').next().unwrap();
+    let (authorization, proof) =
+        solid_headers(h, &member.webid(), method, &format!("https://{BASE}{path}"));
+    send(
+        h,
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, BASE)
+            .header(header::AUTHORIZATION, authorization)
+            .header("dpop", proof)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}

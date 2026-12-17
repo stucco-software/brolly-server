@@ -910,7 +910,9 @@ dependencies = [
  "brolly-identity",
  "brolly-store",
  "brolly-test-support",
+ "oxigraph",
  "rand 0.10.2",
+ "regex",
  "serde",
  "serde_json",
  "sqlx",
@@ -918,6 +920,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "uuid",
 ]
 
