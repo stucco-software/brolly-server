@@ -730,3 +730,110 @@ pub async fn tag_timeline(
         });
     with_links(Json(statuses).into_response(), next, None)
 }
+
+/// How far a thread is followed (spec T5).
+const MAX_ANCESTORS: usize = 40;
+const MAX_DESCENDANTS: usize = 200;
+const MAX_DEPTH: usize = 20;
+
+/// `GET /api/v1/statuses/{id}/context` (spec T5): ancestors oldest first,
+/// descendants depth-first, each read-checked for the viewer.
+pub async fn context(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(id): Path<String>,
+) -> Response {
+    if !state.mastodon_tier_1 || wrong_host(&state, &headers) {
+        return not_found();
+    }
+    let viewer = match maybe_signed_in(&state, &headers, &method, &uri, Some("read:statuses")).await
+    {
+        Ok(viewer) => viewer,
+        Err(refused) => return refused,
+    };
+    let mut renderer = Renderer::new(&state, viewer.as_ref());
+    let (_, iri, note) = match resolve_status(&state, &mut renderer, &id).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+
+    // Up, stopping at the first gap: missing, remote or unreadable.
+    let mut ancestors = Vec::new();
+    let mut parent = note["inReplyTo"].as_str().map(str::to_string);
+    while let Some(up) = parent.take() {
+        if ancestors.len() == MAX_ANCESTORS {
+            break;
+        }
+        let Some((owner, parent_note)) = renderer.readable(&up).await else {
+            break;
+        };
+        parent = parent_note["inReplyTo"].as_str().map(str::to_string);
+        ancestors.push((owner, parent_note));
+    }
+    ancestors.reverse();
+
+    // Down, depth-first, each reply after its parent, siblings by date.
+    let mut descendants = Vec::new();
+    let mut seen = std::collections::HashSet::from([iri.clone()]);
+    let mut stack = Vec::new();
+    push_replies(&state, &mut renderer, &iri, 1, &mut seen, &mut stack).await;
+    while let Some((at, owner, reply, depth)) = stack.pop() {
+        if descendants.len() >= MAX_DESCENDANTS {
+            break;
+        }
+        descendants.push((owner, reply));
+        if depth < MAX_DEPTH {
+            push_replies(&state, &mut renderer, &at, depth + 1, &mut seen, &mut stack).await;
+        }
+    }
+
+    let mut rendered_ancestors = Vec::new();
+    for (owner, note) in ancestors {
+        let author = renderer.author_of_user(&owner).await;
+        if let Some(status) = renderer.status(&note, &author).await {
+            rendered_ancestors.push(status);
+        }
+    }
+    let mut rendered_descendants = Vec::new();
+    for (owner, note) in descendants {
+        let author = renderer.author_of_user(&owner).await;
+        if let Some(status) = renderer.status(&note, &author).await {
+            rendered_descendants.push(status);
+        }
+    }
+    Json(json!({"ancestors": rendered_ancestors, "descendants": rendered_descendants}))
+        .into_response()
+}
+
+type Pending = (String, User, Value, usize);
+
+/// Push the readable replies to `parent` onto the walk, newest first, so the
+/// oldest is taken next.
+async fn push_replies(
+    state: &AppState,
+    renderer: &mut Renderer<'_>,
+    parent: &str,
+    depth: usize,
+    seen: &mut std::collections::HashSet<String>,
+    stack: &mut Vec<Pending>,
+) {
+    let replies = brolly_store::index::replies_of(state.stores.instance(), parent);
+    let mut children = Vec::new();
+    for reply in replies {
+        if !seen.insert(reply.clone()) {
+            continue;
+        }
+        if let Some((owner, note)) = renderer.readable(&reply).await {
+            children.push((reply, owner, note, depth));
+        }
+    }
+    children.sort_by(|a, b| {
+        b.2["published"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(a.2["published"].as_str().unwrap_or_default())
+    });
+    stack.extend(children);
+}

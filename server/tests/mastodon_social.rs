@@ -912,3 +912,130 @@ async fn with_the_switch_off_compose_is_as_before() {
     assert_eq!(status["mentions"], json!([]));
     assert!(!inbox_creates(&h, &bob, &iri_of(&status)));
 }
+
+// --- Task 4.3: threads -------------------------------------------------------
+
+async fn reply_to(h: &Harness, member: &Member, parent: &str, form: &str) -> Value {
+    post_status(h, member, &format!("{form}&in_reply_to_id={parent}")).await
+}
+
+fn ids_of(list: &Value) -> Vec<String> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn context_lists_ancestors_oldest_first() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let a = sid(&post_status(&h, &alice, "status=a").await);
+    let b = sid(&reply_to(&h, &bob, &a, "status=b").await);
+    let c = sid(&reply_to(&h, &alice, &b, "status=c").await);
+    let context = get(&h, &format!("/api/v1/statuses/{c}/context"), None).await;
+    assert_eq!(context.status, StatusCode::OK, "{}", context.body);
+    assert_eq!(ids_of(&context.json()["ancestors"]), vec![a, b]);
+    assert_eq!(context.json()["descendants"], json!([]));
+}
+
+#[tokio::test]
+async fn context_lists_descendants_depth_first() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let a = sid(&post_status(&h, &alice, "status=a").await);
+    let b = sid(&reply_to(&h, &bob, &a, "status=b").await);
+    let d = sid(&reply_to(&h, &alice, &a, "status=d").await);
+    let c = sid(&reply_to(&h, &alice, &b, "status=c").await);
+    let context = get(&h, &format!("/api/v1/statuses/{a}/context"), None)
+        .await
+        .json();
+    assert_eq!(ids_of(&context["descendants"]), vec![b, c, d]);
+}
+
+#[tokio::test]
+async fn a_followers_only_reply_shows_to_a_follower_and_not_to_a_stranger() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    let dave = member(&h, "dave").await;
+    follow(&h, &carol, &bob).await;
+    let root = sid(&post_status(&h, &alice, "status=root").await);
+    let reply = sid(&reply_to(&h, &bob, &root, "status=quiet&visibility=private").await);
+    let uri = format!("/api/v1/statuses/{root}/context");
+    let seen = get(&h, &uri, Some(&carol.token)).await.json();
+    assert_eq!(ids_of(&seen["descendants"]), vec![reply]);
+    let unseen = get(&h, &uri, Some(&dave.token)).await.json();
+    assert_eq!(unseen["descendants"], json!([]));
+    let anonymous = get(&h, &uri, None).await.json();
+    assert_eq!(anonymous["descendants"], json!([]));
+}
+
+#[tokio::test]
+async fn replies_count_counts_local_replies() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let root = sid(&post_status(&h, &alice, "status=root").await);
+    reply_to(&h, &bob, &root, "status=loud").await;
+    reply_to(&h, &bob, &root, "status=quiet&visibility=private").await;
+    let seen = get(&h, &format!("/api/v1/statuses/{root}"), None)
+        .await
+        .json();
+    assert_eq!(seen["replies_count"], 1);
+}
+
+#[tokio::test]
+async fn the_backfill_indexes_an_old_reply_once() {
+    let off = off().await;
+    let alice = member(&off, "alice").await;
+    let bob = member(&off, "bob").await;
+    let root = post_status(&off, &alice, "status=root").await;
+    reply_to(&off, &bob, &sid(&root), "status=old").await;
+    let instance = off.stores.instance();
+    assert_eq!(
+        brolly_store::index::reply_count(instance, &iri_of(&root)),
+        0
+    );
+
+    let on = off.switched(true);
+    let first = brolly_server::social::backfill_replies(&on.state)
+        .await
+        .unwrap();
+    assert_eq!(first, 1);
+    let second = brolly_server::social::backfill_replies(&on.state)
+        .await
+        .unwrap();
+    assert_eq!(second, 0);
+    assert_eq!(
+        brolly_store::index::reply_count(on.stores.instance(), &iri_of(&root)),
+        1
+    );
+}
+
+#[tokio::test]
+async fn context_of_an_unreadable_status_is_404() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = sid(&post_status(&h, &alice, "status=mine&visibility=private").await);
+    let reply = get(
+        &h,
+        &format!("/api/v1/statuses/{id}/context"),
+        Some(&bob.token),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let off = h.switched(false);
+    let reply = get(
+        &off,
+        &format!("/api/v1/statuses/{id}/context"),
+        Some(&alice.token),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+}

@@ -273,6 +273,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => tracing::error!(%error, "the unlisted sweep failed; retried next start"),
     }
 
+    // Mastodon Tier 1 (spec T5, T15): the reply index is built once, before
+    // listening, with the switch on; off, its marker is cleared so the next
+    // start with it on rebuilds what was composed meanwhile.
+    if state.mastodon_tier_1 {
+        if let Err(error) = brolly_server::social::backfill_replies(&state).await {
+            tracing::error!(%error, "the reply backfill failed; retried next start");
+        }
+    } else {
+        brolly_server::social::forget_backfill_marker(&state);
+    }
+
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, static_dir, "brolly-server listening");

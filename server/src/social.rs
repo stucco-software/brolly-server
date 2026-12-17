@@ -477,3 +477,80 @@ pub async fn resolve_mentions(
     })
     .collect()
 }
+
+// --- the reply index cutover (spec T5, T15) -------------------------------------
+
+/// The `to`/`cc` entries of a note, as the reply index records them.
+fn audience_of(note: &Value) -> Vec<String> {
+    ["to", "cc"]
+        .iter()
+        .flat_map(|field| match note.get(*field) {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// Record a reply pointer for every reply in every active member's outbox,
+/// once (spec T5): a no-op returning 0 when the marker says it was built.
+/// Idempotent, so a crash part way reruns cleanly.
+pub async fn backfill_replies(state: &AppState) -> Result<usize, String> {
+    let instance = state.stores.instance();
+    if brolly_store::index::backfill_marker(instance).is_some() {
+        return Ok(0);
+    }
+    let members: Vec<(uuid::Uuid, String)> =
+        sqlx::query_as("SELECT id, username FROM users WHERE status = 'active'")
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    let stores = std::sync::Arc::clone(&state.stores);
+    let base_domain = state.base_domain.clone();
+    let recorded = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let instance = stores.instance();
+        let mut recorded = 0;
+        for (id, username) in members {
+            let Ok(pod) = stores.pod(id) else { continue };
+            let outbox = webid::outbox(&username, &base_domain);
+            let replies: Vec<(String, String, Vec<String>)> = {
+                let read = pod.read_store();
+                brolly_store::collection::timeline(&read, &outbox, &["Create"], usize::MAX, None)
+                    .into_iter()
+                    .filter_map(|entry| {
+                        let activity =
+                            brolly_store::collection::read_record(&read, &entry.activity)?;
+                        let note = activity.get("object").filter(|o| o.is_object())?;
+                        let id = note["id"].as_str()?.to_string();
+                        let parent = note["inReplyTo"].as_str()?.to_string();
+                        Some((id, parent, audience_of(note)))
+                    })
+                    .collect()
+            };
+            for (reply, parent, audience) in replies {
+                brolly_store::index::record_reply(instance, &reply, &parent, &audience)
+                    .map_err(|e| e.to_string())?;
+                recorded += 1;
+            }
+        }
+        brolly_store::index::set_backfill_marker(instance, &now_stamp())
+            .map_err(|e| e.to_string())?;
+        Ok(recorded)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    tracing::info!(recorded, "the reply index was built");
+    Ok(recorded)
+}
+
+/// Forget the backfill marker (spec T15): replies composed while the switch
+/// is off are not indexed, so the next start with it on rebuilds.
+pub fn forget_backfill_marker(state: &AppState) {
+    if let Err(error) = brolly_store::index::clear_backfill_marker(state.stores.instance()) {
+        tracing::error!(%error, "could not clear the reply index marker");
+    }
+}

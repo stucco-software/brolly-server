@@ -2736,6 +2736,10 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
             only(post(crate::mastodon_social::unpin), &[Method::POST]),
         )
         .route(
+            "/api/v1/statuses/{id}/context",
+            only(get(crate::mastodon_social::context), &[Method::GET]),
+        )
+        .route(
             "/api/v1/statuses/{id}/favourited_by",
             only(get(crate::mastodon_social::favourited_by), &[Method::GET]),
         )
