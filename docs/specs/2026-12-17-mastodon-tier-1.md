@@ -32,7 +32,7 @@ Ivory, the official app).
   remote accounts are left as text, and blocks of remote domains are stored
   but have nothing to act on yet.
 - Behaviour that changes for existing members ships dormant behind one new
-  switch, `MASTODON_TIER_1` (T15). Three defect fixes ship unconditionally
+  switch, `MASTODON_TIER_1` (T15). Five defect fixes ship unconditionally
   (U1–U5), each with its reason.
 
 ## What exists today
