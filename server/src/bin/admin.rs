@@ -1062,6 +1062,9 @@ async fn agent_account(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) 
         brolly_server::admin::MEMBER,
         base_domain,
         None,
+        // The server's switch, as `main.rs` reads it: with media on, the
+        // new member's blob index is stamped at genesis (P7).
+        brolly_server::media::MEDIA_SYNC,
     )
     .await
     {

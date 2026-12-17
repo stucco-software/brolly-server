@@ -284,10 +284,10 @@ async fn a_member(h: &Harness, username: &str) -> (uuid::Uuid, String) {
     brolly_atproto::relocate::record_relocated(&h.db.pool, user.id)
         .await
         .unwrap();
-    // With media on, the index starts exact at genesis, as the cutover
-    // backfill or the pass's index step would leave it (P7, P10).
+    // With media on, genesis stamps the index at the genesis rev, as
+    // `provision::atproto_identity` does (P7).
     if h.state.media_sync {
-        brolly_server::media::rebuild_index(&h.db.pool, &h.stores, user.id)
+        brolly_atproto::blob_index::stamp_genesis(&h.db.pool, user.id, genesis_rev.as_str())
             .await
             .unwrap();
     }
@@ -542,7 +542,13 @@ async fn atproto_access_token(
     key: &p256::ecdsa::SigningKey,
     scope: &str,
 ) -> String {
-    let verifier = "a-high-entropy-value-for-the-xrpc-dpop-replay-test-0123456789";
+    // A fresh pair per flow: a `code_challenge` is single-use within 24 hours
+    // (stage 2, H), and a test may take more than one token.
+    let verifier = format!(
+        "a-high-entropy-value-for-the-media-oauth-flow-{}",
+        uuid::Uuid::new_v4()
+    );
+    let verifier = verifier.as_str();
     let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
 
     let par = form_urlencoded::Serializer::new(String::new())
@@ -2404,27 +2410,10 @@ async fn an_avatar_only_rewrite_carrying_the_old_ref_keeps_a_newer_brolly_avatar
     )
     .await;
     assert_eq!(put.status, StatusCode::OK, "{}", put.text());
-    // Brolly sets B (a Solid PATCH to a public PNG).
+    // Brolly sets B, a public PNG, and the projection hasn't landed: set
+    // straight on the WebID, so no publish races the rewrite below.
     let b = public_png(&h, &cookie, "/~/b.png", png_of(2)).await;
-    let a_iri = profile_iris(&h, user, brolly_domain::vocab::FOAF_DEPICTION);
-    let patch = format!(
-        "@prefix solid: <http://www.w3.org/ns/solid/terms#> .
-_:p a solid:InsertDeletePatch ;
-  solid:deletes {{ <{webid}> <{p}> <{old}> . }} ;
-  solid:inserts {{ <{webid}> <{p}> <{b}> . }} .",
-        webid = alice_webid(),
-        p = brolly_domain::vocab::FOAF_DEPICTION,
-        old = a_iri[0],
-    );
-    let r = pod(
-        &h,
-        "PATCH",
-        "/profile",
-        Some(&cookie),
-        Some(("text/n3", patch.into_bytes())),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    set_profile_iri(&h, user, brolly_domain::vocab::FOAF_DEPICTION, Some(&b));
     // A Bluesky app writes back the record it read, with A's ref (2a).
     let put = put_profile_record(
         &h,
@@ -3370,8 +3359,11 @@ async fn a_member_whose_stamp_is_behind_is_skipped_until_rebuilt() {
         .execute(&h.db.pool)
         .await
         .unwrap();
+    // Not taken at all: the queue's read leaves an inexact member's rows
+    // where they are, so they can't hold the front (4d, fixes).
     let report = cleanup(&h, now() + time::Duration::hours(25)).await;
-    assert_eq!(report.deferred, 1, "{report:?}");
+    assert_eq!(report, brolly_server::media::Cleaned::default());
+    assert_eq!(rows(&h, user).await, 1, "still due");
     assert!(exists(&h, user, &iri));
     brolly_server::media::rebuild_index(&h.db.pool, &h.stores, user)
         .await
@@ -3499,10 +3491,44 @@ async fn deletion_frees_quota() {
     let mut bytes = png();
     bytes.resize(64 * 1024, 7);
     uploaded(&h, user, &cookie, bytes.clone()).await;
-    let before = h.stores.pod_bytes(user).unwrap();
+    let before = (h.stores.pod_bytes(user).unwrap(), blob_bytes(&h, user));
     cleanup(&h, now() + time::Duration::hours(25)).await;
-    let after = h.stores.pod_bytes(user).unwrap();
-    assert!(before - after >= bytes.len() as u64, "{before} -> {after}");
+    let after = (h.stores.pod_bytes(user).unwrap(), blob_bytes(&h, user));
+    // The bytes themselves are gone. The quota's measure is the whole pod
+    // directory, whose RDF store grows a little with the deleting write, so
+    // it falls by less than the file, but it falls.
+    assert!(
+        before.1 - after.1 >= bytes.len() as u64,
+        "{before:?} -> {after:?}"
+    );
+    assert!(after.0 < before.0, "{before:?} -> {after:?}");
+}
+
+/// Bytes under the member's blob directory.
+fn blob_bytes(h: &Harness, user: uuid::Uuid) -> u64 {
+    fn walk(dir: &std::path::Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .map(|e| e.unwrap())
+            .map(|e| {
+                let kind = e.file_type().unwrap();
+                if kind.is_dir() {
+                    walk(&e.path())
+                } else {
+                    e.metadata().unwrap().len()
+                }
+            })
+            .sum()
+    }
+    walk(
+        &h._dir
+            .path()
+            .join("users")
+            .join(user.to_string())
+            .join("blobs"),
+    )
 }
 
 #[tokio::test]
@@ -3940,4 +3966,151 @@ async fn recovery_pass_runs_the_media_steps_only_with_media_on() {
             .unwrap(),
         None
     );
+}
+
+// --- review fixes (4d, fixes) ---------------------------------------------------
+
+#[tokio::test]
+async fn a_newly_provisioned_members_first_image_post_is_served_at_once() {
+    // Genesis stamps the index (P7): nothing waits on the pass's index step,
+    // so an onboarding avatar is never fetched before getBlob can serve it.
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, _) = brolly_server::provision::account(
+        &h.db.pool,
+        &h.stores,
+        "alice",
+        None,
+        "correct-horse-battery",
+        "member",
+        BASE,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    let (stamp, head) = stamp_and_head(&h, user.id).await;
+    assert_eq!(stamp.as_deref(), Some(head.as_str()), "stamped at genesis");
+    let session = db::create_session(&h.db.pool, user.id, time::Duration::hours(1), None)
+        .await
+        .unwrap();
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let bytes = png();
+    let (blob, _) = uploaded(&h, user.id, &cookie, bytes.clone()).await;
+    let cid = cid_in(&blob);
+    post(&h, &cookie, "3kaaaaaaaaaaa", &[blob]).await;
+    let got = get(
+        &h,
+        &format!("/xrpc/com.atproto.sync.getBlob?did=alice.{BASE}&cid={cid}"),
+    )
+    .await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+    assert_eq!(got.body, bytes);
+}
+
+#[tokio::test]
+async fn provisioning_with_media_off_writes_no_stamp() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, false).await;
+    let (user, _) = brolly_server::provision::account(
+        &h.db.pool,
+        &h.stores,
+        "alice",
+        None,
+        "correct-horse-battery",
+        "member",
+        BASE,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        brolly_atproto::blob_index::stamp(&h.db.pool, user.id)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn rows_of_a_member_whose_index_is_behind_do_not_hold_the_front_of_the_queue() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (alice, _) = a_member(&h, "alice").await;
+    let bob = a_user(&h, "bob").await;
+    // Alice's stamp is behind: a full tick of her rows, due first.
+    sqlx::query("UPDATE atproto_record_blob_heads SET rev = '2222222222222' WHERE user_id = $1")
+        .bind(alice)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let hers: Vec<String> = (0..100u32).map(|i| format!("{i:064x}")).collect();
+    brolly_server::media::queue(
+        &h.db.pool,
+        alice,
+        &hers,
+        now() - time::Duration::hours(1),
+        false,
+    )
+    .await
+    .unwrap();
+    // Bob has no repo, so his index is exact by definition.
+    due_now(&h, bob, &format!("{:064x}", 7777)).await;
+    let report = cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert_eq!(report.kept, 1, "{report:?}");
+    assert_eq!(report.deferred, 0, "{report:?}");
+    assert_eq!(rows(&h, bob).await, 0, "bob's row was judged");
+    assert_eq!(rows(&h, alice).await, 100, "alice's wait");
+}
+
+#[tokio::test]
+async fn members_whose_rebuild_keeps_failing_go_to_the_back_of_the_index_step() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    // 20 members whose repo root is no CID: every rebuild fails.
+    for i in 0..20 {
+        let id = a_user(&h, &format!("broken{i}")).await;
+        let rev = brolly_atproto::tid::Tid::new("3kaaaaaaaaaaa".to_string()).unwrap();
+        brolly_atproto::state::create(&h.db.pool, id, "bafyreinotread", &rev)
+            .await
+            .unwrap();
+    }
+    let (alice, _) = a_member(&h, "alice").await;
+    sqlx::query("DELETE FROM atproto_record_blob_heads WHERE user_id = $1")
+        .bind(alice)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    // Two ticks at 20 a tick reach all 21, whatever the member order.
+    let first = brolly_server::media::index_step(&h.state).await;
+    let second = brolly_server::media::index_step(&h.state).await;
+    assert_eq!(first + second, 1, "only alice rebuilds");
+    let (stamp, head) = stamp_and_head(&h, alice).await;
+    assert_eq!(stamp.as_deref(), Some(head.as_str()));
+}
+
+#[tokio::test]
+async fn a_solid_overwrite_of_a_marked_upload_makes_it_the_members() {
+    let h = harness_with(brolly_test_support::one_write_path(), true, true).await;
+    let (user, cookie) = a_member(&h, "alice").await;
+    let (_, iri) = uploaded(&h, user, &cookie, png_of(1)).await;
+    let mark = |h: &Harness| {
+        h.stores
+            .pod(user)
+            .unwrap()
+            .read(|r| brolly_store::media::mark(r, &iri))
+            .unwrap()
+    };
+    assert!(mark(&h).is_some());
+    let mine = png_of(2);
+    let put = pod(
+        &h,
+        "PUT",
+        &path_in_pod(&iri),
+        Some(&cookie),
+        Some(("image/png", mine.clone())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+    assert_eq!(mark(&h), None, "the mark went with the overwrite");
+    due_now(&h, user, &digest_of(&mine)).await;
+    cleanup(&h, now() + time::Duration::hours(25)).await;
+    assert!(exists(&h, user, &iri), "the member's own bytes stay");
 }

@@ -162,6 +162,9 @@ impl std::error::Error for AccountError {}
 /// listener (1, G) delivers it to any attached consumer from the log, and a
 /// caller holding a channel — the signup path — sends it as the fast path. A
 /// caller without one, like the CLI, just returns it to nobody.
+// Nine, one over `clippy.toml`'s eight: the media switch (4d, P7) joined
+// the eight every caller already passes.
+#[allow(clippy::too_many_arguments)]
 pub async fn account(
     pool: &PgPool,
     stores: &brolly_store::StoreManager,
@@ -171,6 +174,7 @@ pub async fn account(
     role: &str,
     base_domain: &str,
     plc_client: Option<&reqwest::Client>,
+    media_sync: bool,
 ) -> Result<(db::User, Option<brolly_atproto::firehose::IdentityEvent>), AccountError> {
     let user = db::create_user(pool, username, email, password, role)
         .await
@@ -195,14 +199,23 @@ pub async fn account(
     // An ATProtocol identity, in the same breath — the same reasoning as the
     // signup path: an account that works in three protocols and not the
     // fourth reads as a bug in the fourth.
-    let identity =
-        match atproto_identity(pool, stores, user.id, username, base_domain, plc_client).await {
-            Ok(identity) => identity,
-            Err(e) => {
-                tracing::error!(error = %e, user = %user.id, "atproto provisioning failed");
-                return Err(AccountError::Db(e));
-            }
-        };
+    let identity = match atproto_identity(
+        pool,
+        stores,
+        user.id,
+        username,
+        base_domain,
+        plc_client,
+        media_sync,
+    )
+    .await
+    {
+        Ok(identity) => identity,
+        Err(e) => {
+            tracing::error!(error = %e, user = %user.id, "atproto provisioning failed");
+            return Err(AccountError::Db(e));
+        }
+    };
     tracing::info!(
         user = %user.id,
         did = %identity.did,
@@ -257,6 +270,7 @@ pub async fn atproto_identity(
     username: &str,
     base_domain: &str,
     plc_client: Option<&reqwest::Client>,
+    media_sync: bool,
 ) -> Result<AtprotoIdentity, DbError> {
     use brolly_atproto::{
         blocks::PodBlocks, head, identity, keys, layout, plc, relocate, repo, state,
@@ -316,6 +330,14 @@ pub async fn atproto_identity(
         .await
         .map_err(|e| DbError::Hash(format!("genesis commit: {e}")))?;
     state::create(pool, user_id, &root.to_string(), &genesis_rev).await?;
+    // With media on, the blob index is exact from genesis (P7): a genesis
+    // commit names no blob. Without this stamp `getBlob` would miss the
+    // member's first blobs until the pass's index step ran, and an
+    // onboarding avatar could be fetched and cached as broken. With media
+    // off, no media table is written.
+    if media_sync {
+        brolly_atproto::blob_index::stamp_genesis(pool, user_id, genesis_rev.as_str()).await?;
+    }
 
     // The pod head and the layout at genesis (stage 4c, H1, H10): a new
     // pod's empty /~/at/ is already the layout, so it is marked here, and

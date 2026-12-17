@@ -162,6 +162,21 @@ async fn unreferenced(
     Ok(digests)
 }
 
+/// Stamp a new repo's index at its genesis `rev` (P7): a genesis commit
+/// names no blob, so no rows is exact. `ON CONFLICT DO NOTHING`, so a stamp
+/// that is already there (a re-run) is never moved back.
+pub async fn stamp_genesis(pool: &PgPool, user: Uuid, rev: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO atproto_record_blob_heads (user_id, rev) VALUES ($1, $2) \
+         ON CONFLICT (user_id) DO NOTHING",
+    )
+    .bind(user)
+    .bind(rev)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// The rev the member's rows are exact for; `None` when never built.
 pub async fn stamp(pool: &PgPool, user: Uuid) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar("SELECT rev FROM atproto_record_blob_heads WHERE user_id = $1")

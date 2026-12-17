@@ -482,6 +482,7 @@ pub(crate) async fn create_member(
         &role,
         &state.base_domain,
         state.plc_client.as_ref(),
+        state.media_sync,
     )
     .await
     {

@@ -572,6 +572,7 @@ pub async fn create_agent_account(
         MEMBER,
         &state.base_domain,
         state.plc_client.as_ref(),
+        state.media_sync,
     )
     .await
     .map_err(AgentAccountError::Account)?;

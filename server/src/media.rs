@@ -9,7 +9,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// The switch production flips (P11). As with `ONE_WRITE_PATH` and
-/// `PROFILE_SYNC`, only `main.rs` reads it, into `AppState::media_sync`.
+/// `PROFILE_SYNC`, only `main.rs` reads it, into `AppState::media_sync` (and
+/// `brolly-admin agent-account`, which provisions with the server stopped).
 pub const MEDIA_SYNC: bool = false;
 
 // --- the cleanup queue (P9) --------------------------------------------------------
@@ -63,14 +64,19 @@ pub struct Due {
 }
 
 /// Up to `limit` rows due at `now`, earliest first: active members only, and
-/// none who are dirty or still backfilling. The skips are in SQL so skipped
-/// rows can't starve the front of the queue (the one-profile plan's
-/// reasoning for `profile_pending::due`).
+/// none who are dirty, still backfilling, or whose index is not exact
+/// against their mirror (no repo counts as exact). The skips are in SQL so
+/// skipped rows can't starve the front of the queue (the one-profile plan's
+/// reasoning for `profile_pending::due`). `cleanup_one` still checks
+/// exactness against `head::current` under the lock.
 pub async fn due(pool: &PgPool, now: OffsetDateTime, limit: i64) -> Result<Vec<Due>, sqlx::Error> {
     let rows: Vec<(Uuid, String, bool, Option<OffsetDateTime>)> = sqlx::query_as(
         "SELECT c.user_id, c.digest, c.legacy, c.logged_at FROM media_cleanup c \
            JOIN users u ON u.id = c.user_id AND u.status = 'active' \
+           LEFT JOIN atproto_repos r ON r.user_id = c.user_id \
+           LEFT JOIN atproto_record_blob_heads h ON h.user_id = c.user_id \
           WHERE c.due_at <= $1 \
+            AND (r.user_id IS NULL OR h.rev = r.rev) \
             AND NOT EXISTS (SELECT 1 FROM atproto_dirty_repos d WHERE d.user_id = c.user_id) \
             AND NOT EXISTS (SELECT 1 FROM media_backfill b WHERE b.user_id = c.user_id) \
           ORDER BY c.due_at LIMIT $2",
@@ -135,7 +141,7 @@ pub struct Stored {
 /// Queue the digest (due in 24 h), then — under the member lock, on the
 /// blocking pool — reuse an ATProto-marked file in /~/media/ with this digest
 /// and type (refreshing `uploadedAt`), or mint `/~/media/{note id}` with the
-/// mark. No `.acl`: the root's owner-only default governs until a record
+/// mark; then queue it again. No `.acl`: the root's owner-only default governs until a record
 /// names it (P7). `BlobMissing` places again and retries once (P1).
 pub async fn store_protocol_upload(
     state: &crate::AppState,
@@ -232,6 +238,21 @@ pub async fn store_protocol_upload(
     .await?;
     let (_staged, written) = placed;
     let iri = written.map_err(|e| e.to_string())?;
+    // Queued again now the file is there: a cleanup that judged an earlier
+    // row for the same bytes between the first queue and the write may have
+    // dropped it. A failure here is logged; `media requeue` finds the mark.
+    let due_at = OffsetDateTime::now_utc() + time::Duration::hours(24);
+    if let Err(e) = queue(
+        &state.pool,
+        user.id,
+        std::slice::from_ref(&digest),
+        due_at,
+        false,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, user = %user.id, "a protocol upload was not queued again after its write");
+    }
     let cid = brolly_atproto::blob::cid_of(&digest)
         .ok_or_else(|| format!("{digest} is not a sha2-256 digest"))?;
     Ok(Stored {
@@ -244,16 +265,25 @@ pub async fn store_protocol_upload(
 
 // --- verification (P7) -----------------------------------------------------------
 
+/// Why [`verify_writes`] did not pass a write.
+#[derive(Debug)]
+pub enum VerifyError {
+    /// The write names a blob it may not: the client's to fix (a 400).
+    Refused(brolly_atproto::repo::RepoError),
+    /// The index or the pod could not be read: the server's fault (a 500).
+    Internal(String),
+}
+
 /// P7 for one attempt's writes, under the member lock: gather (b) and (c),
 /// then `blob::verify` over one pod snapshot.
 pub async fn verify_writes(
     state: &crate::AppState,
     user: &brolly_identity::db::User,
     writes: &[brolly_atproto::repo::PlannedWrite],
-) -> Result<(), brolly_atproto::repo::RepoError> {
+) -> Result<(), VerifyError> {
     use brolly_atproto::blob::{self, BlobRef, VerifyCtx};
     use brolly_atproto::profile as bsky;
-    use brolly_atproto::repo::{PlannedWrite, RepoError};
+    use brolly_atproto::repo::PlannedWrite;
 
     let mut refs: Vec<BlobRef> = writes
         .iter()
@@ -268,14 +298,14 @@ pub async fn verify_writes(
     let cids: Vec<String> = refs.iter().map(|r| r.cid.clone()).collect();
     let referenced = brolly_atproto::blob_index::referenced_any(&state.pool, user.id, &cids)
         .await
-        .map_err(|e| RepoError::Repo(format!("the blob index did not read: {e}")))?;
+        .map_err(|e| VerifyError::Internal(format!("the blob index did not read: {e}")))?;
     let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
     let webid = brolly_identity::webid::webid(&user.username, &state.base_domain);
     let document = brolly_identity::webid::profile_document(&user.username, &state.base_domain);
     let pod = state
         .stores
         .pod(user.id)
-        .map_err(|e| RepoError::Repo(e.to_string()))?;
+        .map_err(|e| VerifyError::Internal(e.to_string()))?;
     pod.read(|r| {
         let targets = bsky::media_targets(r, &webid, &document)?;
         let profile_refs: Vec<BlobRef> = [targets.avatar, targets.banner]
@@ -293,7 +323,8 @@ pub async fn verify_writes(
             },
         ))
     })
-    .map_err(|e| RepoError::Repo(e.to_string()))?
+    .map_err(|e| VerifyError::Internal(e.to_string()))?
+    .map_err(VerifyError::Refused)
 }
 
 // --- the index kept exact (P7) -------------------------------------------------------
@@ -310,10 +341,15 @@ async fn current_head(
     else {
         return Ok(None);
     };
-    let pod_head = stores
-        .pod(user)
-        .and_then(|pod| pod.read(|r| brolly_atproto::head::read(r)))
-        .map_err(|e| e.to_string())?;
+    // No pod, no pod head; and opening one would create an empty pod.
+    let pod_head = if stores.pod_exists(user) {
+        stores
+            .pod(user)
+            .and_then(|pod| pod.read(|r| brolly_atproto::head::read(r)))
+            .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
     Ok(Some(brolly_atproto::head::current(
         pod_head.as_ref(),
         &mirror,
@@ -657,12 +693,19 @@ enum Backfill {
 /// (`try_lock`, so a busy member waits for a later tick) and
 /// `REPAIR_TIMEOUT`. Answers how many finished.
 pub async fn backfill_step(state: &crate::AppState, now: OffsetDateTime) -> usize {
+    // The least recently tried first, and every member taken is stamped as
+    // tried, in one statement: a member that keeps failing (or is busy)
+    // goes to the back instead of holding the front of every tick.
     let members: Vec<Uuid> = match sqlx::query_scalar(
-        "SELECT b.user_id FROM media_backfill b \
-          WHERE NOT EXISTS (SELECT 1 FROM atproto_dirty_repos d WHERE d.user_id = b.user_id) \
-          ORDER BY b.user_id LIMIT $1",
+        "UPDATE media_backfill SET attempted_at = $2 WHERE user_id IN ( \
+           SELECT b.user_id FROM media_backfill b \
+            WHERE NOT EXISTS (SELECT 1 FROM atproto_dirty_repos d WHERE d.user_id = b.user_id) \
+            ORDER BY b.attempted_at NULLS FIRST, b.user_id LIMIT $1 \
+            FOR UPDATE SKIP LOCKED) \
+         RETURNING user_id",
     )
     .bind(BACKFILLS_PER_TICK)
+    .bind(now)
     .fetch_all(&state.pool)
     .await
     {
@@ -727,75 +770,80 @@ async fn backfill_one(
     }
     // 1. The index (a member with no repo has none to build).
     rebuild_index(&state.pool, &state.stores, user.id).await?;
-    // 2. The minted uploads with no mark.
-    let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
-    let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
-    let found = {
-        let pod = pod.clone();
-        tokio::task::spawn_blocking(move || {
-            pod.read(|r| {
-                let container = format!("{root}media/");
-                let mut found = Vec::new();
-                for iri in r.members(&container)? {
-                    let Some(name) = iri.strip_prefix(&container) else {
-                        continue;
-                    };
-                    if !brolly_mastodon::status_id::is_note_id(name) {
-                        continue;
+    // A member with no pod (an agent) has no uploads to mark, and opening
+    // one would create an empty pod directory (as the admin commands
+    // guard it).
+    if state.stores.pod_exists(user.id) {
+        // 2. The minted uploads with no mark.
+        let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
+        let root = brolly_identity::routing::storage_root(&user.username, &state.base_domain);
+        let found = {
+            let pod = pod.clone();
+            tokio::task::spawn_blocking(move || {
+                pod.read(|r| {
+                    let container = format!("{root}media/");
+                    let mut found = Vec::new();
+                    for iri in r.members(&container)? {
+                        let Some(name) = iri.strip_prefix(&container) else {
+                            continue;
+                        };
+                        if !brolly_mastodon::status_id::is_note_id(name) {
+                            continue;
+                        }
+                        let Some(meta) = r.meta(&iri)? else {
+                            continue;
+                        };
+                        let (Kind::NonRdfSource, Some(blob)) = (&meta.kind, &meta.blob) else {
+                            continue;
+                        };
+                        if !brolly_domain::media::is_allowed_media_type(
+                            brolly_domain::syntax::media_type_of(&blob.media_type),
+                        ) || media::mark(r, &iri)?.is_some()
+                        {
+                            continue;
+                        }
+                        found.push(Legacy {
+                            digest: blob.digest.clone(),
+                            uploaded_at: OffsetDateTime::parse(&meta.modified, &Rfc3339).ok(),
+                            iri,
+                        });
                     }
-                    let Some(meta) = r.meta(&iri)? else {
-                        continue;
-                    };
-                    let (Kind::NonRdfSource, Some(blob)) = (&meta.kind, &meta.blob) else {
-                        continue;
-                    };
-                    if !brolly_domain::media::is_allowed_media_type(
-                        brolly_domain::syntax::media_type_of(&blob.media_type),
-                    ) || media::mark(r, &iri)?.is_some()
-                    {
-                        continue;
+                    Ok(found)
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?
+        };
+        // 3. Queued, legacy, due now.
+        let digests: Vec<String> = found.iter().map(|f| f.digest.clone()).collect();
+        queue(&state.pool, user.id, &digests, now, true)
+            .await
+            .map_err(|e| e.to_string())?;
+        // 4. Marked, keeping their alt text.
+        if !found.is_empty() {
+            tokio::task::spawn_blocking(move || {
+                pod.write(|w| {
+                    for file in &found {
+                        let mark = Mark {
+                            via: Via::Mastodon,
+                            uploaded_at: file.uploaded_at,
+                        };
+                        let quads = media::description(
+                            &*w,
+                            &file.iri,
+                            media::alt(&*w, &file.iri).as_deref(),
+                            Some(&mark),
+                        )?;
+                        w.set_description(&file.iri, &quads)?;
                     }
-                    found.push(Legacy {
-                        digest: blob.digest.clone(),
-                        uploaded_at: OffsetDateTime::parse(&meta.modified, &Rfc3339).ok(),
-                        iri,
-                    });
-                }
-                Ok(found)
+                    Ok(())
+                })
             })
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?
-    };
-    // 3. Queued, legacy, due now.
-    let digests: Vec<String> = found.iter().map(|f| f.digest.clone()).collect();
-    queue(&state.pool, user.id, &digests, now, true)
-        .await
-        .map_err(|e| e.to_string())?;
-    // 4. Marked, keeping their alt text.
-    if !found.is_empty() {
-        tokio::task::spawn_blocking(move || {
-            pod.write(|w| {
-                for file in &found {
-                    let mark = Mark {
-                        via: Via::Mastodon,
-                        uploaded_at: file.uploaded_at,
-                    };
-                    let quads = media::description(
-                        &*w,
-                        &file.iri,
-                        media::alt(&*w, &file.iri).as_deref(),
-                        Some(&mark),
-                    )?;
-                    w.set_description(&file.iri, &quads)?;
-                }
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        }
     }
     // 5. Their avatar reaches Bluesky on the next pending step.
     brolly_atproto::profile_pending::mark(&state.pool, user.id)
@@ -815,14 +863,13 @@ async fn backfill_one(
 /// rebuilding only if the index is still not exact under the lock. Answers
 /// how many were rebuilt.
 pub async fn index_step(state: &crate::AppState) -> usize {
-    let members =
-        match brolly_atproto::blob_index::stale(&state.pool, INDEX_REBUILDS_PER_TICK).await {
-            Ok(members) => members,
-            Err(e) => {
-                tracing::error!(error = %e, "the index step cannot read the stale members");
-                return 0;
-            }
-        };
+    let members = match stale(&state.pool, INDEX_REBUILDS_PER_TICK).await {
+        Ok(members) => members,
+        Err(e) => {
+            tracing::error!(error = %e, "the index step cannot read the stale members");
+            return 0;
+        }
+    };
     let mut rebuilt = 0;
     for member in members {
         let Some(held) = state.member_locks.try_lock(member) else {
@@ -841,6 +888,38 @@ pub async fn index_step(state: &crate::AppState) -> usize {
         }
     }
     rebuilt
+}
+
+/// Up to `limit` members whose stamp is not their repo's rev, and who are
+/// neither dirty nor still backfilling, the least recently tried first; each
+/// is stamped as tried in the same transaction. The skips are in SQL, and
+/// the order rotates, so neither skipped members nor members whose rebuild
+/// keeps failing hold the front of every tick (`blob_index::stale`'s
+/// candidates, with the server's own tables joined).
+async fn stale(pool: &PgPool, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let members: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT r.user_id FROM atproto_repos r \
+           LEFT JOIN atproto_record_blob_heads h USING (user_id) \
+           LEFT JOIN media_index_attempts a USING (user_id) \
+          WHERE h.rev IS DISTINCT FROM r.rev \
+            AND NOT EXISTS (SELECT 1 FROM atproto_dirty_repos d WHERE d.user_id = r.user_id) \
+            AND NOT EXISTS (SELECT 1 FROM media_backfill b WHERE b.user_id = r.user_id) \
+          ORDER BY a.attempted_at NULLS FIRST, r.user_id LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO media_index_attempts (user_id, attempted_at) \
+         SELECT unnest($1::uuid[]), now() \
+         ON CONFLICT (user_id) DO UPDATE SET attempted_at = EXCLUDED.attempted_at",
+    )
+    .bind(&members)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(members)
 }
 
 /// One member's rebuild, under their lock. Answers whether it rebuilt.

@@ -1025,13 +1025,15 @@ pub async fn upload_media(
     let recorded = brolly_domain::media::recorded_type(&media_type);
     let write_iri = iri.clone();
     // Media (stage 4d, P3, P9): queued first, due in a day, so the cleanup
-    // finds the bytes whatever happens below; marked inside the write.
+    // finds the bytes whatever happens below; marked inside the write; and
+    // queued again after it (below).
     let marked = state.media_sync;
+    let digest = staged.digest().to_string();
     if marked
         && let Err(e) = crate::media::queue(
             &state.pool,
             user.id,
-            &[staged.digest().to_string()],
+            std::slice::from_ref(&digest),
             time::OffsetDateTime::now_utc() + time::Duration::hours(24),
             false,
         )
@@ -1092,6 +1094,22 @@ pub async fn upload_media(
         }
         tracing::error!(error = %e, "media upload failed");
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Upload failed");
+    }
+    // Queued again now the file is there: a cleanup that judged an earlier
+    // row for the same bytes between the first queue and the write may have
+    // dropped it, and this file must not be left with none.
+    if marked
+        && let Err(e) = crate::media::queue(
+            &state.pool,
+            user.id,
+            std::slice::from_ref(&digest),
+            time::OffsetDateTime::now_utc() + time::Duration::hours(24),
+            false,
+        )
+        .await
+    {
+        // `brolly-admin media requeue` finds it again from the mark.
+        tracing::warn!(error = %e, user = %user.id, "a media upload was not queued again after its write");
     }
 
     let media_id = status_id::encode(&id, user.id).unwrap_or(id);
@@ -1790,43 +1808,25 @@ pub async fn update_credentials(
     let document = webid::profile_document(&user.username, &state.base_domain);
 
     // Media (stage 4d, P8, P9): the new images' digests are queued due in a
-    // day, and what they replace due now, before anything is placed.
+    // day, before anything is placed, so the cleanup finds the bytes
+    // whatever happens below. What they replace is queued due now only
+    // after the write: queued before it, a cleanup tick in between would
+    // judge the old file still linked and drop its row.
     if !files.is_empty() {
-        let read = pod.read_store();
-        let current = brolly_solid::profile::media(&read, &id, &document);
-        let mut replaced = Vec::new();
-        if files.avatar.is_some()
-            && let Some(digest) = current
-                .depiction
-                .as_deref()
-                .and_then(|t| digest_at(&read, t))
-        {
-            replaced.push(digest);
-        }
-        if files.header.is_some()
-            && let Some(digest) = current.image.as_deref().and_then(|t| digest_at(&read, t))
-        {
-            replaced.push(digest);
-        }
         let new: Vec<String> = [&files.avatar, &files.header]
             .into_iter()
             .flatten()
             .map(|(staged, _)| staged.digest().to_string())
             .collect();
-        let now = time::OffsetDateTime::now_utc();
-        let queued = async {
-            crate::media::queue(
-                &state.pool,
-                user.id,
-                &new,
-                now + time::Duration::hours(24),
-                false,
-            )
-            .await?;
-            crate::media::queue(&state.pool, user.id, &replaced, now, false).await
-        }
-        .await;
-        if let Err(e) = queued {
+        if let Err(e) = crate::media::queue(
+            &state.pool,
+            user.id,
+            &new,
+            time::OffsetDateTime::now_utc() + time::Duration::hours(24),
+            false,
+        )
+        .await
+        {
             tracing::error!(error = %e, user = %user.id, "a profile image could not be queued");
             return error(StatusCode::INTERNAL_SERVER_ERROR, "Update failed");
         }
@@ -1868,6 +1868,18 @@ pub async fn update_credentials(
             // to die. Read in the same write, so nothing lands in between.
             let before = brolly_solid::profile::read(&*w, &id, &document);
             let media = brolly_solid::profile::media(&*w, &id, &document);
+            // What each new image replaces, read in the same write.
+            let mut replaced = Vec::new();
+            for (file, old) in [
+                (files.avatar.as_ref(), media.depiction.as_deref()),
+                (files.header.as_ref(), media.image.as_deref()),
+            ] {
+                if file.is_some()
+                    && let Some(digest) = old.and_then(|t| digest_at(&*w, t))
+                {
+                    replaced.push(digest);
+                }
+            }
             for (file, predicate) in images {
                 let Some((staged, recorded)) = file else {
                     continue;
@@ -1917,6 +1929,7 @@ pub async fn update_credentials(
             }
             brolly_solid::profile::write(w, &id, &document, &profile)?;
             Ok((
+                replaced,
                 (before, media),
                 (
                     brolly_solid::profile::read(&*w, &id, &document),
@@ -1928,7 +1941,7 @@ pub async fn update_credentials(
             break;
         }
     }
-    let (before, after) = match written {
+    let (replaced, before, after) = match written {
         Ok(read) => read,
         Err(e) => {
             crate::profile_sync::abandon(&state, &user, ensured).await;
@@ -1937,6 +1950,19 @@ pub async fn update_credentials(
         }
     };
     drop(files);
+    if !replaced.is_empty()
+        && let Err(e) = crate::media::queue(
+            &state.pool,
+            user.id,
+            &replaced,
+            time::OffsetDateTime::now_utc(),
+            false,
+        )
+        .await
+    {
+        // The cleanup's backfill (`media requeue`) finds it again.
+        tracing::warn!(error = %e, user = %user.id, "a replaced profile picture was not queued for cleanup");
+    }
     crate::profile_sync::after_edit(
         &state,
         &user,

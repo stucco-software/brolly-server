@@ -378,7 +378,10 @@ async fn attempts(
         if state.media_sync {
             crate::media::verify_writes(state, user, &writes)
                 .await
-                .map_err(Refused::Repo)?;
+                .map_err(|e| match e {
+                    crate::media::VerifyError::Refused(e) => Refused::Repo(e),
+                    crate::media::VerifyError::Internal(why) => Refused::Internal(why),
+                })?;
         }
         let Prepared {
             applied,

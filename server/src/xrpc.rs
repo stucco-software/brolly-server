@@ -1530,7 +1530,8 @@ pub(crate) enum WriteError {
     /// The advance failed after the mark: the write may have landed.
     MayHaveLanded,
     /// What a projected write reads could not be read: the pending row,
-    /// the WebID or the record (one profile, P2).
+    /// the WebID or the record (one profile, P2); or what the media check
+    /// reads, the blob index or the pod (stage 4d, P7).
     Unreadable(String),
 }
 
@@ -1568,7 +1569,7 @@ impl WriteError {
                 "the write did not finish and may have landed: check with getRecord before retrying",
             ),
             WriteError::Unreadable(why) => {
-                tracing::error!(%why, "a projected write could not read what it builds from");
+                tracing::error!(%why, "a write could not read what it builds from or checks against");
                 storage_unavailable()
             }
         }
@@ -1682,7 +1683,10 @@ async fn perform_write(
         if state.media_sync {
             crate::media::verify_writes(state, user, &writes)
                 .await
-                .map_err(WriteError::Refused)?;
+                .map_err(|e| match e {
+                    crate::media::VerifyError::Refused(e) => WriteError::Refused(e),
+                    crate::media::VerifyError::Internal(why) => WriteError::Unreadable(why),
+                })?;
         }
         let applied = brolly_atproto::repo::apply(blocks, handle.root, &key, writes, &handle.rev)
             .await

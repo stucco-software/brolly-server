@@ -376,6 +376,12 @@ async fn a_member_in(h: &Harness, username: &str, relocated: bool) -> (uuid::Uui
     // (stage 4c, H1).
     pod.write(|w| brolly_atproto::head::write(w, &root.to_string(), &genesis_rev))
         .unwrap();
+    // With media on, genesis stamps the blob index too (4d, P7).
+    if h.state.media_sync {
+        brolly_atproto::blob_index::stamp_genesis(&h.db.pool, user.id, genesis_rev.as_str())
+            .await
+            .unwrap();
+    }
     if relocated {
         // And the layout, as genesis lays a new pod out from Rollout 3
         // (stage 4c, H10): /~/at/ and its ACL, the mark, relocated_at.
@@ -9180,6 +9186,8 @@ async fn a_pod_head_ahead_of_the_mirror_refuses_old_path_writes_until_the_mirror
     // The pass's repair (stage 4c, H4): the refused write left its row, and
     // the pod head is past what was announced, so one #sync at the pod head
     // moves the mirror and what was announced forward together.
+    // With media on, the index never saw the pod-only commit, so its step
+    // rebuilds it once the mirror has caught up (4d, P7).
     let report = recovery::pass(&h.state).await;
     assert_eq!(
         report,
@@ -9187,6 +9195,7 @@ async fn a_pod_head_ahead_of_the_mirror_refuses_old_path_writes_until_the_mirror
             dirty: 1,
             synced: 1,
             cleared: 1,
+            indexed: usize::from(h.state.media_sync),
             ..PassReport::default()
         }
     );
