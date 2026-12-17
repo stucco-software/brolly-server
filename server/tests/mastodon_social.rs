@@ -293,3 +293,160 @@ async fn undoing_a_self_favourite_clears_the_authors_inbox_copy() {
     assert!(!members_of(&h, &alice, &alice.inbox()).contains(&like_id));
     assert!(!inbox_types(&h, &alice).contains(&"Undo".to_string()));
 }
+
+// --- Task 3.3: boosts render, counts and flags -------------------------------
+
+async fn announce(h: &Harness, booster: &Member, note: &str) -> Value {
+    publish(
+        h,
+        booster,
+        &json!({"type": "Announce", "object": note, "to": [public()]}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_boost_shows_in_a_followers_home_with_reblog_set() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &alice).await;
+    let status = post_status(&h, &bob, "status=hello").await;
+    announce(&h, &alice, &iri_of(&status)).await;
+
+    let home = get(&h, "/api/v1/timelines/home", Some(&carol.token))
+        .await
+        .json();
+    let boost = home
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| !s["reblog"].is_null())
+        .expect("a boost row");
+    assert_eq!(boost["account"]["id"], alice.account_id());
+    assert_eq!(boost["reblog"]["id"], status["id"]);
+    assert_eq!(boost["reblog"]["reblogs_count"], 1);
+}
+
+#[tokio::test]
+async fn a_boost_of_a_deleted_note_is_skipped() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &alice).await;
+    let status = post_status(&h, &bob, "status=gone%20soon").await;
+    announce(&h, &alice, &iri_of(&status)).await;
+    let id = status["id"].as_str().unwrap();
+    let deleted = delete(&h, &format!("/api/v1/statuses/{id}"), &bob.token).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+
+    let home = get(&h, "/api/v1/timelines/home", Some(&carol.token))
+        .await
+        .json();
+    assert!(
+        home.as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["reblog"].is_null()),
+        "{home}"
+    );
+}
+
+#[tokio::test]
+async fn a_boost_opens_by_its_status_id() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &alice).await;
+    let status = post_status(&h, &bob, "status=hello").await;
+    announce(&h, &alice, &iri_of(&status)).await;
+    let home = get(&h, "/api/v1/timelines/home", Some(&carol.token))
+        .await
+        .json();
+    let boost_id = home
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| !s["reblog"].is_null())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let opened = get(&h, &format!("/api/v1/statuses/{boost_id}"), None).await;
+    assert_eq!(opened.status, StatusCode::OK, "{}", opened.body);
+    assert_eq!(opened.json()["reblog"]["id"], status["id"]);
+
+    // Off, a boost has no status of its own.
+    let h = h.switched(false);
+    let off = get(&h, &format!("/api/v1/statuses/{boost_id}"), None).await;
+    assert_eq!(off.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn favourites_count_counts_every_like() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    let status = post_status(&h, &bob, "status=liked").await;
+    let note = iri_of(&status);
+    publish(&h, &alice, &json!({"type": "Like", "object": note})).await;
+    publish(&h, &carol, &json!({"type": "Like", "object": note})).await;
+
+    let id = status["id"].as_str().unwrap();
+    let seen = get(&h, &format!("/api/v1/statuses/{id}"), None)
+        .await
+        .json();
+    assert_eq!(seen["favourites_count"], 2);
+}
+
+#[tokio::test]
+async fn favourited_is_the_viewers_own() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    let status = post_status(&h, &bob, "status=liked").await;
+    publish(
+        &h,
+        &alice,
+        &json!({"type": "Like", "object": iri_of(&status)}),
+    )
+    .await;
+    let id = status["id"].as_str().unwrap();
+    let uri = format!("/api/v1/statuses/{id}");
+
+    assert_eq!(
+        get(&h, &uri, Some(&alice.token)).await.json()["favourited"],
+        true
+    );
+    assert_eq!(
+        get(&h, &uri, Some(&carol.token)).await.json()["favourited"],
+        false
+    );
+    assert_eq!(get(&h, &uri, None).await.json()["favourited"], false);
+}
+
+#[tokio::test]
+async fn with_the_switch_off_counts_stay_zero() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=liked").await;
+    publish(
+        &h,
+        &alice,
+        &json!({"type": "Like", "object": iri_of(&status)}),
+    )
+    .await;
+    let id = status["id"].as_str().unwrap();
+    let seen = get(&h, &format!("/api/v1/statuses/{id}"), Some(&alice.token))
+        .await
+        .json();
+    assert_eq!(seen["favourites_count"], 0);
+    assert_eq!(seen["favourited"], false);
+}

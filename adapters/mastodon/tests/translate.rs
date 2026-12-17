@@ -38,6 +38,7 @@ fn author() -> Author {
         created_at: "2026-01-01T00:00:00Z".into(),
         avatar: None,
         header: None,
+        ..Default::default()
     }
 }
 
@@ -189,6 +190,7 @@ fn a_reply_names_its_parent() {
     // to herself.
     let context = translate::Context {
         parent_owner: Some(owner()),
+        ..Default::default()
     };
     let status = translate::try_status_with(&child, &author(), BASE, &context).unwrap();
     let in_reply_to = status["in_reply_to_id"].as_str().expect("a parent id");

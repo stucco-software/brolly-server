@@ -19,7 +19,7 @@ use crate::status_id;
 ///
 /// Passed in rather than read, because resolving it is a database question and
 /// this layer stays pure.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Author {
     pub user_id: Uuid,
     pub username: String,
@@ -39,6 +39,17 @@ pub struct Author {
     /// The member's `as:image` target (stage 4d, P8), on the same terms as
     /// [`Author::avatar`]; `None` with media off.
     pub header: Option<String>,
+    /// Mastodon Tier 1 (spec T7): with it off, the account renders exactly
+    /// as before (counts zero, `discoverable` the legacy flag, no new keys).
+    pub tier_1: bool,
+    /// The directory opt-in, `brolly:listedInDirectory true` (spec T10,
+    /// D10): `discoverable` is `true` or `null` with Tier 1 on.
+    pub listed: bool,
+    pub followers_count: u64,
+    pub following_count: u64,
+    pub statuses_count: u64,
+    /// The newest shown post's date, `YYYY-MM-DD`.
+    pub last_status_at: Option<String>,
 }
 
 /// Every spelling of the public collection that can arrive on the wire.
@@ -81,6 +92,12 @@ fn is_empty_audience(field: &Value) -> bool {
         Value::Null => true,
         _ => false,
     }
+}
+
+/// [`visibility`], for callers outside this module (spec T8: a direct
+/// message is a note whose derived visibility is `direct`).
+pub fn visibility_of(note: &Value) -> &'static str {
+    visibility(note)
 }
 
 /// Mastodon's four visibility levels, recovered from AS2 addressing.
@@ -170,7 +187,7 @@ fn media_attachments(note: &Value) -> Value {
 /// A Mastodon Account.
 pub fn account(author: &Author, base_domain: &str) -> Value {
     let username = &author.username;
-    json!({
+    let mut account = json!({
         // Fixed width for the same reason status IDs are: clients sort and
         // paginate on it.
         "id": encode_account_id(author.user_id),
@@ -203,7 +220,25 @@ pub fn account(author: &Author, base_domain: &str) -> Value {
         "last_status_at": Value::Null,
         "emojis": [],
         "fields": [],
-    })
+    });
+    // Mastodon Tier 1 (spec T7): real counts, the directory opt-in as
+    // `true` or `null`, and the keys clients read. Off, the account above
+    // is today's byte for byte.
+    if author.tier_1 {
+        account["discoverable"] = if author.listed {
+            json!(true)
+        } else {
+            Value::Null
+        };
+        account["followers_count"] = json!(author.followers_count);
+        account["following_count"] = json!(author.following_count);
+        account["statuses_count"] = json!(author.statuses_count);
+        account["last_status_at"] = json!(author.last_status_at);
+        account["indexable"] = json!(false);
+        account["hide_collections"] = json!(false);
+        account["noindex"] = json!(false);
+    }
+    account
 }
 
 /// Encode a member's UUID as an opaque account id.
@@ -227,6 +262,53 @@ pub struct Context {
     /// `None` for a top-level post, and for a parent that isn't a local
     /// member's: both reply fields are then null.
     pub parent_owner: Option<Uuid>,
+    /// Mastodon Tier 1 (spec T1, T6): counts, flags, mentions and tags are
+    /// rendered only with it on; off, they stay zero, false and empty.
+    pub tier_1: bool,
+    pub counts: Counts,
+    pub flags: Flags,
+    /// The local members the note's `Mention` tags name, resolved by the
+    /// caller.
+    pub mentions: Vec<MentionRef>,
+}
+
+/// A status's counts (spec T1), read back by query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub replies: u64,
+    pub reblogs: u64,
+    pub favourites: u64,
+}
+
+/// What the viewer did with a status (spec T1, T13).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flags {
+    pub favourited: bool,
+    pub reblogged: bool,
+    pub pinned: bool,
+}
+
+/// A mentioned local member, as a Status's `mentions` lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionRef {
+    pub user_id: Uuid,
+    pub username: String,
+}
+
+/// The `Hashtag` tags a note carries, as `{name, url}`.
+fn tags(note: &Value) -> Value {
+    Value::Array(
+        note["tag"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|tag| tag["type"] == "Hashtag")
+            .filter_map(|tag| {
+                let name = tag["name"].as_str()?.trim_start_matches('#');
+                Some(json!({"name": name.to_lowercase(), "url": tag["href"].clone()}))
+            })
+            .collect(),
+    )
 }
 
 /// Translate a stored note into a Mastodon Status, with no context: a reply's
@@ -283,7 +365,7 @@ pub fn try_status_with(
             .and_then(|parent| status_id::encode(parent, owner))
     });
 
-    Some(json!({
+    let mut status = json!({
         "id": id,
         "uri": note_iri,
         "url": note_iri,
@@ -310,6 +392,79 @@ pub fn try_status_with(
         "bookmarked": false,
         "pinned": false,
         "reblog": Value::Null,
+        "application": Value::Null,
+        "mentions": [],
+        "tags": [],
+        "emojis": [],
+        "card": Value::Null,
+        "poll": Value::Null,
+    });
+    if context.tier_1 {
+        let c = context.counts;
+        let f = context.flags;
+        status["replies_count"] = json!(c.replies);
+        status["reblogs_count"] = json!(c.reblogs);
+        status["favourites_count"] = json!(c.favourites);
+        status["favourited"] = json!(f.favourited);
+        status["reblogged"] = json!(f.reblogged);
+        status["pinned"] = json!(f.pinned);
+        status["mentions"] = Value::Array(
+            context
+                .mentions
+                .iter()
+                .map(|m| {
+                    json!({
+                        "id": encode_account_id(m.user_id),
+                        "username": m.username,
+                        "acct": m.username,
+                        "url": format!("https://{}.{base_domain}/", m.username),
+                    })
+                })
+                .collect(),
+        );
+        status["tags"] = tags(note);
+    }
+    Some(status)
+}
+
+/// A boost as Mastodon renders one (spec T2): a status of its own, by the
+/// booster, whose `reblog` is the boosted status as the viewer sees it.
+///
+/// `None` when the activity's id is not a ULID this instance minted (a boost
+/// from before Tier 1 has a UUIDv4 and so no status id).
+pub fn boost(
+    activity: &Value,
+    booster: &Author,
+    target: Value,
+    base_domain: &str,
+) -> Option<Value> {
+    let iri = activity["id"].as_str()?;
+    let ulid = status_id::ulid_of(iri)?;
+    let id = status_id::encode(ulid, booster.user_id)?;
+    Some(json!({
+        "id": id,
+        "uri": iri,
+        "url": iri,
+        "created_at": activity["published"].as_str().unwrap_or_default(),
+        "edited_at": Value::Null,
+        "content": "",
+        "spoiler_text": "",
+        "sensitive": false,
+        "language": Value::Null,
+        "visibility": visibility(activity),
+        "media_attachments": [],
+        "in_reply_to_id": Value::Null,
+        "in_reply_to_account_id": Value::Null,
+        "account": account(booster, base_domain),
+        "replies_count": 0,
+        "reblogs_count": 0,
+        "favourites_count": 0,
+        "favourited": false,
+        "reblogged": false,
+        "muted": false,
+        "bookmarked": false,
+        "pinned": false,
+        "reblog": target,
         "application": Value::Null,
         "mentions": [],
         "tags": [],
@@ -344,6 +499,7 @@ mod tests {
             created_at: String::new(),
             avatar: None,
             header: None,
+            ..Default::default()
         }
     }
 
@@ -368,6 +524,7 @@ mod tests {
             "brolly.test",
             &Context {
                 parent_owner: Some(bob),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -434,5 +591,128 @@ mod tests {
             "attachment": {"mediaType": "image/png", "url": "https://x/y"},
         });
         assert_eq!(media_attachments(&note).as_array().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod tier_1_tests {
+    use super::*;
+
+    fn author(user_id: Uuid) -> Author {
+        Author {
+            user_id,
+            username: "alice".into(),
+            ..Default::default()
+        }
+    }
+
+    fn a_note() -> Value {
+        let id = status_id::new_note_id(1, [1; 10]);
+        json!({
+            "id": format!("https://alice.brolly.test/~/notes/{id}"),
+            "content": "<p>hi #Rust</p>",
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+            "tag": [
+                {"type": "Hashtag", "name": "#rust", "href": "https://brolly.test/tags/rust"},
+                {"type": "Mention", "name": "@bob@brolly.test", "href": "https://bob.brolly.test/actor"},
+            ],
+        })
+    }
+
+    #[test]
+    fn counts_flags_mentions_and_tags_render_only_with_tier_1() {
+        let bob = Uuid::from_u128(2);
+        let context = Context {
+            tier_1: true,
+            counts: Counts {
+                replies: 1,
+                reblogs: 2,
+                favourites: 3,
+            },
+            flags: Flags {
+                favourited: true,
+                reblogged: false,
+                pinned: true,
+            },
+            mentions: vec![MentionRef {
+                user_id: bob,
+                username: "bob".into(),
+            }],
+            ..Default::default()
+        };
+        let on = try_status_with(
+            &a_note(),
+            &author(Uuid::from_u128(1)),
+            "brolly.test",
+            &context,
+        )
+        .unwrap();
+        assert_eq!(on["favourites_count"], 3);
+        assert_eq!(on["reblogs_count"], 2);
+        assert_eq!(on["replies_count"], 1);
+        assert_eq!(on["favourited"], true);
+        assert_eq!(on["pinned"], true);
+        assert_eq!(on["mentions"][0]["acct"], "bob");
+        assert_eq!(on["mentions"][0]["id"], encode_account_id(bob));
+        assert_eq!(
+            on["tags"],
+            json!([{"name": "rust", "url": "https://brolly.test/tags/rust"}])
+        );
+
+        let off = try_status_with(
+            &a_note(),
+            &author(Uuid::from_u128(1)),
+            "brolly.test",
+            &Context {
+                tier_1: false,
+                ..context
+            },
+        )
+        .unwrap();
+        assert_eq!(off["favourites_count"], 0);
+        assert_eq!(off["favourited"], false);
+        assert_eq!(off["mentions"], json!([]));
+        assert_eq!(off["tags"], json!([]));
+    }
+
+    #[test]
+    fn a_boost_wraps_the_target() {
+        let booster = author(Uuid::from_u128(3));
+        let ulid = status_id::new_note_id(2, [2; 10]);
+        let activity = json!({
+            "type": "Announce",
+            "id": format!("https://alice.brolly.test/~/activities/{ulid}"),
+            "published": "2026-12-17T10:00:00Z",
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+        });
+        let status = boost(&activity, &booster, json!({"id": "target"}), "brolly.test").unwrap();
+        assert_eq!(status["reblog"]["id"], "target");
+        assert_eq!(status["visibility"], "public");
+        assert_eq!(status["content"], "");
+        assert_eq!(
+            status_id::decode(status["id"].as_str().unwrap()).unwrap(),
+            (ulid, Uuid::from_u128(3))
+        );
+        // A UUIDv4 boost has no status id.
+        let old = json!({"id": "https://alice.brolly.test/~/activities/3f2504e0-4f89-11d3-9a0c-0305e82c3301"});
+        assert!(boost(&old, &booster, json!({}), "brolly.test").is_none());
+    }
+
+    #[test]
+    fn an_account_is_unchanged_off_and_complete_on() {
+        let mut a = author(Uuid::from_u128(1));
+        a.discoverable = true;
+        a.followers_count = 4;
+        let off = account(&a, "brolly.test");
+        assert_eq!(off["discoverable"], true);
+        assert_eq!(off["followers_count"], 0);
+        assert!(off.get("indexable").is_none());
+        a.tier_1 = true;
+        let on = account(&a, "brolly.test");
+        assert!(on["discoverable"].is_null(), "never chosen is null");
+        assert_eq!(on["followers_count"], 4);
+        assert_eq!(on["indexable"], false);
+        a.listed = true;
+        assert_eq!(account(&a, "brolly.test")["discoverable"], true);
     }
 }

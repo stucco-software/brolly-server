@@ -179,6 +179,7 @@ pub(crate) async fn author_for(state: &AppState, user: &User) -> translate::Auth
         avatar: media.depiction,
         // Stage 4d, P8: `as:image`, only with media on.
         header: state.media_sync.then_some(media.image).flatten(),
+        ..Default::default()
     }
 }
 
@@ -231,6 +232,7 @@ pub(crate) async fn render(
 ) -> Option<Value> {
     let context = translate::Context {
         parent_owner: parent_owner(state, note).await,
+        ..Default::default()
     };
     translate::try_status_with(note, author, &state.base_domain, &context)
 }
@@ -715,7 +717,10 @@ pub async fn home_timeline(
     let limit = page_limit(query.limit);
     let rows = {
         let read = pod.read_store();
-        let window = |before: Option<&str>| timeline::home(&read, &inbox, MAX_LIMIT * 4, before);
+        let boosts = state.mastodon_tier_1;
+        let window = |before: Option<&str>| {
+            timeline::home_with(&read, &inbox, MAX_LIMIT * 4, before, boosts)
+        };
         let upper = match query.max_id.as_deref() {
             Some(max_id) => match cursor_for(&window(None), max_id) {
                 Some(cursor) => Some(cursor),
@@ -746,15 +751,14 @@ pub async fn home_timeline(
                 }
                 newer
             }
-            None => timeline::home(&read, &inbox, limit, upper.as_deref()),
+            None => timeline::home_with(&read, &inbox, limit, upper.as_deref(), boosts),
         }
     };
 
+    let mut renderer = crate::social::Renderer::new(&state, Some(&user));
     let mut statuses = Vec::with_capacity(rows.len());
     for row in rows {
-        if let Some(author) = local_author(&state, &row.author_actor).await
-            && let Some(status) = render(&state, &row.note, &author).await
-        {
+        if let Some(status) = renderer.row(&row).await {
             statuses.push(status);
         }
     }
@@ -768,8 +772,13 @@ pub(crate) fn cursor_for(rows: &[timeline::Row], status: &str) -> Option<String>
     let (ulid, _) = status_id::decode(status)?;
     rows.iter()
         .find(|row| {
-            row.note["id"]
-                .as_str()
+            // A boost row (Tier 1) is named by its activity's ULID.
+            let id = if row.boost_of.is_some() {
+                &row.activity["id"]
+            } else {
+                &row.note["id"]
+            };
+            id.as_str()
                 .and_then(status_id::ulid_of)
                 .is_some_and(|row_ulid| row_ulid == ulid)
         })
@@ -780,11 +789,24 @@ pub(crate) fn cursor_for(rows: &[timeline::Row], status: &str) -> Option<String>
 pub async fn public_timeline(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     Query(query): Query<TimelineQuery>,
 ) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
+    // With Tier 1 a signed-in viewer sees their own flags (spec T1) and,
+    // later, their blocks applied (T11). Off, the credential is not read,
+    // as before: a bad token on this public route was never an error.
+    let viewer = if state.mastodon_tier_1 {
+        match optional_viewer(&state, &headers, &method, &uri).await {
+            Ok(viewer) => viewer.map(|(user, _, _)| user),
+            Err(refused) => return refused,
+        }
+    } else {
+        None
+    };
 
     let iris = match brolly_store::index::public_note_iris(
         state.stores.instance(),
@@ -806,11 +828,10 @@ pub async fn public_timeline(
     let mut index = notes.into_iter();
     let rows = timeline::public(&iris, |_| index.next().flatten());
 
+    let mut renderer = crate::social::Renderer::new(&state, viewer.as_ref());
     let mut statuses = Vec::with_capacity(rows.len());
     for row in rows {
-        if let Some(author) = local_author(&state, &row.author_actor).await
-            && let Some(status) = render(&state, &row.note, &author).await
-        {
+        if let Some(status) = renderer.row(&row).await {
             statuses.push(status);
         }
     }
@@ -912,15 +933,42 @@ pub async fn status(
     let Ok(pod) = state.stores.pod(user.id) else {
         return not_found();
     };
-    let Some(note) = brolly_store::collection::read_record(&pod.read_store(), &iri) else {
+    let mut renderer = crate::social::Renderer::new(&state, viewer.as_ref());
+    let record = brolly_store::collection::read_record(&pod.read_store(), &iri);
+    let Some(note) = record else {
+        // With Tier 1 a boost has a status id too (spec T2): the same ULID
+        // under `/~/activities/`.
+        if state.mastodon_tier_1 {
+            let activity_iri = format!(
+                "https://{}.{}/~/activities/{note_id}",
+                user.username, state.base_domain
+            );
+            let activity = brolly_store::collection::read_record(&pod.read_store(), &activity_iri);
+            if let Some(activity) = activity
+                && activity["type"] == "Announce"
+                && crate::social::can_read(
+                    &state,
+                    &user,
+                    &pod,
+                    viewer.as_ref(),
+                    &activity_iri,
+                    &activity,
+                )
+            {
+                let booster = renderer.author_of_user(&user).await;
+                if let Some(status) = renderer.boost(&activity, &booster).await {
+                    return Json(status).into_response();
+                }
+            }
+        }
         return not_found();
     };
     if !crate::social::can_read(&state, &user, &pod, viewer.as_ref(), &iri, &note) {
         return not_found();
     }
 
-    let author = author_for(&state, &user).await;
-    match render(&state, &note, &author).await {
+    let author = renderer.author_of_user(&user).await;
+    match renderer.status(&note, &author).await {
         Some(status) => Json(status).into_response(),
         None => not_found(),
     }

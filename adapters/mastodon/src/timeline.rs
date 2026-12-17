@@ -34,6 +34,11 @@ pub struct Row {
     pub author_actor: String,
     /// Opaque pagination cursor — receipt time, matching `collection::timeline`.
     pub cursor: String,
+    /// For a boost row (Mastodon Tier 1, spec T3), the boosted note's IRI;
+    /// `note` is then null and the server resolves the target.
+    pub boost_of: Option<String>,
+    /// The activity the row came from, as stored (null for a public row).
+    pub activity: Value,
 }
 
 /// Pull the renderable object out of an activity.
@@ -51,15 +56,44 @@ fn embedded_object(activity: &Value) -> Option<Value> {
 /// `before` is an exclusive cursor — pass the last row of a page to get the
 /// next one without repeating the boundary.
 pub fn home(store: &impl PodRead, inbox: &str, limit: usize, before: Option<&str>) -> Vec<Row> {
+    home_with(store, inbox, limit, before, false)
+}
+
+/// [`home`], keeping boosts when `boosts` (Mastodon Tier 1, spec T3): an
+/// `Announce` whose object is a string becomes a row with `boost_of` set.
+/// Without it, an `Announce` is dropped as before, having nothing embedded
+/// to render.
+pub fn home_with(
+    store: &impl PodRead,
+    inbox: &str,
+    limit: usize,
+    before: Option<&str>,
+    boosts: bool,
+) -> Vec<Row> {
     collection::timeline(store, inbox, &RENDERABLE, limit, before)
         .into_iter()
         .filter_map(|entry| {
             let activity = collection::read_record(store, &entry.activity)?;
+            let author_actor = activity["actor"].as_str()?.to_string();
+            if boosts
+                && activity["type"] == "Announce"
+                && let Some(target) = activity["object"].as_str()
+            {
+                return Some(Row {
+                    author_actor,
+                    note: Value::Null,
+                    cursor: entry.received_at,
+                    boost_of: Some(target.to_string()),
+                    activity,
+                });
+            }
             let note = embedded_object(&activity)?;
             Some(Row {
-                author_actor: activity["actor"].as_str()?.to_string(),
+                author_actor,
                 note,
                 cursor: entry.received_at,
+                boost_of: None,
+                activity,
             })
         })
         .collect()
@@ -91,6 +125,8 @@ where
                     .to_string(),
                 cursor: note["published"].as_str().unwrap_or_default().to_string(),
                 note,
+                boost_of: None,
+                activity: Value::Null,
             })
         })
         .collect()

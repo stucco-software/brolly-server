@@ -204,3 +204,244 @@ pub fn write_mastodon_settings(
 pub fn root_of(state: &AppState, user: &User) -> String {
     brolly_identity::routing::storage_root(&user.username, &state.base_domain)
 }
+
+// --- rendering with Tier 1 (spec T1, T2, T6) ------------------------------------
+
+use brolly_identity::{db, extract};
+use std::collections::{HashMap, HashSet};
+
+/// A status's counts (spec T1), read back by query: favourites and boosts
+/// from the owner's inbox, where every `Like` and `Announce` of it lands,
+/// and public replies from the replies graph.
+pub fn counts_for(state: &AppState, owner: &User, iri: &str) -> translate::Counts {
+    let replies = brolly_store::index::reply_count(state.stores.instance(), iri) as u64;
+    let Ok(pod) = state.stores.pod(owner.id) else {
+        return translate::Counts {
+            replies,
+            ..Default::default()
+        };
+    };
+    let inbox = webid::inbox(&owner.username, &state.base_domain);
+    let read = pod.read_store();
+    let count = |kind: &str| brolly_store::collection::by_object(&read, &inbox, &[kind], iri).len();
+    translate::Counts {
+        replies,
+        reblogs: count("Announce") as u64,
+        favourites: count("Like") as u64,
+    }
+}
+
+/// The viewer's own `Like` or `Announce` of `iri`, newest first, from their
+/// outbox.
+pub fn own_of(state: &AppState, viewer: &User, kind: &str, iri: &str) -> Vec<String> {
+    let Ok(pod) = state.stores.pod(viewer.id) else {
+        return Vec::new();
+    };
+    let outbox = webid::outbox(&viewer.username, &state.base_domain);
+    brolly_store::collection::by_object(&pod.read_store(), &outbox, &[kind], iri)
+        .into_iter()
+        .map(|entry| entry.activity)
+        .collect()
+}
+
+/// The owner of a note or activity IRI under our base domain: an active
+/// member, or `None`.
+pub async fn owner_of_iri(state: &AppState, iri: &str) -> Option<User> {
+    let host = iri.strip_prefix("https://")?.split('/').next()?;
+    let username = extract::subdomain_user(host, &state.base_domain)?;
+    db::find_by_username(&state.pool, &username)
+        .await
+        .ok()
+        .flatten()
+        .filter(User::is_active)
+}
+
+/// Renders statuses for one request, with what Tier 1 adds (spec T1, T2,
+/// T6), resolving each distinct member once: a timeline page reads each
+/// author's profile once, not once per row.
+///
+/// With the switch off, [`Renderer::status`] is
+/// [`crate::mastodon_api::render`] exactly.
+pub struct Renderer<'a> {
+    state: &'a AppState,
+    viewer: Option<User>,
+    users: HashMap<String, Option<User>>,
+    authors: HashMap<String, Option<translate::Author>>,
+    pins: Option<HashSet<String>>,
+}
+
+impl<'a> Renderer<'a> {
+    pub fn new(state: &'a AppState, viewer: Option<&User>) -> Self {
+        Self {
+            state,
+            viewer: viewer.cloned(),
+            users: HashMap::new(),
+            authors: HashMap::new(),
+            pins: None,
+        }
+    }
+
+    pub fn viewer(&self) -> Option<&User> {
+        self.viewer.as_ref()
+    }
+
+    /// An active member by username, once per request.
+    pub async fn user(&mut self, username: &str) -> Option<User> {
+        if let Some(hit) = self.users.get(username) {
+            return hit.clone();
+        }
+        let user = db::find_by_username(&self.state.pool, username)
+            .await
+            .ok()
+            .flatten()
+            .filter(User::is_active);
+        self.users.insert(username.to_string(), user.clone());
+        user
+    }
+
+    /// The active member who owns `iri`, by its host.
+    pub async fn owner_of(&mut self, iri: &str) -> Option<User> {
+        let host = iri.strip_prefix("https://")?.split('/').next()?;
+        let username = extract::subdomain_user(host, &self.state.base_domain)?;
+        self.user(&username).await
+    }
+
+    /// The local, active author behind an actor IRI, once per request.
+    pub async fn author(&mut self, actor: &str) -> Option<translate::Author> {
+        if let Some(hit) = self.authors.get(actor) {
+            return hit.clone();
+        }
+        let author = match crate::mastodon_api::local_username(self.state, actor) {
+            Some(username) => match self.user(&username).await {
+                Some(user) => Some(crate::mastodon_api::author_for(self.state, &user).await),
+                None => None,
+            },
+            None => None,
+        };
+        self.authors.insert(actor.to_string(), author.clone());
+        author
+    }
+
+    /// The author of a member's own note.
+    pub async fn author_of_user(&mut self, user: &User) -> translate::Author {
+        let actor = webid::actor(&user.username, &self.state.base_domain);
+        if let Some(Some(hit)) = self.authors.get(&actor) {
+            return hit.clone();
+        }
+        let author = crate::mastodon_api::author_for(self.state, user).await;
+        self.authors.insert(actor, Some(author.clone()));
+        author
+    }
+
+    fn pinned(&mut self, iri: &str) -> bool {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return false;
+        };
+        if self.pins.is_none() {
+            let root = root_of(self.state, viewer);
+            let pins = match self.state.stores.pod(viewer.id) {
+                Ok(pod) => mastodon_settings(&pod.read_store(), &root)
+                    .pins
+                    .into_iter()
+                    .map(|pin| pin.status)
+                    .collect(),
+                Err(_) => HashSet::new(),
+            };
+            self.pins = Some(pins);
+        }
+        self.pins.as_ref().is_some_and(|pins| pins.contains(iri))
+    }
+
+    fn flags_for(&mut self, iri: &str, owner: Option<&User>) -> translate::Flags {
+        let Some(viewer) = self.viewer.clone() else {
+            return translate::Flags::default();
+        };
+        let pinned = owner.is_some_and(|o| o.id == viewer.id) && self.pinned(iri);
+        translate::Flags {
+            favourited: !own_of(self.state, &viewer, "Like", iri).is_empty(),
+            reblogged: !own_of(self.state, &viewer, "Announce", iri).is_empty(),
+            pinned,
+        }
+    }
+
+    /// The local members a note's `Mention` tags name.
+    async fn mentions(&mut self, note: &Value) -> Vec<translate::MentionRef> {
+        let hrefs: Vec<String> = note["tag"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|tag| tag["type"] == "Mention")
+            .filter_map(|tag| tag["href"].as_str().map(str::to_string))
+            .collect();
+        let mut mentions = Vec::new();
+        for href in hrefs {
+            if let Some(username) = crate::mastodon_api::local_username(self.state, &href)
+                && let Some(user) = self.user(&username).await
+                && !mentions
+                    .iter()
+                    .any(|m: &translate::MentionRef| m.user_id == user.id)
+            {
+                mentions.push(translate::MentionRef {
+                    user_id: user.id,
+                    username: user.username,
+                });
+            }
+        }
+        mentions
+    }
+
+    /// A note as a Status, as the viewer sees it.
+    pub async fn status(&mut self, note: &Value, author: &translate::Author) -> Option<Value> {
+        if !self.state.mastodon_tier_1 {
+            return crate::mastodon_api::render(self.state, note, author).await;
+        }
+        let iri = note["id"].as_str()?.to_string();
+        let parent_owner = match note["inReplyTo"].as_str() {
+            Some(parent) => self.owner_of(&parent.to_string()).await.map(|u| u.id),
+            None => None,
+        };
+        let owner = self.owner_of(&iri).await;
+        let counts = owner
+            .as_ref()
+            .map(|o| counts_for(self.state, o, &iri))
+            .unwrap_or_default();
+        let flags = self.flags_for(&iri, owner.as_ref());
+        let mentions = self.mentions(note).await;
+        let context = translate::Context {
+            parent_owner,
+            tier_1: true,
+            counts,
+            flags,
+            mentions,
+        };
+        translate::try_status_with(note, author, &self.state.base_domain, &context)
+    }
+
+    /// A local note by IRI, if it exists and the viewer may read it.
+    pub async fn readable(&mut self, iri: &str) -> Option<(User, Value)> {
+        let owner = self.owner_of(iri).await?;
+        let pod = self.state.stores.pod(owner.id).ok()?;
+        let note = brolly_store::collection::read_record(&pod.read_store(), iri)?;
+        can_read(self.state, &owner, &pod, self.viewer.as_ref(), iri, &note)
+            .then_some((owner, note))
+    }
+
+    /// A boost as a Status (spec T2): its target must exist and be readable
+    /// by the viewer, or the boost is skipped.
+    pub async fn boost(&mut self, activity: &Value, booster: &translate::Author) -> Option<Value> {
+        let target = activity["object"].as_str()?.to_string();
+        let (owner, note) = self.readable(&target).await?;
+        let author = self.author_of_user(&owner).await;
+        let status = self.status(&note, &author).await?;
+        translate::boost(activity, booster, status, &self.state.base_domain)
+    }
+
+    /// One timeline row as a Status: a note or, with Tier 1, a boost.
+    pub async fn row(&mut self, row: &brolly_mastodon::timeline::Row) -> Option<Value> {
+        let author = self.author(&row.author_actor).await?;
+        if row.boost_of.is_some() {
+            return self.boost(&row.activity, &author).await;
+        }
+        self.status(&row.note, &author).await
+    }
+}
