@@ -22,6 +22,7 @@ pub mod manager;
 pub mod media;
 pub mod reserved;
 pub mod resources;
+pub mod type_index;
 pub mod write;
 
 pub use blobs::BlobStore;

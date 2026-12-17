@@ -117,6 +117,35 @@ pub const BROLLY_UPLOADED_AT: &str = "https://brolly.id/ns#uploadedAt";
 pub const BROLLY_VIA_ATPROTO: &str = "https://brolly.id/ns#ATProto";
 pub const BROLLY_VIA_MASTODON: &str = "https://brolly.id/ns#Mastodon";
 
+// --- Mastodon Tier 1's member documents (spec 2026-12-17, T11, T13) --------
+
+pub const DCTERMS_CREATED: &str = "http://purl.org/dc/terms/created";
+/// The class `/~/settings/moderation.ttl` is registered under.
+pub const BROLLY_MODERATION_SETTINGS: &str = "https://brolly.id/ns#ModerationSettings";
+/// The class `/~/settings/mastodon.ttl` is registered under.
+pub const BROLLY_MASTODON_SETTINGS: &str = "https://brolly.id/ns#MastodonSettings";
+pub const BROLLY_BLOCK: &str = "https://brolly.id/ns#Block";
+pub const BROLLY_MUTE: &str = "https://brolly.id/ns#Mute";
+pub const BROLLY_DOMAIN_BLOCK: &str = "https://brolly.id/ns#DomainBlock";
+pub const BROLLY_PIN: &str = "https://brolly.id/ns#Pin";
+pub const BROLLY_AGENT: &str = "https://brolly.id/ns#agent";
+pub const BROLLY_DOMAIN: &str = "https://brolly.id/ns#domain";
+pub const BROLLY_EXPIRES_AT: &str = "https://brolly.id/ns#expiresAt";
+pub const BROLLY_HIDE_NOTIFICATIONS: &str = "https://brolly.id/ns#hideNotifications";
+pub const BROLLY_STATUS: &str = "https://brolly.id/ns#status";
+pub const BROLLY_TIMELINE: &str = "https://brolly.id/ns#timeline";
+pub const BROLLY_LAST_READ_ID: &str = "https://brolly.id/ns#lastReadId";
+pub const BROLLY_READ_THROUGH: &str = "https://brolly.id/ns#readThrough";
+pub const BROLLY_HIDDEN_THROUGH: &str = "https://brolly.id/ns#hiddenThrough";
+pub const BROLLY_CLEARED_BEFORE: &str = "https://brolly.id/ns#clearedBefore";
+pub const BROLLY_DISMISSED: &str = "https://brolly.id/ns#dismissed";
+pub const BROLLY_DEFAULT_VISIBILITY: &str = "https://brolly.id/ns#defaultVisibility";
+pub const BROLLY_DEFAULT_SENSITIVE: &str = "https://brolly.id/ns#defaultSensitive";
+pub const BROLLY_DEFAULT_LANGUAGE: &str = "https://brolly.id/ns#defaultLanguage";
+/// The directory opt-in (spec T10, D10), on the WebID in the profile
+/// document: written only by an explicit choice.
+pub const BROLLY_LISTED_IN_DIRECTORY: &str = "https://brolly.id/ns#listedInDirectory";
+
 // --- contained resource metadata (stage 5b, H13) ---------------------------
 
 /// POSIX file metadata, which Solid Protocol §4.2.1 uses to describe a

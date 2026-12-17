@@ -138,6 +138,7 @@ fn seed_index(store: &InstanceStore) {
                 published: when.to_string(),
                 audience: node("https://www.w3.org/ns/activitystreams#Public"),
                 in_reply_to: None,
+                tags: Vec::new(),
             },
         )
         .unwrap();
@@ -259,6 +260,7 @@ fn the_index_can_count_its_notes_without_opening_a_pod() {
                 in_reply_to: (n == 2).then(|| {
                     oxigraph::model::NamedNode::new_unchecked("https://alice.brolly.test/~/notes/1")
                 }),
+                tags: Vec::new(),
             },
         )
         .unwrap();
@@ -280,6 +282,7 @@ fn a_pointer_keeps_what_it_was_first_recorded_with() {
         published: published.to_string(),
         audience: node("https://www.w3.org/ns/activitystreams#Public"),
         in_reply_to: None,
+        tags: Vec::new(),
     };
 
     assert!(!index::is_indexed(mgr.instance(), &node(note)).unwrap());
@@ -339,6 +342,7 @@ fn concurrent_first_records_of_one_note_write_one_pointer() {
                         published: format!("2026-09-18T12:00:0{i}Z"),
                         audience: node("https://www.w3.org/ns/activitystreams#Public"),
                         in_reply_to: None,
+                        tags: Vec::new(),
                     },
                 )
             })
@@ -395,4 +399,157 @@ fn forget_unlisted_removes_old_unlisted_rows_once() {
     )
     .unwrap();
     assert_eq!(page.len(), 1);
+}
+
+// --- the replies graph and tag keys (Mastodon Tier 1, T5, T6) -------------------
+
+const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
+
+#[test]
+fn replies_graph_is_not_the_public_timeline() {
+    let (mgr, _dir) = manager();
+    let index = mgr.instance();
+    index::record_reply(
+        index,
+        "https://bob.brolly.test/~/notes/2",
+        "https://alice.brolly.test/~/notes/1",
+        &["https://bob.brolly.test/followers".to_string()],
+    )
+    .unwrap();
+    assert!(
+        index::public_note_iris(index, 10, None).unwrap().is_empty(),
+        "a reply pointer listed on the public timeline"
+    );
+    assert_eq!(index::count_notes(index).unwrap(), 0);
+    assert_eq!(
+        index::replies_of(index, "https://alice.brolly.test/~/notes/1"),
+        ["https://bob.brolly.test/~/notes/2"]
+    );
+    // Only allowlisted predicates in the replies graph too.
+    for quad in index
+        .quads_for_pattern(
+            None,
+            None,
+            None,
+            Some(GraphNameRef::NamedNode(node(index::REPLIES).as_ref())),
+        )
+        .filter_map(Result::ok)
+    {
+        assert!(
+            index::REPLY_PREDICATES.contains(&quad.predicate.as_str()),
+            "{}",
+            quad.predicate
+        );
+    }
+}
+
+#[test]
+fn forget_reply_removes_it() {
+    let (mgr, _dir) = manager();
+    let index = mgr.instance();
+    let parent = "https://alice.brolly.test/~/notes/1";
+    let reply = "https://bob.brolly.test/~/notes/2";
+    index::record_reply(index, reply, parent, &[PUBLIC.to_string()]).unwrap();
+    index::forget_reply(index, reply).unwrap();
+    assert!(index::replies_of(index, parent).is_empty());
+    assert_eq!(index::reply_count(index, parent), 0);
+}
+
+#[test]
+fn reply_count_ignores_private_replies() {
+    let (mgr, _dir) = manager();
+    let index = mgr.instance();
+    let parent = "https://alice.brolly.test/~/notes/1";
+    for (n, audience) in [
+        (2, vec![PUBLIC.to_string()]),
+        (
+            3,
+            vec![
+                "https://bob.brolly.test/followers".to_string(),
+                "as:Public".to_string(),
+            ],
+        ),
+        (4, vec!["https://bob.brolly.test/followers".to_string()]),
+        (5, vec!["https://alice.brolly.test/actor".to_string()]),
+    ] {
+        index::record_reply(
+            index,
+            &format!("https://bob.brolly.test/~/notes/{n}"),
+            parent,
+            &audience,
+        )
+        .unwrap();
+    }
+    assert_eq!(index::replies_of(index, parent).len(), 4);
+    assert_eq!(
+        index::reply_count(index, parent),
+        2,
+        "public and unlisted only"
+    );
+}
+
+#[test]
+fn the_backfill_marker_sets_and_clears() {
+    let (mgr, _dir) = manager();
+    let index = mgr.instance();
+    assert_eq!(index::backfill_marker(index), None);
+    index::set_backfill_marker(index, "2026-12-17T00:00:00Z").unwrap();
+    assert_eq!(
+        index::backfill_marker(index).as_deref(),
+        Some("2026-12-17T00:00:00Z")
+    );
+    index::clear_backfill_marker(index).unwrap();
+    assert_eq!(index::backfill_marker(index), None);
+}
+
+fn tagged(index: &InstanceStore, n: u32, published: &str, tags: &[&str]) {
+    index::record_note(
+        index,
+        &NotePointer {
+            note: node(&format!("https://alice.brolly.test/~/notes/{n}")),
+            author: node("https://alice.brolly.test/actor"),
+            published: published.to_string(),
+            audience: node(PUBLIC),
+            in_reply_to: None,
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn tags_by_prefix_are_distinct() {
+    let (mgr, _dir) = manager();
+    let index = mgr.instance();
+    tagged(index, 1, "2026-01-01T00:00:00Z", &["rust", "rustlang"]);
+    tagged(index, 2, "2026-01-02T00:00:00Z", &["rust"]);
+    tagged(index, 3, "2026-01-03T00:00:00Z", &["solid"]);
+    assert_eq!(
+        index::tags_with_prefix(index, "rus", 10),
+        ["rust", "rustlang"]
+    );
+    assert_eq!(index::tags_with_prefix(index, "rus", 1), ["rust"]);
+    assert!(index::tags_with_prefix(index, "x", 10).is_empty());
+}
+
+#[test]
+fn tagged_public_notes_newest_first() {
+    let (mgr, _dir) = manager();
+    let index = mgr.instance();
+    tagged(index, 1, "2026-01-01T00:00:00Z", &["rust"]);
+    tagged(index, 2, "2026-01-02T00:00:00Z", &["solid"]);
+    tagged(index, 3, "2026-01-03T00:00:00Z", &["rust"]);
+    let notes: Vec<String> = index::public_note_iris_tagged(index, "rust", 10, None)
+        .into_iter()
+        .map(|(iri, _)| iri)
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "https://alice.brolly.test/~/notes/3",
+            "https://alice.brolly.test/~/notes/1"
+        ]
+    );
+    let older = index::public_note_iris_tagged(index, "rust", 10, Some("2026-01-03T00:00:00Z"));
+    assert_eq!(older.len(), 1);
 }

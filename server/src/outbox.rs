@@ -428,7 +428,13 @@ pub async fn deliver(
 
     // The instance is a recipient like any other (D4), and its processor writes
     // the pointer row. This is the only way anything reaches the public index.
-    match processor::process_instance(state.stores.instance(), activity) {
+    // With Mastodon Tier 1 on, the reply pointers and tag keys too (spec
+    // T5, T6).
+    let social = processor::Social {
+        replies: state.mastodon_tier_1,
+        tags: state.mastodon_tier_1,
+    };
+    match processor::process_instance_with(state.stores.instance(), activity, social) {
         Ok(()) => {}
         Err(e @ ProcessError::ForeignObject) => tracing::warn!(error = %e, "indexing refused"),
         Err(e) => tracing::error!(error = %e, "indexing failed"),

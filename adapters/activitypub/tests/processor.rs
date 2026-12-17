@@ -881,3 +881,192 @@ fn a_reader_inside_a_write_sees_that_writes_own_changes() {
         "the outbox still lists it"
     );
 }
+
+// --- Mastodon Tier 1's pointers (T5, T6) ---------------------------------------
+
+fn reply_to_alice(audience: &[&str]) -> Value {
+    json!({
+        "type": "Create",
+        "id": ACTIVITY,
+        "actor": BOB_ACTOR,
+        "published": "2026-08-26T12:00:00Z",
+        "to": audience,
+        "object": {
+            "type": "Note",
+            "id": NOTE,
+            "attributedTo": BOB_ACTOR,
+            "content": "re",
+            "inReplyTo": "https://alice.brolly.test/~/notes/0",
+            "to": audience,
+            "published": "2026-08-26T12:00:00Z",
+            "tag": [{"type": "Hashtag", "name": "#Rust", "href": "https://brolly.test/tags/rust"}],
+        },
+    })
+}
+
+#[test]
+fn a_followers_only_reply_gets_a_reply_pointer_and_no_public_row() {
+    let (_dir, stores) = stores();
+    let index_store = stores.instance();
+    let social = processor::Social {
+        replies: true,
+        tags: true,
+    };
+    processor::process_instance_with(
+        index_store,
+        &reply_to_alice(&["https://bob.brolly.test/followers"]),
+        social,
+    )
+    .unwrap();
+    assert_eq!(index::count_notes(index_store).unwrap(), 0);
+    assert_eq!(
+        index::replies_of(index_store, "https://alice.brolly.test/~/notes/0"),
+        [NOTE]
+    );
+    assert_eq!(
+        index::reply_count(index_store, "https://alice.brolly.test/~/notes/0"),
+        0
+    );
+
+    // A public reply is listed, with its tag key, and counted.
+    let (_dir2, fresh) = self::stores();
+    let index_store = fresh.instance();
+    processor::process_instance_with(index_store, &reply_to_alice(&[PUBLIC]), social).unwrap();
+    assert_eq!(index::count_notes(index_store).unwrap(), 1);
+    assert_eq!(index::tags_with_prefix(index_store, "ru", 5), ["rust"]);
+    assert_eq!(
+        index::reply_count(index_store, "https://alice.brolly.test/~/notes/0"),
+        1
+    );
+
+    // And a Delete forgets the pointer.
+    processor::process_instance_with(
+        index_store,
+        &json!({"type": "Delete", "id": format!("{NOTE}/delete"), "actor": BOB_ACTOR, "object": NOTE}),
+        social,
+    )
+    .unwrap();
+    assert!(index::replies_of(index_store, "https://alice.brolly.test/~/notes/0").is_empty());
+}
+
+#[test]
+fn social_off_records_nothing_new() {
+    let (_dir, stores) = stores();
+    let index_store = stores.instance();
+    processor::process_instance(index_store, &reply_to_alice(&[PUBLIC])).unwrap();
+    assert!(index::replies_of(index_store, "https://alice.brolly.test/~/notes/0").is_empty());
+    assert!(index::tags_with_prefix(index_store, "", 5).is_empty());
+    assert_eq!(index::count_notes(index_store).unwrap(), 1);
+}
+
+// --- reads by object (T1) --------------------------------------------------------
+
+fn like(n: u32, actor_host: &str, object: &str) -> Value {
+    json!({
+        "type": "Like",
+        "id": format!("https://{actor_host}/~/activities/like-{n}"),
+        "actor": format!("https://{actor_host}/actor"),
+        "object": object,
+    })
+}
+
+#[test]
+fn by_object_finds_likes_of_one_note() {
+    let (_dir, stores) = stores();
+    let pod = stores.pod(uuid::Uuid::new_v4()).unwrap();
+    let mine = "https://alice.brolly.test/~/notes/1";
+    let other = "https://alice.brolly.test/~/notes/2";
+    deliver(
+        &pod,
+        ALICE_INBOX,
+        &like(1, "bob.brolly.test", mine),
+        "2026-01-01T00:00:01Z",
+    )
+    .unwrap();
+    deliver(
+        &pod,
+        ALICE_INBOX,
+        &like(2, "carol.brolly.test", mine),
+        "2026-01-01T00:00:02Z",
+    )
+    .unwrap();
+    deliver(
+        &pod,
+        ALICE_INBOX,
+        &like(3, "bob.brolly.test", other),
+        "2026-01-01T00:00:03Z",
+    )
+    .unwrap();
+    let read = pod.read_store();
+    let found = brolly_store::collection::by_object(&read, ALICE_INBOX, &["Like"], mine);
+    let ids: Vec<&str> = found.iter().map(|e| e.activity.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "https://carol.brolly.test/~/activities/like-2",
+            "https://bob.brolly.test/~/activities/like-1"
+        ],
+        "newest first"
+    );
+    // Only members of the collection asked about.
+    assert!(brolly_store::collection::by_object(&read, BOB_INBOX, &["Like"], mine).is_empty());
+}
+
+#[test]
+fn by_object_ignores_other_types() {
+    let (_dir, stores) = stores();
+    let pod = stores.pod(uuid::Uuid::new_v4()).unwrap();
+    let mine = "https://alice.brolly.test/~/notes/1";
+    let mut announce = like(1, "bob.brolly.test", mine);
+    announce["type"] = json!("Announce");
+    deliver(&pod, ALICE_INBOX, &announce, "2026-01-01T00:00:01Z").unwrap();
+    let read = pod.read_store();
+    assert!(brolly_store::collection::by_object(&read, ALICE_INBOX, &["Like"], mine).is_empty());
+    assert_eq!(
+        brolly_store::collection::by_object(&read, ALICE_INBOX, &["Announce"], mine).len(),
+        1
+    );
+}
+
+#[test]
+fn by_object_matches_a_literal_object() {
+    // The faithful layer stores a JSON string as a simple literal: an
+    // embedded object's id is not a match.
+    let (_dir, stores) = stores();
+    let pod = stores.pod(uuid::Uuid::new_v4()).unwrap();
+    deliver(
+        &pod,
+        ALICE_INBOX,
+        &create(PUBLIC, "hi"),
+        "2026-01-01T00:00:01Z",
+    )
+    .unwrap();
+    let read = pod.read_store();
+    assert!(brolly_store::collection::by_object(&read, ALICE_INBOX, &["Create"], NOTE).is_empty());
+}
+
+#[test]
+fn count_in_counts_and_dates_what_a_profile_shows() {
+    let (_dir, stores) = stores();
+    let pod = stores.pod(uuid::Uuid::new_v4()).unwrap();
+    let mut public = create(PUBLIC, "one");
+    public["id"] = json!("https://bob.brolly.test/~/activities/1");
+    let mut direct = create("https://alice.brolly.test/actor", "two");
+    direct["id"] = json!("https://bob.brolly.test/~/activities/2");
+    direct["object"]["id"] = json!("https://bob.brolly.test/~/notes/2");
+    let mut followers = create("https://bob.brolly.test/followers", "three");
+    followers["id"] = json!("https://bob.brolly.test/~/activities/3");
+    followers["object"]["id"] = json!("https://bob.brolly.test/~/notes/3");
+    deliver(&pod, BOB_OUTBOX, &public, "2026-01-01T00:00:01Z").unwrap();
+    deliver(&pod, BOB_OUTBOX, &direct, "2026-01-01T00:00:03Z").unwrap();
+    deliver(&pod, BOB_OUTBOX, &followers, "2026-01-01T00:00:02Z").unwrap();
+    let read = pod.read_store();
+    assert_eq!(
+        brolly_store::collection::count_in(&read, BOB_OUTBOX, &["Create"], true),
+        (2, Some("2026-01-01T00:00:02Z".to_string()))
+    );
+    assert_eq!(
+        brolly_store::collection::count_in(&read, BOB_OUTBOX, &["Create"], false).0,
+        3
+    );
+}

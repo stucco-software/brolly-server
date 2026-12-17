@@ -79,6 +79,20 @@ pub const P_IN_REPLY_TO: &str = "https://brolly.id/ns#inReplyTo";
 /// index, on the graph's own IRI, never about a note.
 pub const P_UNLISTED_SWEPT_AT: &str = "https://brolly.id/ns#unlistedSweptAt";
 
+/// A hashtag's normalised name on a public note's pointer (spec T6): a
+/// filter key, never content.
+pub const P_TAG: &str = "https://brolly.id/ns#tag";
+
+/// Graph holding the reply pointers (spec T5): every local reply, whatever
+/// its audience, as `<reply> brolly:inReplyTo <parent>` plus one
+/// `brolly:audience` per `to`/`cc` entry. Pointers only; the public timeline
+/// never reads this graph, and every read of it goes through the access
+/// check.
+pub const REPLIES: &str = "https://brolly.id/index/replies";
+/// When the reply pointers were built from every member's outbox (spec
+/// T5's cutover backfill): a fact about the graph, on its own IRI.
+pub const P_BUILT_AT: &str = "https://brolly.id/ns#builtAt";
+
 /// Every predicate the index is permitted to use.
 ///
 /// `tests/storage_invariants.rs` asserts the stored graph uses nothing else,
@@ -91,7 +105,11 @@ pub const ALLOWED_PREDICATES: &[&str] = &[
     P_AUDIENCE,
     P_IN_REPLY_TO,
     P_UNLISTED_SWEPT_AT,
+    P_TAG,
 ];
+
+/// Every predicate the replies graph is permitted to use.
+pub const REPLY_PREDICATES: &[&str] = &[P_IN_REPLY_TO, P_AUDIENCE, P_BUILT_AT];
 
 /// One timeline row. Note the absence of any content field — that is the point.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +122,8 @@ pub struct NotePointer {
     pub published: String,
     pub audience: NamedNode,
     pub in_reply_to: Option<NamedNode>,
+    /// Hashtag names, NFKC-lowercased (spec T6). Empty with Tier 1 off.
+    pub tags: Vec<String>,
 }
 
 fn iri(s: &str) -> NamedNode {
@@ -159,9 +179,17 @@ pub fn record_note(store: &InstanceStore, pointer: &NotePointer) -> Result<(), S
     ];
     if let Some(parent) = &pointer.in_reply_to {
         quads.push(Quad::new(
-            subject,
+            subject.clone(),
             iri(P_IN_REPLY_TO),
             Term::NamedNode(parent.clone()),
+            graph(),
+        ));
+    }
+    for tag in &pointer.tags {
+        quads.push(Quad::new(
+            subject.clone(),
+            iri(P_TAG),
+            Term::Literal(Literal::new_simple_literal(tag)),
             graph(),
         ));
     }
@@ -438,7 +466,253 @@ pub fn public_timeline(
                 Some(Term::NamedNode(p)) => Some(p.clone()),
                 _ => None,
             },
+            tags: Vec::new(),
         });
     }
     Ok(out)
+}
+
+fn store_error(e: WriteError) -> StoreError {
+    match e {
+        WriteError::Store(e) => e,
+        WriteError::Encode(e) => StoreError::Backend(e.to_string()),
+    }
+}
+
+fn replies_graph() -> GraphName {
+    GraphName::NamedNode(iri(REPLIES))
+}
+
+/// The public collection's one stored spelling, or `None` for an entry
+/// that names nothing a pointer can hold (a relative string).
+fn audience_node(entry: &str) -> Option<NamedNode> {
+    const PUBLIC_SPELLINGS: [&str; 4] = [
+        PUBLIC_AUDIENCE,
+        "http://www.w3.org/ns/activitystreams#Public",
+        "as:Public",
+        "Public",
+    ];
+    if PUBLIC_SPELLINGS.contains(&entry) {
+        return Some(iri(PUBLIC_AUDIENCE));
+    }
+    NamedNode::new(entry).ok()
+}
+
+/// Record that `reply` answers `parent` (spec T5), with each `to`/`cc`
+/// entry as an audience so counts can tell public from private.
+/// Idempotent: a pointer recorded twice is the same triples.
+pub fn record_reply(
+    store: &InstanceStore,
+    reply: &str,
+    parent: &str,
+    audience: &[String],
+) -> Result<(), StoreError> {
+    let (Ok(reply), Ok(parent)) = (NamedNode::new(reply), NamedNode::new(parent)) else {
+        return Ok(());
+    };
+    let subject = NamedOrBlankNode::NamedNode(reply);
+    let mut quads = vec![Quad::new(
+        subject.clone(),
+        iri(P_IN_REPLY_TO),
+        Term::NamedNode(parent),
+        replies_graph(),
+    )];
+    for entry in audience.iter().filter_map(|a| audience_node(a)) {
+        quads.push(Quad::new(
+            subject.clone(),
+            iri(P_AUDIENCE),
+            Term::NamedNode(entry),
+            replies_graph(),
+        ));
+    }
+    insert_quads(&store.store, &quads).map_err(store_error)?;
+    Ok(())
+}
+
+/// Forget a reply's pointer (a `Delete` of it). A no-op when absent.
+pub fn forget_reply(store: &InstanceStore, reply: &str) -> Result<(), StoreError> {
+    let Ok(reply) = NamedNode::new(reply) else {
+        return Ok(());
+    };
+    let subject = NamedOrBlankNode::NamedNode(reply);
+    let stale: Vec<Quad> = store
+        .store
+        .quads_for_pattern(
+            Some((&subject).into()),
+            None,
+            None,
+            Some(GraphNameRef::NamedNode(iri(REPLIES).as_ref())),
+        )
+        .filter_map(Result::ok)
+        .collect();
+    for quad in &stale {
+        store.store.remove(quad)?;
+    }
+    Ok(())
+}
+
+/// The replies recorded for `parent`, whatever their audience. Every caller
+/// checks each one's access before showing it.
+pub fn replies_of(store: &InstanceStore, parent: &str) -> Vec<String> {
+    let Ok(parent) = NamedNode::new(parent) else {
+        return Vec::new();
+    };
+    store
+        .store
+        .quads_for_pattern(
+            None,
+            Some(iri(P_IN_REPLY_TO).as_ref()),
+            Some(TermRef::NamedNode(parent.as_ref())),
+            Some(GraphNameRef::NamedNode(iri(REPLIES).as_ref())),
+        )
+        .filter_map(Result::ok)
+        .filter_map(|q| match q.subject {
+            NamedOrBlankNode::NamedNode(n) => Some(n.as_str().to_string()),
+            NamedOrBlankNode::BlankNode(_) => None,
+        })
+        .collect()
+}
+
+/// How many replies to `parent` are addressed publicly, public or unlisted
+/// (spec T5): Mastodon's count, which leaks nothing about private replies.
+pub fn reply_count(store: &InstanceStore, parent: &str) -> usize {
+    replies_of(store, parent)
+        .into_iter()
+        .filter(|reply| {
+            store
+                .store
+                .quads_for_pattern(
+                    Some(NamedOrBlankNodeRef::NamedNode(NamedNodeRef::new_unchecked(
+                        reply,
+                    ))),
+                    Some(iri(P_AUDIENCE).as_ref()),
+                    Some(TermRef::NamedNode(iri(PUBLIC_AUDIENCE).as_ref())),
+                    Some(GraphNameRef::NamedNode(iri(REPLIES).as_ref())),
+                )
+                .next()
+                .is_some()
+        })
+        .count()
+}
+
+/// When the reply pointers were built from every outbox, if they were.
+pub fn backfill_marker(store: &InstanceStore) -> Option<String> {
+    let node = iri(REPLIES);
+    store
+        .store
+        .quads_for_pattern(
+            Some(NamedOrBlankNodeRef::NamedNode(node.as_ref())),
+            Some(iri(P_BUILT_AT).as_ref()),
+            None,
+            Some(GraphNameRef::NamedNode(node.as_ref())),
+        )
+        .filter_map(Result::ok)
+        .find_map(|q| match q.object {
+            Term::Literal(l) => Some(l.value().to_string()),
+            _ => None,
+        })
+}
+
+/// Record that the reply pointers are built, as of `time`.
+pub fn set_backfill_marker(store: &InstanceStore, time: &str) -> Result<(), StoreError> {
+    clear_backfill_marker(store)?;
+    insert_quads(
+        &store.store,
+        &[Quad::new(
+            NamedOrBlankNode::NamedNode(iri(REPLIES)),
+            iri(P_BUILT_AT),
+            Term::Literal(Literal::new_simple_literal(time)),
+            replies_graph(),
+        )],
+    )
+    .map_err(store_error)?;
+    Ok(())
+}
+
+/// Forget that the reply pointers were built (spec T15: a start with the
+/// switch off records none, so the next start with it on rebuilds).
+pub fn clear_backfill_marker(store: &InstanceStore) -> Result<(), StoreError> {
+    let node = iri(REPLIES);
+    let stale: Vec<Quad> = store
+        .store
+        .quads_for_pattern(
+            Some(NamedOrBlankNodeRef::NamedNode(node.as_ref())),
+            Some(iri(P_BUILT_AT).as_ref()),
+            None,
+            Some(GraphNameRef::NamedNode(node.as_ref())),
+        )
+        .filter_map(Result::ok)
+        .collect();
+    for quad in &stale {
+        store.store.remove(quad)?;
+    }
+    Ok(())
+}
+
+/// Distinct tag names in the public index starting with `prefix`, sorted,
+/// at most `limit` (spec T10's hashtag search).
+pub fn tags_with_prefix(store: &InstanceStore, prefix: &str, limit: usize) -> Vec<String> {
+    let mut tags: Vec<String> = store
+        .store
+        .quads_for_pattern(
+            None,
+            Some(iri(P_TAG).as_ref()),
+            None,
+            Some(GraphNameRef::NamedNode(iri(PUBLIC_TIMELINE).as_ref())),
+        )
+        .filter_map(Result::ok)
+        .filter_map(|q| match q.object {
+            Term::Literal(l) if l.value().starts_with(prefix) => Some(l.value().to_string()),
+            _ => None,
+        })
+        .collect();
+    tags.sort();
+    tags.dedup();
+    tags.truncate(limit);
+    tags
+}
+
+/// Public notes carrying `tag`, newest first by `published`, strictly
+/// before `before_published` when given (spec T6's tag timeline).
+pub fn public_note_iris_tagged(
+    store: &InstanceStore,
+    tag: &str,
+    limit: usize,
+    before_published: Option<&str>,
+) -> Vec<(String, String)> {
+    let literal = Literal::new_simple_literal(tag);
+    let mut notes: Vec<(String, String)> = store
+        .store
+        .quads_for_pattern(
+            None,
+            Some(iri(P_TAG).as_ref()),
+            Some(TermRef::Literal(literal.as_ref())),
+            Some(GraphNameRef::NamedNode(iri(PUBLIC_TIMELINE).as_ref())),
+        )
+        .filter_map(Result::ok)
+        .filter_map(|q| match q.subject {
+            NamedOrBlankNode::NamedNode(n) => {
+                let published = store
+                    .store
+                    .quads_for_pattern(
+                        Some(NamedOrBlankNodeRef::NamedNode(n.as_ref())),
+                        Some(iri(P_PUBLISHED).as_ref()),
+                        None,
+                        Some(GraphNameRef::NamedNode(iri(PUBLIC_TIMELINE).as_ref())),
+                    )
+                    .filter_map(Result::ok)
+                    .find_map(|q| match q.object {
+                        Term::Literal(l) => Some(l.value().to_string()),
+                        _ => None,
+                    })?;
+                Some((n.as_str().to_string(), published))
+            }
+            NamedOrBlankNode::BlankNode(_) => None,
+        })
+        .filter(|(_, published)| before_published.is_none_or(|b| published.as_str() < b))
+        .collect();
+    notes.sort_by(|a, b| b.1.cmp(&a.1));
+    notes.dedup();
+    notes.truncate(limit);
+    notes
 }

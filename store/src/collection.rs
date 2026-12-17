@@ -208,3 +208,139 @@ pub fn timeline(
     entries.truncate(limit);
     entries
 }
+
+/// The members of `collection` whose faithful `object` is the string
+/// `object` and whose type is one of `types`, newest first by receipt (spec
+/// T1): who favourited or boosted a note, from its owner's inbox; whether
+/// the viewer did, from their outbox.
+///
+/// The faithful layer stores a JSON string as a simple literal, so one
+/// pattern finds every activity naming `object`; membership, type and
+/// receipt time are then read per hit, never per collection member.
+pub fn by_object(
+    store: &impl PodRead,
+    collection: &str,
+    types: &[&str],
+    object: &str,
+) -> Vec<Entry> {
+    let predicate = iri(&brolly_domain::nsid::predicate(AS2, "object"));
+    let literal = oxigraph::model::Literal::new_simple_literal(object);
+    let collection_node = iri(collection);
+    let mut seen = std::collections::HashSet::new();
+    let mut entries: Vec<Entry> = store
+        .quads_for_pattern(
+            None,
+            Some(predicate.as_ref()),
+            Some(oxigraph::model::TermRef::Literal(literal.as_ref())),
+            None,
+        )
+        .filter_map(Result::ok)
+        .filter_map(|q| match q.subject {
+            NamedOrBlankNode::NamedNode(n) => Some(n.as_str().to_string()),
+            NamedOrBlankNode::BlankNode(_) => None,
+        })
+        .filter(|activity| seen.insert(activity.clone()))
+        .filter(|activity| {
+            store
+                .quads_for_pattern(
+                    Some((&NamedOrBlankNode::NamedNode(collection_node.clone())).into()),
+                    Some(iri(LDP_CONTAINS).as_ref()),
+                    Some(oxigraph::model::TermRef::NamedNode(iri(activity).as_ref())),
+                    Some(GraphNameRef::NamedNode(collection_node.as_ref())),
+                )
+                .next()
+                .is_some()
+        })
+        .filter_map(|activity| {
+            let activity_type = record_type(store, &activity)?;
+            if !types.contains(&activity_type.as_str()) {
+                return None;
+            }
+            let received_at = received_at(store, collection, &activity)?;
+            Some(Entry {
+                activity,
+                activity_type,
+                received_at,
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+    entries
+}
+
+/// Every spelling of the public collection AS2 permits.
+const PUBLIC_SPELLINGS: [&str; 4] = [
+    "https://www.w3.org/ns/activitystreams#Public",
+    "http://www.w3.org/ns/activitystreams#Public",
+    "as:Public",
+    "Public",
+];
+
+/// How many members of `collection` have a type in `types`, and the newest
+/// one's receipt time, in one SPARQL query (spec T7: no entry scan).
+///
+/// With `exclude_direct`, an activity counts only when it, or the object it
+/// embeds, addresses some spelling of `as:Public` or a followers collection
+/// in `to` or `cc`: what a profile shows, so a direct message is neither
+/// counted nor dated.
+pub fn count_in(
+    store: &impl PodRead,
+    collection: &str,
+    types: &[&str],
+    exclude_direct: bool,
+) -> (u64, Option<String>) {
+    let pred = |field: &str| brolly_domain::nsid::predicate(AS2, field);
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    // Only trusted values reach the text: the collection IRI is the
+    // server's own, and the types are constants.
+    if collection.contains(['<', '>', '"', ' ']) || types.iter().any(|t| t.contains('"')) {
+        return (0, None);
+    }
+    let type_list = types
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let audience = if exclude_direct {
+        let spellings = PUBLIC_SPELLINGS
+            .iter()
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            r#"FILTER EXISTS {{ GRAPH ?a {{
+                ?a (<{object}>)?/(<{to}>|<{cc}>)/(<{rdf}rest>*/<{rdf}first>)? ?r .
+                FILTER(isLiteral(?r) && (STR(?r) IN ({spellings}) || STRENDS(STR(?r), "/followers")))
+            }} }}"#,
+            object = pred("object"),
+            to = pred("to"),
+            cc = pred("cc"),
+        )
+    } else {
+        String::new()
+    };
+    let query = format!(
+        r#"SELECT (COUNT(DISTINCT ?a) AS ?n) (MAX(STR(?t)) AS ?newest) WHERE {{
+            GRAPH <{collection}> {{ <{collection}> <{LDP_CONTAINS}> ?a . ?a <{RECEIVED_AT}> ?t }}
+            GRAPH ?a {{ ?a <{kind}> ?type }}
+            FILTER(STR(?type) IN ({type_list}))
+            {audience}
+        }}"#,
+        kind = pred("type"),
+    );
+    let Ok(oxigraph::sparql::QueryResults::Solutions(mut solutions)) = store.query(&query) else {
+        return (0, None);
+    };
+    let Some(Ok(solution)) = solutions.next() else {
+        return (0, None);
+    };
+    let count = match solution.get("n") {
+        Some(Term::Literal(l)) => l.value().parse().unwrap_or(0),
+        _ => 0,
+    };
+    let newest = match solution.get("newest") {
+        Some(Term::Literal(l)) if !l.value().is_empty() => Some(l.value().to_string()),
+        _ => None,
+    };
+    (count, newest)
+}

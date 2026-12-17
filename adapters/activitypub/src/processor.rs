@@ -128,8 +128,77 @@ pub fn process_member(
 /// pointer, never content, and applies the same origin rule as
 /// [`process_member`] first.
 pub fn process_instance(instance: &InstanceStore, activity: &Value) -> Result<(), ProcessError> {
+    process_instance_with(instance, activity, Social::default())
+}
+
+/// What Mastodon Tier 1 adds to the instance's pointers (spec T5, T6), each
+/// off by default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Social {
+    /// Record a reply pointer for every `Create` whose note has an
+    /// `inReplyTo`, whatever its audience, in the replies graph.
+    pub replies: bool,
+    /// Record a public note's hashtags as filter keys on its pointer.
+    pub tags: bool,
+}
+
+/// [`process_instance`], with Tier 1's pointers as `social` says.
+pub fn process_instance_with(
+    instance: &InstanceStore,
+    activity: &Value,
+    social: Social,
+) -> Result<(), ProcessError> {
     let actor = owning_actor(activity)?;
-    process_for_instance(instance, actor, activity)
+    match activity["type"].as_str() {
+        Some("Create") if social.replies => {
+            if let Some(note) = activity.get("object").filter(|o| o.is_object())
+                && let (Some(id), Some(parent)) = (note["id"].as_str(), note["inReplyTo"].as_str())
+                && same_origin(id, actor)
+            {
+                let audience: Vec<String> = ["to", "cc"]
+                    .iter()
+                    .flat_map(|field| match note.get(*field) {
+                        Some(Value::String(s)) => vec![s.clone()],
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect(),
+                        _ => Vec::new(),
+                    })
+                    .collect();
+                index::record_reply(instance, id, parent, &audience)?;
+            }
+        }
+        // Harmless when absent: a reply pointer recorded while the switch
+        // was on still leaves with its note.
+        Some("Delete") => {
+            if let Some(target) = object_id(activity)
+                && same_origin(target, actor)
+            {
+                index::forget_reply(instance, target)?;
+            }
+        }
+        _ => {}
+    }
+    process_for_instance(instance, actor, activity, social.tags)
+}
+
+/// A note's hashtag names, as its `tag` entries carry them (`#name`, already
+/// normalised by the composer), lowercased again for safety.
+fn hashtags(activity: &Value) -> Vec<String> {
+    let mut names: Vec<String> = activity["object"]["tag"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|tag| tag["type"] == "Hashtag")
+        .filter_map(|tag| tag["name"].as_str())
+        .map(|name| name.trim_start_matches('#').to_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// The actor's activities in `collection` that carried `target` in as their
@@ -155,6 +224,7 @@ fn process_for_instance(
     instance: &InstanceStore,
     actor: &str,
     activity: &Value,
+    tags: bool,
 ) -> Result<(), ProcessError> {
     match activity["type"].as_str() {
         // A Create publishes the actor's own note. Indexing one that names
@@ -166,7 +236,8 @@ fn process_for_instance(
         // nowhere, which is exactly what indexing it would undo.
         Some("Create") => match object_id(activity) {
             Some(note) if same_origin(note, actor) && listed_publicly(activity) => {
-                index_note(instance, activity)
+                let tags = if tags { hashtags(activity) } else { Vec::new() };
+                index_note(instance, activity, tags)
             }
             _ => Ok(()),
         },
@@ -185,7 +256,7 @@ fn process_for_instance(
                 && addressed_publicly(activity)
                 && index::is_indexed(instance, &NamedNode::new_unchecked(note))?
             {
-                index_note(instance, activity)?;
+                index_note(instance, activity, Vec::new())?;
             }
             Ok(())
         }
@@ -211,7 +282,11 @@ fn process_for_instance(
 /// Record the pointer. The callers decide whether the activity is public
 /// enough to list: the index backs the public timeline, so indexing a
 /// followers-only post would publish it.
-fn index_note(instance: &InstanceStore, activity: &Value) -> Result<(), ProcessError> {
+fn index_note(
+    instance: &InstanceStore,
+    activity: &Value,
+    tags: Vec<String>,
+) -> Result<(), ProcessError> {
     let (Some(note), Some(author)) = (object_id(activity), activity["actor"].as_str()) else {
         return Ok(());
     };
@@ -238,6 +313,7 @@ fn index_note(instance: &InstanceStore, activity: &Value) -> Result<(), ProcessE
             published,
             audience: NamedNode::new_unchecked(PUBLIC),
             in_reply_to,
+            tags,
         },
     )?;
     Ok(())

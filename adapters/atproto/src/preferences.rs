@@ -23,10 +23,10 @@
 //! * **Not provisioned.** Nothing exists until the first write creates it and
 //!   registers it, as any Solid app would register a document it keeps.
 
-use brolly_domain::{faithful, vocab};
+use brolly_domain::faithful;
 use brolly_store::StoreError;
 use brolly_store::resources::{Content, PodRead, PodWrite};
-use oxigraph::model::{GraphNameRef, NamedNode, NamedOrBlankNode, Quad, Term};
+use oxigraph::model::{GraphNameRef, NamedNode, Quad};
 use serde_json::{Value, json};
 
 /// The term space the document's predicates live in.
@@ -142,45 +142,7 @@ pub fn write(w: &mut PodWrite<'_>, root: &str, items: &[Value]) -> Result<usize,
 }
 
 /// Announce the document in the private type index — the way a Solid app
-/// announces a document it keeps — once.
-///
-/// An index the member has deleted is left deleted: recreating it here would
-/// seat an index without its classes, which is worse than none. And an
-/// existing registration for the class, whoever wrote it, is left alone.
+/// announces a document it keeps — once (`brolly_store::type_index`).
 fn register(w: &mut PodWrite<'_>, root: &str, doc: &str) -> Result<(), StoreError> {
-    let (_, _, private) = brolly_store::resources::resource_iris(root);
-    if w.meta(&private)?.is_none() {
-        return Ok(());
-    }
-    let index = iri(&private);
-    let class = iri(CLASS);
-    let registered = w
-        .quads_for_pattern(
-            None,
-            Some(iri(vocab::SOLID_FOR_CLASS).as_ref()),
-            Some(Term::NamedNode(class.clone()).as_ref()),
-            Some(GraphNameRef::NamedNode(index.as_ref())),
-        )
-        .next()
-        .is_some();
-    if registered {
-        return Ok(());
-    }
-    let registration = NamedOrBlankNode::NamedNode(iri(&format!("{private}#atproto-preferences")));
-    let graph = oxigraph::model::GraphName::NamedNode(index);
-    let quad = |predicate: &str, object: Term| {
-        Quad::new(registration.clone(), iri(predicate), object, graph.clone())
-    };
-    w.append(
-        &private,
-        &[
-            quad(
-                vocab::RDF_TYPE,
-                Term::NamedNode(iri(vocab::SOLID_TYPE_REGISTRATION)),
-            ),
-            quad(vocab::SOLID_FOR_CLASS, Term::NamedNode(class)),
-            quad(vocab::SOLID_INSTANCE, Term::NamedNode(iri(doc))),
-        ],
-    )?;
-    Ok(())
+    brolly_store::type_index::register(w, root, CLASS, doc, "atproto-preferences")
 }
