@@ -397,7 +397,7 @@ impl<'a> Renderer<'a> {
         }
         let iri = note["id"].as_str()?.to_string();
         let parent_owner = match note["inReplyTo"].as_str() {
-            Some(parent) => self.owner_of(&parent.to_string()).await.map(|u| u.id),
+            Some(parent) => self.owner_of(parent).await.map(|u| u.id),
             None => None,
         };
         let owner = self.owner_of(&iri).await;

@@ -2556,6 +2556,28 @@ pub(crate) fn stub(body: &'static str) -> Response {
 /// A JSON 404 rather than the pod's default-deny, so a client polling an
 /// endpoint we have not built gets something it can parse. No write is faked:
 /// an unimplemented POST lands here too and answers 404 rather than pretending.
+/// Set a `Link` header naming the next page (and, when given, the previous
+/// one), as Mastodon clients page by (spec T3).
+pub(crate) fn with_links(
+    mut response: Response,
+    next: Option<String>,
+    prev: Option<String>,
+) -> Response {
+    let mut parts = Vec::new();
+    if let Some(next) = next {
+        parts.push(format!("<{next}>; rel=\"next\""));
+    }
+    if let Some(prev) = prev {
+        parts.push(format!("<{prev}>; rel=\"prev\""));
+    }
+    if !parts.is_empty()
+        && let Ok(value) = header::HeaderValue::from_str(&parts.join(", "))
+    {
+        response.headers_mut().insert(header::LINK, value);
+    }
+    response
+}
+
 pub async fn unmatched() -> Response {
     not_found()
 }
@@ -2662,6 +2684,38 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
                 get(crate::mastodon_state::markers).post(crate::mastodon_state::save_markers),
                 &[Method::GET, Method::POST],
             ),
+        )
+        .route(
+            "/api/v1/statuses/{id}/favourite",
+            only(post(crate::mastodon_social::favourite), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/statuses/{id}/unfavourite",
+            only(post(crate::mastodon_social::unfavourite), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/statuses/{id}/reblog",
+            only(post(crate::mastodon_social::reblog), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/statuses/{id}/unreblog",
+            only(post(crate::mastodon_social::unreblog), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/statuses/{id}/pin",
+            only(post(crate::mastodon_social::pin), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/statuses/{id}/unpin",
+            only(post(crate::mastodon_social::unpin), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/statuses/{id}/favourited_by",
+            only(get(crate::mastodon_social::favourited_by), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/statuses/{id}/reblogged_by",
+            only(get(crate::mastodon_social::reblogged_by), &[Method::GET]),
         )
         .route(
             "/api/v1/featured_tags",

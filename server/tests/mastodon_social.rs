@@ -450,3 +450,338 @@ async fn with_the_switch_off_counts_stay_zero() {
     assert_eq!(seen["favourites_count"], 0);
     assert_eq!(seen["favourited"], false);
 }
+
+// --- Task 3.4: favourite, boost and pin endpoints ----------------------------
+
+fn sid(status: &Value) -> String {
+    status["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn favourite_round_trip_counts_flags_and_pod() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=hi").await;
+    let id = sid(&status);
+    let note = iri_of(&status);
+
+    let faved = post(
+        &h,
+        &format!("/api/v1/statuses/{id}/favourite"),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(faved.status, StatusCode::OK, "{}", faved.body);
+    assert_eq!(faved.json()["favourites_count"], 1);
+    assert_eq!(faved.json()["favourited"], true);
+    let alice_likes: Vec<_> = members_of(&h, &alice, &alice.outbox())
+        .into_iter()
+        .filter(|a| {
+            record(&h, &alice, a).is_some_and(|r| r["type"] == "Like" && r["object"] == note)
+        })
+        .collect();
+    assert_eq!(alice_likes.len(), 1);
+
+    let unfaved = post(
+        &h,
+        &format!("/api/v1/statuses/{id}/unfavourite"),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(unfaved.status, StatusCode::OK, "{}", unfaved.body);
+    assert_eq!(unfaved.json()["favourites_count"], 0);
+    assert_eq!(unfaved.json()["favourited"], false);
+    assert!(!members_of(&h, &alice, &alice.outbox()).contains(&alice_likes[0]));
+    assert!(!members_of(&h, &bob, &bob.inbox()).contains(&alice_likes[0]));
+}
+
+#[tokio::test]
+async fn favourite_twice_is_one_like() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = sid(&post_status(&h, &bob, "status=hi").await);
+    post(
+        &h,
+        &format!("/api/v1/statuses/{id}/favourite"),
+        &alice.token,
+        "",
+    )
+    .await;
+    let again = post(
+        &h,
+        &format!("/api/v1/statuses/{id}/favourite"),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(again.json()["favourites_count"], 1);
+}
+
+#[tokio::test]
+async fn favourite_of_an_unreadable_status_is_404() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = sid(&post_status(&h, &bob, "status=secret&visibility=private").await);
+    let reply = post(
+        &h,
+        &format!("/api/v1/statuses/{id}/favourite"),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn reblog_of_a_private_status_is_422() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    let id = sid(&post_status(&h, &bob, "status=followers&visibility=private").await);
+    let reply = post(
+        &h,
+        &format!("/api/v1/statuses/{id}/reblog"),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.body
+    );
+    assert!(
+        reply
+            .body
+            .contains("Reblog of private status is not allowed")
+    );
+}
+
+#[tokio::test]
+async fn an_author_may_reblog_their_own_private_status() {
+    let h = on().await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=followers&visibility=private").await;
+    let reply = post(
+        &h,
+        &format!("/api/v1/statuses/{}/reblog", sid(&status)),
+        &bob.token,
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["reblog"]["id"], status["id"]);
+}
+
+#[tokio::test]
+async fn reblog_of_a_direct_status_is_422() {
+    let h = on().await;
+    let bob = member(&h, "bob").await;
+    let id = sid(&post_status(&h, &bob, "status=note%20to%20self&visibility=direct").await);
+    let reply = post(&h, &format!("/api/v1/statuses/{id}/reblog"), &bob.token, "").await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn unreblog_removes_it_from_a_followers_home() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &alice).await;
+    let id = sid(&post_status(&h, &bob, "status=hi").await);
+    let boosted = post(
+        &h,
+        &format!("/api/v1/statuses/{id}/reblog"),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(boosted.status, StatusCode::OK, "{}", boosted.body);
+    let home = get(&h, "/api/v1/timelines/home", Some(&carol.token))
+        .await
+        .json();
+    assert!(
+        home.as_array()
+            .unwrap()
+            .iter()
+            .any(|s| !s["reblog"].is_null())
+    );
+
+    let undone = post(
+        &h,
+        &format!("/api/v1/statuses/{id}/unreblog"),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(undone.status, StatusCode::OK);
+    assert_eq!(undone.json()["reblogged"], false);
+    let home = get(&h, "/api/v1/timelines/home", Some(&carol.token))
+        .await
+        .json();
+    assert!(
+        home.as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["reblog"].is_null()),
+        "{home}"
+    );
+}
+
+#[tokio::test]
+async fn favourited_by_lists_accounts_with_a_link_header() {
+    let h = on().await;
+    let bob = member(&h, "bob").await;
+    let id = sid(&post_status(&h, &bob, "status=hi").await);
+    let mut fans = Vec::new();
+    for name in ["alice", "carol", "dave"] {
+        let fan = member(&h, name).await;
+        post(
+            &h,
+            &format!("/api/v1/statuses/{id}/favourite"),
+            &fan.token,
+            "",
+        )
+        .await;
+        fans.push(fan);
+    }
+    let page = get(
+        &h,
+        &format!("/api/v1/statuses/{id}/favourited_by?limit=2"),
+        None,
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let accounts = page.json();
+    assert_eq!(accounts.as_array().unwrap().len(), 2);
+    assert_eq!(accounts[0]["id"], fans[2].account_id(), "newest first");
+    let link = page.link().expect("a Link header");
+    let next = link
+        .split_once('<')
+        .unwrap()
+        .1
+        .split_once('>')
+        .unwrap()
+        .0
+        .strip_prefix(&format!("https://{BASE}"))
+        .unwrap()
+        .to_string();
+    let rest = get(&h, &next, None).await.json();
+    assert_eq!(rest.as_array().unwrap().len(), 1);
+    assert_eq!(rest[0]["id"], fans[0].account_id());
+}
+
+#[tokio::test]
+async fn favourites_lists_the_viewers_likes_newest_first() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let first = sid(&post_status(&h, &bob, "status=one").await);
+    let second = sid(&post_status(&h, &bob, "status=two").await);
+    post(
+        &h,
+        &format!("/api/v1/statuses/{first}/favourite"),
+        &alice.token,
+        "",
+    )
+    .await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{second}/favourite"),
+        &alice.token,
+        "",
+    )
+    .await;
+    let list = get(&h, "/api/v1/favourites", Some(&alice.token))
+        .await
+        .json();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["id"], second);
+    assert_eq!(list[1]["id"], first);
+    let none = get(&h, "/api/v1/favourites", Some(&bob.token)).await.json();
+    assert_eq!(none, json!([]));
+}
+
+#[tokio::test]
+async fn pin_limit_is_five() {
+    let h = on().await;
+    let bob = member(&h, "bob").await;
+    for n in 0..5 {
+        let id = sid(&post_status(&h, &bob, &format!("status=p{n}")).await);
+        let pinned = post(&h, &format!("/api/v1/statuses/{id}/pin"), &bob.token, "").await;
+        assert_eq!(pinned.status, StatusCode::OK, "{}", pinned.body);
+        assert_eq!(pinned.json()["pinned"], true);
+    }
+    let id = sid(&post_status(&h, &bob, "status=sixth").await);
+    let sixth = post(&h, &format!("/api/v1/statuses/{id}/pin"), &bob.token, "").await;
+    assert_eq!(sixth.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(sixth.body.contains("maximum number of posts"));
+}
+
+#[tokio::test]
+async fn pin_of_someone_elses_status_is_422() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = sid(&post_status(&h, &bob, "status=hi").await);
+    let reply = post(&h, &format!("/api/v1/statuses/{id}/pin"), &alice.token, "").await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(reply.body.contains("Someone else's post cannot be pinned"));
+}
+
+#[tokio::test]
+async fn pinned_is_true_only_for_the_owner() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = sid(&post_status(&h, &bob, "status=hi").await);
+    post(&h, &format!("/api/v1/statuses/{id}/pin"), &bob.token, "").await;
+    let uri = format!("/api/v1/statuses/{id}");
+    assert_eq!(get(&h, &uri, Some(&bob.token)).await.json()["pinned"], true);
+    assert_eq!(
+        get(&h, &uri, Some(&alice.token)).await.json()["pinned"],
+        false
+    );
+    let unpinned = post(&h, &format!("/api/v1/statuses/{id}/unpin"), &bob.token, "").await;
+    assert_eq!(unpinned.json()["pinned"], false);
+}
+
+#[tokio::test]
+async fn the_routes_are_off_with_the_switch_off() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = sid(&post_status(&h, &bob, "status=hi").await);
+    for action in [
+        "favourite",
+        "unfavourite",
+        "reblog",
+        "unreblog",
+        "pin",
+        "unpin",
+    ] {
+        let reply = post(
+            &h,
+            &format!("/api/v1/statuses/{id}/{action}"),
+            &alice.token,
+            "",
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{action}");
+    }
+    for list in ["favourited_by", "reblogged_by"] {
+        let reply = get(&h, &format!("/api/v1/statuses/{id}/{list}"), None).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{list}");
+    }
+    let favourites = get(&h, "/api/v1/favourites", Some(&alice.token)).await;
+    assert_eq!(favourites.status, StatusCode::OK);
+    assert_eq!(favourites.json(), json!([]));
+}
