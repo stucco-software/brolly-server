@@ -799,6 +799,47 @@ async fn a_posted_status_is_delivered_to_followers() {
 }
 
 #[tokio::test]
+async fn a_direct_post_does_not_reach_every_follower() {
+    // U6: delivery used to copy every post into every follower's inbox, so
+    // a direct message showed in all their home timelines. Switch or no
+    // switch, a post addressed to named actors only is not for followers.
+    let h = harness().await;
+    let (alice_id, alice_token) = a_member(&h, "alice").await;
+    let (_, _) = a_member(&h, "bob").await;
+    let (carol_id, _) = a_member(&h, "carol").await;
+    h.stores
+        .pod(alice_id)
+        .unwrap()
+        .write(|w| {
+            brolly_activitypub::follows::put(
+                w,
+                &brolly_identity::webid::actor("alice", BASE),
+                brolly_activitypub::follows::Role::Follower,
+                &brolly_identity::webid::actor("carol", BASE),
+                "2026-01-01T00:00:00.000000000Z",
+                None,
+            )
+        })
+        .unwrap();
+
+    let reply = post_form(
+        &h,
+        "/api/v1/statuses",
+        "status=%40bob%20psst&visibility=direct",
+        &alice_token,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+
+    let carol_inbox = brolly_identity::webid::inbox("carol", BASE);
+    let delivered = brolly_store::collection::members(
+        &h.stores.pod(carol_id).unwrap().read_store(),
+        &carol_inbox,
+    );
+    assert!(delivered.is_empty(), "a direct post reached a follower");
+}
+
+#[tokio::test]
 async fn a_public_post_reaches_the_server_index() {
     // The instance actor is a delivery recipient like any other, so the public
     // timeline is populated by push with no crawler.
