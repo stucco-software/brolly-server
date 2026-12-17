@@ -934,7 +934,8 @@ async fn a_posted_status_is_fetchable_by_its_id() {
     )
     .await;
     assert_eq!(fetched.status, StatusCode::OK, "body: {}", fetched.body);
-    assert_eq!(fetched.json()["content"], "hello");
+    // Composed text is HTML now (spec U3).
+    assert_eq!(fetched.json()["content"], "<p>hello</p>");
 }
 
 // --- validation ------------------------------------------------------------------------
@@ -1646,6 +1647,92 @@ async fn a_token_without_read_scope_reads_as_anonymous() {
         StatusCode::NOT_FOUND,
         "a token without read:statuses reads as nobody"
     );
+}
+
+// --- replies name their parent's author; content is safe (Tier 1, U2, U3) ---------
+
+#[tokio::test]
+async fn a_reply_to_bob_names_bobs_account_and_opens() {
+    let h = harness().await;
+    let (_, alice_token) = a_member(&h, "alice").await;
+    let (_, bob_token) = a_member(&h, "bob").await;
+    let parent = post_form(&h, "/api/v1/statuses", "status=first", &bob_token)
+        .await
+        .json();
+    let parent_id = parent["id"].as_str().unwrap();
+
+    let reply = post_status(
+        &h,
+        &alice_token,
+        &format!("status=second&in_reply_to_id={parent_id}"),
+    )
+    .await;
+    let reply = get_status(&h, &reply, None).await.json();
+    assert_eq!(reply["in_reply_to_id"], parent_id, "{reply}");
+    assert_eq!(
+        reply["in_reply_to_account_id"], parent["account"]["id"],
+        "a reply to bob rendered as replying to its own author: {reply}"
+    );
+
+    let opened = get_status(&h, reply["in_reply_to_id"].as_str().unwrap(), None).await;
+    assert_eq!(opened.status, StatusCode::OK, "body: {}", opened.body);
+    assert_eq!(opened.json()["account"]["username"], "bob");
+}
+
+#[tokio::test]
+async fn a_script_post_renders_escaped() {
+    let h = harness().await;
+    let (_, token) = a_member(&h, "alice").await;
+    let created = post_form(
+        &h,
+        "/api/v1/statuses",
+        "status=%3Cscript%3Ealert(1)%3C%2Fscript%3E%0A%3Cimg%20src%3Dx%20onerror%3Dalert(2)%3E",
+        &token,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "body: {}", created.body);
+    let content = created.json()["content"].as_str().unwrap().to_string();
+    assert_eq!(
+        content,
+        "<p>&lt;script&gt;alert(1)&lt;/script&gt;<br>&lt;img src=x onerror=alert(2)&gt;</p>"
+    );
+    let fetched = get_status(&h, created.json()["id"].as_str().unwrap(), None).await;
+    assert_eq!(fetched.json()["content"], content);
+}
+
+#[tokio::test]
+async fn a_solid_outbox_note_with_onerror_renders_stripped() {
+    // A Solid client may POST any HTML to /outbox; it is sanitized on render.
+    let h = harness().await;
+    let (alice, _) = a_member(&h, "alice").await;
+    let session = a_session(&h, alice).await;
+    let note = json!({
+        "type": "Note",
+        "content": "<p>hi<img src=x onerror=alert(1)><a href=\"javascript:alert(2)\">x</a></p>",
+        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+    });
+    let reply = send(
+        &h,
+        Request::builder()
+            .method("POST")
+            .uri("/outbox")
+            .header(header::HOST, "alice.brolly.test")
+            .header(header::COOKIE, format!("{SESSION_COOKIE}={session}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(note.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "publish: {}", reply.body);
+    let note_iri = reply.json()["object"]["id"].as_str().unwrap().to_string();
+
+    let fetched = get_status(&h, &status_of(&note_iri, alice), None).await;
+    assert_eq!(fetched.status, StatusCode::OK, "body: {}", fetched.body);
+    let content = fetched.json()["content"].as_str().unwrap().to_string();
+    assert!(!content.contains("onerror"), "{content}");
+    assert!(!content.contains("<img"), "{content}");
+    assert!(!content.contains("javascript"), "{content}");
+    assert!(content.starts_with("<p>hi"), "{content}");
 }
 
 // --- deleting a status deletes its media (spec 4, H5) --------------------------------

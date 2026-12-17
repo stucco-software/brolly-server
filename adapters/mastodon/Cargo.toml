@@ -18,6 +18,7 @@ time = { version = "0.3.55", features = ["formatting", "parsing"] }
 rand = "0.10.2"
 tracing.workspace = true
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "uuid", "time"] }
+ammonia = "4.2.6"
 
 [dev-dependencies]
 tempfile = "3.27.0"

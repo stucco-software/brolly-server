@@ -10,6 +10,7 @@
 pub mod compose;
 pub mod instance;
 pub mod oauth;
+pub mod sanitize;
 pub mod status_id;
 pub mod timeline;
 pub mod translate;

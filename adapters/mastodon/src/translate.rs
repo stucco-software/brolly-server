@@ -216,12 +216,53 @@ pub fn account_id_to_uuid(account_id: &str) -> Option<Uuid> {
     status_id::decode_uuid(account_id)
 }
 
-/// Translate a stored note into a Mastodon Status.
+/// What a status needs that the note and its author don't carry, resolved by
+/// the caller (this layer stays pure).
+///
+/// Later tiers add fields here; every caller builds it with
+/// `..Default::default()`, so a new field is not a breaking change.
+#[derive(Debug, Clone, Default)]
+pub struct Context {
+    /// The local member who wrote the note this one replies to (spec U2).
+    /// `None` for a top-level post, and for a parent that isn't a local
+    /// member's: both reply fields are then null.
+    pub parent_owner: Option<Uuid>,
+}
+
+/// Translate a stored note into a Mastodon Status, with no context: a reply's
+/// parent renders as unknown. Callers that know the parent's owner use
+/// [`try_status_with`].
 ///
 /// `None` when the note is not one this instance minted — a remote IRI carries
 /// no ULID, and inventing a status id for it would produce something that
 /// resolves to the wrong member's pod.
 pub fn try_status(note: &Value, author: &Author, base_domain: &str) -> Option<Value> {
+    try_status_with(note, author, base_domain, &Context::default())
+}
+
+/// The note's HTML, sanitized (spec U3): Mastodon clients trust it.
+///
+/// `content`, or for a note that carries only the language-keyed form, its
+/// first `contentMap` value — the same entry [`language`] reports — so
+/// neither form reaches a client unsanitized.
+fn content(note: &Value) -> String {
+    let html = note["content"].as_str().or_else(|| {
+        note.get("contentMap")
+            .and_then(Value::as_object)
+            .and_then(|map| map.values().next())
+            .and_then(Value::as_str)
+    });
+    crate::sanitize::html(html.unwrap_or_default())
+}
+
+/// Translate a stored note into a Mastodon Status, with what the caller
+/// resolved about it.
+pub fn try_status_with(
+    note: &Value,
+    author: &Author,
+    base_domain: &str,
+    context: &Context,
+) -> Option<Value> {
     let note_iri = note["id"].as_str()?;
     let note_id = status_id::note_id_from_iri(note_iri)?;
     let id = status_id::encode(note_id, author.user_id)?;
@@ -231,10 +272,16 @@ pub fn try_status(note: &Value, author: &Author, base_domain: &str) -> Option<Va
     // behaviour, and the safe direction to be wrong in.
     let sensitive = note["sensitive"].as_bool().unwrap_or(false) || !spoiler.is_empty();
 
-    let in_reply_to = note["inReplyTo"]
-        .as_str()
-        .and_then(status_id::note_id_from_iri)
-        .and_then(|parent| status_id::encode(parent, author.user_id));
+    // The parent's status id names the parent's owner, not this note's
+    // author (spec U2): encoded with the wrong uuid it 404s, and clients
+    // render "replying to yourself".
+    let parent_owner = context.parent_owner;
+    let in_reply_to = parent_owner.and_then(|owner| {
+        note["inReplyTo"]
+            .as_str()
+            .and_then(status_id::note_id_from_iri)
+            .and_then(|parent| status_id::encode(parent, owner))
+    });
 
     Some(json!({
         "id": id,
@@ -242,7 +289,7 @@ pub fn try_status(note: &Value, author: &Author, base_domain: &str) -> Option<Va
         "url": note_iri,
         "created_at": note["published"].as_str().unwrap_or_default(),
         "edited_at": Value::Null,
-        "content": note["content"].as_str().unwrap_or_default(),
+        "content": content(note),
         "spoiler_text": spoiler,
         "sensitive": sensitive,
         "language": language(note),
@@ -250,7 +297,8 @@ pub fn try_status(note: &Value, author: &Author, base_domain: &str) -> Option<Va
         "media_attachments": media_attachments(note),
         "in_reply_to_id": in_reply_to.clone().map(Value::String).unwrap_or(Value::Null),
         "in_reply_to_account_id": in_reply_to
-            .map(|_| json!(encode_account_id(author.user_id)))
+            .and(parent_owner)
+            .map(|owner| json!(encode_account_id(owner)))
             .unwrap_or(Value::Null),
         "account": account(author, base_domain),
         "replies_count": 0,
@@ -283,6 +331,76 @@ pub fn status(note: &Value, author: &Author, base_domain: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn author(user_id: Uuid) -> Author {
+        Author {
+            user_id,
+            username: "alice".into(),
+            display_name: String::new(),
+            bio: String::new(),
+            locked: false,
+            bot: false,
+            discoverable: true,
+            created_at: String::new(),
+            avatar: None,
+            header: None,
+        }
+    }
+
+    fn a_reply() -> Value {
+        let child = status_id::new_note_id(2, [2; 10]);
+        let parent = status_id::new_note_id(1, [1; 10]);
+        json!({
+            "id": format!("https://alice.brolly.test/~/notes/{child}"),
+            "inReplyTo": format!("https://bob.brolly.test/~/notes/{parent}"),
+            "content": "hi",
+        })
+    }
+
+    #[test]
+    fn parent_owner_names_the_reply_target() {
+        // Spec U2: a reply to bob names bob, not its own author.
+        let alice = Uuid::from_u128(1);
+        let bob = Uuid::from_u128(2);
+        let status = try_status_with(
+            &a_reply(),
+            &author(alice),
+            "brolly.test",
+            &Context {
+                parent_owner: Some(bob),
+            },
+        )
+        .unwrap();
+        assert_eq!(status["in_reply_to_account_id"], encode_account_id(bob));
+        let parent = status["in_reply_to_id"].as_str().unwrap();
+        assert_eq!(status_id::decode(parent).unwrap().1, bob);
+    }
+
+    #[test]
+    fn no_parent_owner_is_null() {
+        let status = try_status(&a_reply(), &author(Uuid::from_u128(1)), "brolly.test").unwrap();
+        assert!(status["in_reply_to_id"].is_null());
+        assert!(status["in_reply_to_account_id"].is_null());
+    }
+
+    #[test]
+    fn content_is_sanitized() {
+        let mut note = a_reply();
+        note["content"] = json!("<p>hi<img src=x onerror=alert(1)></p>");
+        let status = try_status(&note, &author(Uuid::from_u128(1)), "brolly.test").unwrap();
+        assert_eq!(status["content"], "<p>hi</p>");
+    }
+
+    #[test]
+    fn content_map_is_sanitized() {
+        // A note carrying only the language-keyed form renders it, sanitized.
+        let mut note = a_reply();
+        note.as_object_mut().unwrap().remove("content");
+        note["contentMap"] = json!({"en": "<p>hi</p><script>alert(1)</script>"});
+        let status = try_status(&note, &author(Uuid::from_u128(1)), "brolly.test").unwrap();
+        assert_eq!(status["content"], "<p>hi</p>");
+        assert_eq!(status["language"], "en");
+    }
 
     #[test]
     fn an_unknown_media_type_is_unknown_rather_than_assumed() {

@@ -234,17 +234,73 @@ fn attachment_json(attachment: &Attachment) -> Value {
     value
 }
 
+/// Compose text as Mastodon's HTML (spec U3): `& < > " '` escaped, blank
+/// lines split paragraphs, a single newline is a `<br>`.
+///
+/// Escaping is what makes a post that says `<img onerror=…>` say it rather
+/// than run it, in every client that trusts the server's HTML — Mastodon's
+/// own contract. Empty text is empty HTML, not an empty paragraph: a post
+/// of media alone has no body.
+pub fn to_html(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n");
+    let mut paragraphs = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in normalized.split('\n') {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    paragraphs
+        .into_iter()
+        .map(|lines| {
+            let body = lines
+                .into_iter()
+                .map(escape)
+                .collect::<Vec<_>>()
+                .join("<br>");
+            format!("<p>{body}</p>")
+        })
+        .collect()
+}
+
+/// HTML-escape text for an element body or a quoted attribute.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Build the AS2 Note a composition publishes.
 ///
 /// The `id` is left for the publisher to mint, since that is where the note's
 /// IRI is decided.
 pub fn note(composition: &Composition, actor: &str, followers: &str, published: &str) -> Value {
     let (to, cc) = audience(&composition.visibility, followers);
+    let html = to_html(&composition.text);
 
     let mut note = json!({
         "type": "Note",
         "attributedTo": actor,
-        "content": composition.text,
+        "content": html,
+        // The text as written (spec U3): what an edit will start from, and
+        // what a reader of the source wants rather than our markup.
+        "source": {"content": composition.text, "mediaType": "text/plain"},
         "published": published,
         "to": to,
         "cc": cc,
@@ -263,7 +319,7 @@ pub fn note(composition: &Composition, actor: &str, followers: &str, published: 
     if let Some(language) = composition.language.as_deref().filter(|l| !l.is_empty()) {
         // `contentMap` is the federated form. The predecessor stored a private
         // predicate because federation was off; it is on now.
-        note["contentMap"] = json!({language: composition.text});
+        note["contentMap"] = json!({language: html});
     }
 
     if let Some(parent) = composition.in_reply_to.as_deref() {
@@ -358,7 +414,32 @@ mod tests {
         composition.language = Some("pt".into());
 
         let note = note(&composition, ACTOR, FOLLOWERS, "2026-08-26T12:00:00Z");
-        assert_eq!(note["contentMap"]["pt"], "hello");
+        assert_eq!(note["contentMap"]["pt"], "<p>hello</p>");
+    }
+
+    #[test]
+    fn text_is_escaped_into_paragraphs() {
+        assert_eq!(
+            to_html("<img src=x onerror=\"alert('x')\"> & more"),
+            "<p>&lt;img src=x onerror=&quot;alert(&#39;x&#39;)&quot;&gt; &amp; more</p>"
+        );
+        assert_eq!(to_html("one\n\n\ntwo"), "<p>one</p><p>two</p>");
+        assert_eq!(to_html(""), "");
+    }
+
+    #[test]
+    fn single_newlines_are_breaks() {
+        assert_eq!(to_html("one\ntwo\r\nthree"), "<p>one<br>two<br>three</p>");
+    }
+
+    #[test]
+    fn source_keeps_the_text() {
+        let mut composition = a_composition();
+        composition.text = "a <b> c".into();
+        let note = note(&composition, ACTOR, FOLLOWERS, "2026-08-26T12:00:00Z");
+        assert_eq!(note["source"]["content"], "a <b> c");
+        assert_eq!(note["source"]["mediaType"], "text/plain");
+        assert_eq!(note["content"], "<p>a &lt;b&gt; c</p>");
     }
 
     #[test]

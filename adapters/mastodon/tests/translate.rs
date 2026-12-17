@@ -185,7 +185,12 @@ fn a_reply_names_its_parent() {
     let mut child = note(&a_note_id());
     child["inReplyTo"] = json!(format!("https://alice.brolly.test/~/notes/{parent}"));
 
-    let status = translate::status(&child, &author(), BASE);
+    // The caller resolves the parent's owner (spec U2); here alice replies
+    // to herself.
+    let context = translate::Context {
+        parent_owner: Some(owner()),
+    };
+    let status = translate::try_status_with(&child, &author(), BASE, &context).unwrap();
     let in_reply_to = status["in_reply_to_id"].as_str().expect("a parent id");
     assert_eq!(
         brolly_mastodon::status_id::decode(in_reply_to).unwrap().0,

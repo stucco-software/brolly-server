@@ -207,6 +207,34 @@ pub(crate) async fn local_author(state: &AppState, actor: &str) -> Option<transl
     Some(author_for(state, &user).await)
 }
 
+/// The local, active member a note's `inReplyTo` names by its host, if any
+/// (spec U2).
+async fn parent_owner(state: &AppState, note: &Value) -> Option<uuid::Uuid> {
+    let parent = note["inReplyTo"].as_str()?;
+    let host = parent.strip_prefix("https://")?.split('/').next()?;
+    let username = extract::subdomain_user(host, &state.base_domain)?;
+    db::find_by_username(&state.pool, &username)
+        .await
+        .ok()
+        .flatten()
+        .filter(User::is_active)
+        .map(|user| user.id)
+}
+
+/// Render a stored note as a Status, with what the server resolves about it:
+/// the parent's owner, so a reply to someone else names them (spec U2).
+/// Every status this surface answers goes through here.
+pub(crate) async fn render(
+    state: &AppState,
+    note: &Value,
+    author: &translate::Author,
+) -> Option<Value> {
+    let context = translate::Context {
+        parent_owner: parent_owner(state, note).await,
+    };
+    translate::try_status_with(note, author, &state.base_domain, &context)
+}
+
 // --- instance ------------------------------------------------------------------
 
 async fn counts(state: &AppState) -> (i64, i64) {
@@ -699,7 +727,7 @@ pub async fn home_timeline(
     let mut statuses = Vec::with_capacity(rows.len());
     for row in rows {
         if let Some(author) = local_author(&state, &row.author_actor).await
-            && let Some(status) = translate::try_status(&row.note, &author, &state.base_domain)
+            && let Some(status) = render(&state, &row.note, &author).await
         {
             statuses.push(status);
         }
@@ -740,7 +768,7 @@ pub async fn public_timeline(
     let mut statuses = Vec::with_capacity(rows.len());
     for row in rows {
         if let Some(author) = local_author(&state, &row.author_actor).await
-            && let Some(status) = translate::try_status(&row.note, &author, &state.base_domain)
+            && let Some(status) = render(&state, &row.note, &author).await
         {
             statuses.push(status);
         }
@@ -818,7 +846,7 @@ pub async fn status(
     }
 
     let author = author_for(&state, &user).await;
-    match translate::try_status(&note, &author, &state.base_domain) {
+    match render(&state, &note, &author).await {
         Some(status) => Json(status).into_response(),
         None => not_found(),
     }
@@ -1441,7 +1469,7 @@ pub async fn create_status(
     }
 
     let author = author_for(&state, &user).await;
-    match translate::try_status(&note, &author, &state.base_domain) {
+    match render(&state, &note, &author).await {
         Some(status) => (StatusCode::OK, Json(status)).into_response(),
         None => error(StatusCode::INTERNAL_SERVER_ERROR, "Could not render status"),
     }
@@ -1522,7 +1550,7 @@ pub async fn delete_status(
     }
 
     let author = author_for(&state, &user).await;
-    match translate::try_status(&note, &author, &state.base_domain) {
+    match render(&state, &note, &author).await {
         Some(status) => (StatusCode::OK, Json(status)).into_response(),
         None => error(StatusCode::INTERNAL_SERVER_ERROR, "Could not render status"),
     }
