@@ -873,3 +873,470 @@ pub mod seam {
         fail.as_ref().and_then(|map| map.get(&member).cloned())
     }
 }
+
+// --- restore (spec M5) -----------------------------------------------------------------
+
+/// Restore's refusals and failures, worded for the console (spec M11).
+pub const CANT_RESTORE: &str = "this can't be restored";
+pub const HELD_GONE: &str = "the member deleted the held copy; nothing to restore";
+pub const OCCUPIED: &str = "the author has a post there now; nothing was restored";
+pub const OVER_QUOTA: &str = "the member's pod is over quota; nothing was restored";
+pub const RESTORE_FAILED: &str = "restore failed; try again";
+
+/// What a restore did.
+#[derive(Debug, Clone)]
+pub struct Restored {
+    pub action_id: Uuid,
+}
+
+/// Why a restore's steps stopped.
+enum RestoreStop {
+    Occupied,
+    OverQuota,
+    Failed(String),
+}
+
+impl RestoreStop {
+    fn detail(&self) -> String {
+        match self {
+            RestoreStop::Occupied => OCCUPIED.into(),
+            RestoreStop::OverQuota => OVER_QUOTA.into(),
+            RestoreStop::Failed(detail) => detail.clone(),
+        }
+    }
+}
+
+/// What a removal can be restored from, checked before anything is
+/// written (spec M5's refusals).
+pub struct Restorable {
+    pub removal: db::ActionRow,
+    pub user: User,
+    pub target: Target,
+    pub held_iri: String,
+}
+
+/// Check a removal can be restored: a `done` `remove_post` with no live
+/// reversal, whose member is still here and whose held copy is there and
+/// still names this action.
+pub async fn restorable(state: &AppState, action_id: Uuid) -> Result<Restorable, ActionError> {
+    let Some(removal) = db::action(&state.pool, action_id).await? else {
+        return Err(ActionError::NotFound);
+    };
+    if removal.action != ActionKind::RemovePost.as_str() || removal.outcome != "done" {
+        return Err(ActionError::refused(CANT_RESTORE));
+    }
+    if db::has_live_reversal(&state.pool, action_id).await? {
+        return Err(ActionError::refused(CANT_RESTORE));
+    }
+    let (Some(target_id), Some(subject), Some(held_iri)) = (
+        removal.target_id,
+        removal.subject_iri.clone(),
+        removal.held_iri.clone(),
+    ) else {
+        return Err(ActionError::refused(CANT_RESTORE));
+    };
+    let Some(user) = brolly_identity::db::find_by_id(&state.pool, target_id)
+        .await
+        .map_err(|_| ActionError::Failed(RESTORE_FAILED.into()))?
+    else {
+        return Err(ActionError::refused(CANT_RESTORE));
+    };
+    let target = classify(state, &subject).await?;
+    if target.user().id != user.id {
+        return Err(ActionError::refused(CANT_RESTORE));
+    }
+    let pod = state
+        .stores
+        .pod(user.id)
+        .map_err(|e| ActionError::Failed(e.to_string()))?;
+    let read = pod.read_store();
+    if read
+        .meta(&held_iri)
+        .map_err(|e| ActionError::Failed(e.to_string()))?
+        .is_none()
+    {
+        return Err(ActionError::refused(HELD_GONE));
+    }
+    if hold::literal(&read, &held_iri, hold::HELD_BY).as_deref() != Some(&action_id.to_string()) {
+        return Err(ActionError::refused(CANT_RESTORE));
+    }
+    Ok(Restorable {
+        removal,
+        user,
+        target,
+        held_iri,
+    })
+}
+
+/// The held content a restore would put back, as JSON, for the
+/// confirmation page.
+pub fn held_content(state: &AppState, restorable: &Restorable) -> Option<Value> {
+    let pod = state.stores.pod(restorable.user.id).ok()?;
+    let read = pod.read_store();
+    match &restorable.target {
+        Target::Note { iri, .. } => read_as(&read, &restorable.held_iri, iri),
+        Target::Record { .. } => brolly_atproto::ingest::read(&read, &restorable.held_iri),
+    }
+}
+
+/// A held RDF copy decoded as the original it was copied from.
+fn read_as(r: &impl PodRead, held: &str, original: &str) -> Option<Value> {
+    let quads: Vec<Quad> = graph_as(r, held, held);
+    if quads.is_empty() {
+        return None;
+    }
+    brolly_domain::faithful::decode(&quads, &NamedNode::new_unchecked(original)).ok()
+}
+
+/// Restore a removed post (spec M5), in a task of its own, awaited.
+pub async fn restore_post(
+    state: &AppState,
+    moderator: &User,
+    action_id: Uuid,
+    why: &str,
+) -> Result<Restored, ActionError> {
+    let (state, moderator, why) = (state.clone(), moderator.clone(), why.to_string());
+    tokio::spawn(async move { restore_post_now(&state, &moderator, action_id, &why).await })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "a restore's task did not finish");
+            Err(ActionError::Failed(RESTORE_FAILED.into()))
+        })
+}
+
+async fn restore_post_now(
+    state: &AppState,
+    moderator: &User,
+    action_id: Uuid,
+    why: &str,
+) -> Result<Restored, ActionError> {
+    let why = reason(why)?;
+    let restorable = restorable(state, action_id).await?;
+    if exists(state, &restorable.target)? {
+        return Err(ActionError::refused(OCCUPIED));
+    }
+    let mut new = NewAction::by(
+        moderator,
+        ActionKind::RestorePost,
+        Some(&restorable.user),
+        &why,
+    );
+    new.subject_iri = Some(restorable.target.iri().to_string());
+    new.held_iri = Some(restorable.held_iri.clone());
+    new.reverses = Some(action_id);
+    new.outcome = Outcome::Pending;
+    let restore_id = {
+        let mut conn = state.pool.acquire().await?;
+        match db::insert_action(&mut conn, &new).await {
+            Ok(id) => id,
+            // The one-reversal index: someone restored it first.
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+                return Err(ActionError::refused(CANT_RESTORE));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let finished = if crate::pod::within_quota(state, &restorable.user, 0).await {
+        restore_steps(state, &restorable, action_id).await
+    } else {
+        Err(RestoreStop::OverQuota)
+    };
+    match finished {
+        Ok(()) => {
+            db::set_outcome(&state.pool, restore_id, Outcome::Done, None).await?;
+            tracing::info!(moderator = %moderator.username, member = %restorable.user.username, iri = restorable.target.iri(), action = %restore_id, "removed post restored");
+            Ok(Restored {
+                action_id: restore_id,
+            })
+        }
+        Err(stop) => {
+            let detail = stop.detail();
+            tracing::warn!(action = %restore_id, error = %detail, "a restore did not complete; the held copy stays");
+            if let Err(e) =
+                db::set_outcome(&state.pool, restore_id, Outcome::Failed, Some(&detail)).await
+            {
+                tracing::error!(error = %e, action = %restore_id, "recording a failed restore failed");
+            }
+            Err(match stop {
+                RestoreStop::Occupied => ActionError::refused(OCCUPIED),
+                RestoreStop::OverQuota => ActionError::refused(OVER_QUOTA),
+                RestoreStop::Failed(_) => ActionError::Failed(RESTORE_FAILED.into()),
+            })
+        }
+    }
+}
+
+/// Every held resource `action` wrote: (held IRI, original IRI).
+fn held_by(r: &impl PodRead, root: &str, action: &str) -> Vec<(String, String)> {
+    let held_prefix = format!("{root}{}", hold::HELD);
+    let mut found: Vec<(String, String)> = r
+        .quads_for_pattern(
+            None,
+            Some(NamedNode::new_unchecked(hold::HELD_BY).as_ref()),
+            Some(
+                oxigraph_model::Literal::new_simple_literal(action)
+                    .as_ref()
+                    .into(),
+            ),
+            None,
+        )
+        .filter_map(Result::ok)
+        .filter_map(|q| match q.subject {
+            oxigraph_model::NamedOrBlankNode::NamedNode(n) => Some(n.into_string()),
+            _ => None,
+        })
+        .filter(|held| held.starts_with(&held_prefix))
+        .filter_map(|held| {
+            let from = hold::literal(r, &held, hold::HELD_FROM)?;
+            Some((held, from))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+async fn restore_steps(
+    state: &AppState,
+    restorable: &Restorable,
+    removal: Uuid,
+) -> Result<(), RestoreStop> {
+    let user = restorable.user.clone();
+    let root = crate::social::root_of(state, &user);
+    let pod = state
+        .stores
+        .pod(user.id)
+        .map_err(|e| RestoreStop::Failed(e.to_string()))?;
+    let action = removal.to_string();
+    match &restorable.target {
+        Target::Note { iri, .. } => {
+            let outbox = webid::outbox(&user.username, &state.base_domain);
+            let actor = webid::actor(&user.username, &state.base_domain);
+            let (iri, root_c, action_c) = (iri.clone(), root.clone(), action.clone());
+            let serial = state.member_locks.lock(user.id).await;
+            let create = crate::member_locks::finish_holding(serial, async move {
+                tokio::task::spawn_blocking(move || {
+                    pod.write(|w| put_note_back(w, &root_c, &outbox, &actor, &iri, &action_c))
+                })
+                .await
+            })
+            .await
+            .map_err(|e| RestoreStop::Failed(e.to_string()))?
+            .map_err(|e| RestoreStop::Failed(e.to_string()))?
+            .map_err(|e| match e {
+                StoreError::Invalid(why) if why == OCCUPIED => RestoreStop::Occupied,
+                e => RestoreStop::Failed(e.to_string()),
+            })?;
+            // The index and reply pointers, as the Create made them.
+            let social = brolly_activitypub::processor::Social {
+                replies: state.mastodon_tier_1,
+                tags: state.mastodon_tier_1,
+            };
+            if let Err(e) = brolly_activitypub::processor::process_instance_with(
+                state.stores.instance(),
+                &create,
+                social,
+            ) {
+                tracing::warn!(error = %e, "re-indexing a restored note failed");
+            }
+            Ok(())
+        }
+        Target::Record {
+            collection, rkey, ..
+        } => {
+            // 1. Blobs back, re-marked, under the lock; released.
+            let held_record = restorable.held_iri.clone();
+            let record = brolly_atproto::ingest::read(&pod.read_store(), &held_record)
+                .ok_or_else(|| RestoreStop::Failed("the held record doesn't read".into()))?;
+            {
+                let (pod, root, action) = (pod.clone(), root.clone(), action.clone());
+                let serial = state.member_locks.lock(user.id).await;
+                crate::member_locks::finish_holding(serial, async move {
+                    tokio::task::spawn_blocking(move || {
+                        pod.write(|w| {
+                            for (held, from) in held_by(&*w, &root, &action) {
+                                if held.starts_with(&format!("{root}{}media/", hold::HELD)) {
+                                    media_back(w, &held, &from)?;
+                                }
+                            }
+                            Ok(())
+                        })
+                    })
+                    .await
+                })
+                .await
+                .map_err(|e| RestoreStop::Failed(e.to_string()))?
+                .map_err(|e| RestoreStop::Failed(e.to_string()))?
+                .map_err(|e| RestoreStop::Failed(e.to_string()))?;
+            }
+            // 2. The create commit, on whichever write path the switch names.
+            let write = brolly_atproto::repo::PlannedWrite::create(
+                collection,
+                Some(rkey),
+                &record,
+                brolly_atproto::record::Validate::Optimistic,
+            )
+            .map_err(|e| RestoreStop::Failed(format!("the record doesn't plan: {e}")))?;
+            let incoming = record.to_string().len();
+            if !crate::pod::within_quota(state, &user, incoming).await {
+                return Err(RestoreStop::OverQuota);
+            }
+            if let Err(response) = crate::xrpc::commit_write(
+                state,
+                &user,
+                vec![write],
+                crate::xrpc::HeadSwap::Plain,
+                incoming,
+            )
+            .await
+            {
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .map(|b| String::from_utf8_lossy(&b).to_string())
+                    .unwrap_or_default();
+                return Err(RestoreStop::Failed(format!(
+                    "the create commit failed: {status} {body}"
+                )));
+            }
+            // 3. The held copies go.
+            let serial = state.member_locks.lock(user.id).await;
+            crate::member_locks::finish_holding(serial, async move {
+                tokio::task::spawn_blocking(move || {
+                    pod.write(|w| {
+                        for (held, _) in held_by(&*w, &root, &action) {
+                            w.remove(&held)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .await
+            })
+            .await
+            .map_err(|e| RestoreStop::Failed(e.to_string()))?
+            .map_err(|e| RestoreStop::Failed(e.to_string()))?
+            .map_err(|e| RestoreStop::Failed(e.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
+/// The note restore's one pod write (spec M5): refuse an occupied path;
+/// media back, re-marked; the carrier back and its outbox entry with its
+/// held received time, delivering to no one; the note and its `.acl`; then
+/// the held copies go. Answers the `Create` to index.
+fn put_note_back(
+    w: &mut PodWrite<'_>,
+    root: &str,
+    outbox: &str,
+    actor: &str,
+    note: &str,
+    action: &str,
+) -> Result<Value, StoreError> {
+    if w.meta(note)?.is_some() {
+        return Err(StoreError::Invalid(OCCUPIED.into()));
+    }
+    let held = held_by(&*w, root, action);
+    let in_hold =
+        |kind: &str, held: &str| held.starts_with(&format!("{root}{}{kind}/", hold::HELD));
+    for (h, from) in &held {
+        if in_hold("media", h) {
+            media_back(w, h, from)?;
+        }
+    }
+    let mut create = None;
+    for (h, from) in &held {
+        if in_hold("activities", h) {
+            let Some(activity) = read_as(&*w, h, from) else {
+                continue;
+            };
+            let received = hold::literal(&*w, h, hold::HELD_RECEIVED)
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(crate::social::now_stamp);
+            brolly_activitypub::inbox::deliver(w, outbox, &activity, &received)
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            acl_back(w, h, from)?;
+            create = Some(activity);
+        }
+    }
+    let mut found = false;
+    for (h, from) in &held {
+        if in_hold("notes", h) && from == note {
+            let quads = graph_as(&*w, h, from);
+            w.put(from, Content::Rdf(&quads))?;
+            acl_back(w, h, from)?;
+            found = true;
+        }
+    }
+    if !found {
+        return Err(StoreError::Invalid("the held note is gone".into()));
+    }
+    // What is there now, which may be the member's edit; the carrier's own
+    // copy when the edit doesn't decode as a note.
+    let restored_note = brolly_store::collection::read_record(&*w, note)
+        .or_else(|| create.as_ref().map(|c: &Value| c["object"].clone()))
+        .unwrap_or_else(|| json!({"id": note}));
+    for (h, _) in &held {
+        w.remove(h)?;
+    }
+    // A carrierless note gets a synthesized Create for the instance's index.
+    Ok(match create {
+        Some(mut create) => {
+            // Index what is there now, which may be the member's edit.
+            create["object"] = restored_note;
+            create
+        }
+        None => json!({
+            "type": "Create",
+            "id": format!("{}activities/{}", root, Uuid::new_v4()),
+            "actor": actor,
+            "to": restored_note.get("to").cloned().unwrap_or_else(|| json!([])),
+            "cc": restored_note.get("cc").cloned().unwrap_or_else(|| json!([])),
+            "published": restored_note.get("published").cloned().unwrap_or(Value::Null),
+            "object": restored_note,
+        }),
+    })
+}
+
+/// A held `.acl` back onto the original.
+fn acl_back(w: &mut PodWrite<'_>, held: &str, from: &str) -> Result<(), StoreError> {
+    let (held_acl, from_acl) = (format!("{held}.acl"), format!("{from}.acl"));
+    if w.meta(&held_acl)?.is_none() {
+        return Ok(());
+    }
+    let quads = graph_as(&*w, &held_acl, &from_acl);
+    w.put(&from_acl, Content::Auxiliary(&quads))?;
+    Ok(())
+}
+
+/// Held media back at its original place, its `.acl` back, and its
+/// description with the upload mark re-made from the held predicates. A
+/// file already there (the member's) is left alone.
+fn media_back(w: &mut PodWrite<'_>, held: &str, from: &str) -> Result<(), StoreError> {
+    let Some(blob) = w.meta(held)?.and_then(|m| m.blob) else {
+        return Ok(());
+    };
+    if w.meta(from)?.is_some() {
+        return Ok(());
+    }
+    w.put(from, Content::Binary(blob))?;
+    acl_back(w, held, from)?;
+    let alt = hold::literal(&*w, held, brolly_domain::vocab::BROLLY_ALT_TEXT);
+    let via =
+        hold::literal(&*w, held, hold::HELD_UPLOADED_VIA).and_then(|via| match via.as_str() {
+            brolly_domain::vocab::BROLLY_VIA_ATPROTO => Some(brolly_store::media::Via::ATProto),
+            brolly_domain::vocab::BROLLY_VIA_MASTODON => Some(brolly_store::media::Via::Mastodon),
+            _ => None,
+        });
+    let mark = via.map(|via| brolly_store::media::Mark {
+        via,
+        uploaded_at: hold::literal(&*w, held, hold::HELD_UPLOADED_AT).and_then(|at| {
+            time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339).ok()
+        }),
+    });
+    let quads = brolly_store::media::description(&*w, from, alt.as_deref(), mark.as_ref())?;
+    if !quads.is_empty() {
+        w.set_description(from, &quads)?;
+    }
+    Ok(())
+}

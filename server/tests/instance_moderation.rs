@@ -1426,3 +1426,248 @@ async fn a_suspended_authors_record_can_be_removed() {
     assert!(brolly_atproto::ingest::read(&pod.read_store(), &record_iri(&bob, RKEY)).is_none());
     assert!(exists_in_pod(&h, &bob, &held_record(&bob, RKEY)));
 }
+
+// --- Task 3.4: restoring -----------------------------------------------------------
+
+async fn restore(
+    h: &Harness,
+    keeper: &Member,
+    action: uuid::Uuid,
+) -> Result<moderation::Restored, ActionError> {
+    let keeper = user_of(h, keeper).await;
+    moderation::restore_post(&h.state, &keeper, action, "on appeal").await
+}
+
+fn refused_with(result: Result<moderation::Restored, ActionError>, sentence: &str) {
+    match result {
+        Err(ActionError::Refused(why)) => assert_eq!(why, sentence),
+        other => panic!("expected {sentence:?}, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_restored_note_answers_by_its_old_id_and_is_not_redelivered() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    let status = post_status(&h, &bob, "status=come+back&visibility=public").await;
+    let removed = remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    let restored = restore(&h, &keeper, removed.action_id).await.unwrap();
+    for token in [Some(bob.token.as_str()), Some(alice.token.as_str()), None] {
+        let reply = get(&h, &format!("/api/v1/statuses/{}", sid(&status)), token).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+    let home = get(&h, "/api/v1/timelines/home", Some(&alice.token)).await;
+    assert!(!home.ids().contains(&sid(&status)), "not redelivered");
+    assert!(
+        !exists_in_pod(&h, &bob, &held_note(&bob, &status)),
+        "the hold is empty again"
+    );
+    let row = mdb::action(&h.db.pool, restored.action_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.action.as_str(), row.outcome.as_str()),
+        ("restore_post", "done")
+    );
+    assert_eq!(row.reverses, Some(removed.action_id));
+}
+
+#[tokio::test]
+async fn a_restored_note_is_back_in_account_statuses_and_its_author_can_delete_it() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let media = upload(&h, &bob).await;
+    let status = post_status(
+        &h,
+        &bob,
+        &format!("status=with+media&visibility=public&media_ids[]={media}"),
+    )
+    .await;
+    let removed = remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    restore(&h, &keeper, removed.action_id).await.unwrap();
+    assert!(public_ids(&h).await.contains(&sid(&status)));
+    let uri = format!("/api/v1/accounts/{}/statuses", bob.account_id());
+    assert!(
+        get(&h, &uri, Some(&bob.token))
+            .await
+            .ids()
+            .contains(&sid(&status))
+    );
+    let url = format!("{}media/{media}", root_of(&bob));
+    assert!(exists_in_pod(&h, &bob, &url), "the media is back");
+    // The author's own delete finds its carrier.
+    let deleted = delete(
+        &h,
+        &format!("/api/v1/statuses/{}", sid(&status)),
+        &bob.token,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK);
+    assert!(record(&h, &bob, &iri_of(&status)).is_none());
+    assert!(
+        !get(&h, &uri, Some(&bob.token))
+            .await
+            .ids()
+            .contains(&sid(&status))
+    );
+    assert!(
+        !exists_in_pod(&h, &bob, &url),
+        "and takes the media with it again"
+    );
+}
+
+#[tokio::test]
+async fn a_restored_record_is_recommitted() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let (bob, cookie) = repo_member(&h, "bob").await;
+    create_record(&h, &cookie, RKEY, a_post("recommitted")).await;
+    let removed = remove(&h, &keeper, &bob, &record_iri(&bob, RKEY))
+        .await
+        .unwrap();
+    restore(&h, &keeper, removed.action_id).await.unwrap();
+    let after = get_record(&h, &bob, RKEY).await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.body);
+    assert_eq!(after.json()["value"]["text"], "recommitted");
+    // A fresh commit; the record's CID is its content's, so it is the same
+    // bytes as before.
+    let ops = commit_ops(&h).await;
+    let last = ops.last().unwrap();
+    assert_eq!(last.action, brolly_atproto::firehose::Action::Create);
+    assert_eq!(last.path, format!("{POST_NSID}/{RKEY}"));
+    assert!(!exists_in_pod(&h, &bob, &held_record(&bob, RKEY)));
+}
+
+#[tokio::test]
+async fn restore_refuses_an_occupied_path() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let (bob, cookie) = repo_member(&h, "bob").await;
+    create_record(&h, &cookie, RKEY, a_post("first")).await;
+    let removed = remove(&h, &keeper, &bob, &record_iri(&bob, RKEY))
+        .await
+        .unwrap();
+    create_record(&h, &cookie, RKEY, a_post("second, same place")).await;
+    refused_with(
+        restore(&h, &keeper, removed.action_id).await,
+        moderation::OCCUPIED,
+    );
+    assert!(
+        exists_in_pod(&h, &bob, &held_record(&bob, RKEY)),
+        "the held copy stays"
+    );
+}
+
+#[tokio::test]
+async fn restore_refuses_twice_and_a_failed_removal() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=twice&visibility=public").await;
+    let removed = remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    restore(&h, &keeper, removed.action_id).await.unwrap();
+    refused_with(
+        restore(&h, &keeper, removed.action_id).await,
+        moderation::CANT_RESTORE,
+    );
+
+    let other = post_status(&h, &bob, "status=failing&visibility=public").await;
+    moderation::seam::refuse_delete(bob.id, "refused");
+    let _ = remove(&h, &keeper, &bob, &iri_of(&other)).await;
+    moderation::seam::allow_delete(bob.id);
+    let failed = mdb::actions(&h.db.pool, Some(bob.id), None, 1)
+        .await
+        .unwrap()[0]
+        .id;
+    refused_with(restore(&h, &keeper, failed).await, moderation::CANT_RESTORE);
+}
+
+#[tokio::test]
+async fn restore_of_a_deleted_held_copy_is_refused() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=mine+to+delete&visibility=public").await;
+    let removed = remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    let path = held_note(&bob, &status).replace(&format!("https://bob.{BASE}"), "");
+    let deleted = pod_call(&h, &bob, Some(&bob), "DELETE", &path, None).await;
+    assert!(deleted.status.is_success(), "{}", deleted.body);
+    refused_with(
+        restore(&h, &keeper, removed.action_id).await,
+        moderation::HELD_GONE,
+    );
+}
+
+#[tokio::test]
+async fn an_edited_held_copy_restores_as_edited() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=original+words&visibility=public").await;
+    let removed = remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    // The member edits their held copy.
+    let held = held_note(&bob, &status);
+    let pod = h.stores.pod(bob.id).unwrap();
+    pod.write(|w| {
+        use brolly_store::resources::PodRead;
+        let quads: Vec<oxigraph::model::Quad> = w
+            .quads_for_pattern(
+                None,
+                None,
+                None,
+                Some(oxigraph::model::GraphNameRef::NamedNode(
+                    oxigraph::model::NamedNode::new_unchecked(&held).as_ref(),
+                )),
+            )
+            .filter_map(Result::ok)
+            .map(|q| {
+                let object = match &q.object {
+                    oxigraph::model::Term::Literal(l) if l.value().contains("original words") => {
+                        oxigraph::model::Term::Literal(
+                            oxigraph::model::Literal::new_simple_literal(
+                                l.value().replace("original words", "edited words"),
+                            ),
+                        )
+                    }
+                    other => other.clone(),
+                };
+                oxigraph::model::Quad::new(q.subject, q.predicate, object, q.graph_name)
+            })
+            .collect();
+        w.put(&held, brolly_store::resources::Content::Rdf(&quads))?;
+        Ok(())
+    })
+    .unwrap();
+    restore(&h, &keeper, removed.action_id).await.unwrap();
+    let note = record(&h, &bob, &iri_of(&status)).unwrap();
+    assert!(note.to_string().contains("edited words"), "{note}");
+}
+
+#[tokio::test]
+async fn a_quota_refused_restore_keeps_the_hold() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=big&visibility=public").await;
+    let removed = remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    brolly_identity::db::set_quota(&h.db.pool, bob.id, Some(1), None)
+        .await
+        .unwrap();
+    refused_with(
+        restore(&h, &keeper, removed.action_id).await,
+        moderation::OVER_QUOTA,
+    );
+    assert!(exists_in_pod(&h, &bob, &held_note(&bob, &status)));
+    let log = mdb::actions(&h.db.pool, Some(bob.id), None, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        (log[0].action.as_str(), log[0].outcome.as_str()),
+        ("restore_post", "failed")
+    );
+}
