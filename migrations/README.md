@@ -14,6 +14,7 @@ tracks what applied.
 | `mastodon_*` | `brolly-mastodon` |
 | `media_*` | `brolly-server` |
 | `reports*` | `brolly-server` |
+| `instance_moderation*` | `brolly-server` |
 
 ## Rules
 
