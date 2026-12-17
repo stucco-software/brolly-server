@@ -2818,6 +2818,11 @@ pub(crate) struct Notification {
     pub username: String,
     /// The status it is about, for the activity kinds.
     pub status: Option<String>,
+    /// Instance moderation's entities (spec 2026-12-18, M7): an
+    /// `AccountWarning` under `moderation_warning`, or a `Report` under
+    /// `report` with its target's username under `target`. Their
+    /// `target_account` is rendered with the notification.
+    pub extra: Option<Value>,
 }
 
 /// Every notification `user` has of the `wanted` kinds, newest first, by
@@ -2953,9 +2958,24 @@ pub(crate) async fn notifications_for(
                 time,
                 username,
                 status,
+                extra: None,
             })
         })
         .collect();
+    // Instance moderation's notices (spec 2026-12-18, M7), merged here so
+    // the list, by id, the unread count and the marker all see them.
+    if state.instance_moderation {
+        match crate::moderation::notices_for(state, user).await {
+            Ok(notices) => entries.extend(notices.into_iter().filter(|n| wanted(n.kind))),
+            Err(e) => {
+                tracing::error!(error = %e, "reading moderation notices failed");
+                return Err(error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Notifications unavailable",
+                ));
+            }
+        }
+    }
     if let Some(settings) = settings {
         entries.retain(|n| {
             settings
@@ -2983,6 +3003,11 @@ pub(crate) async fn notifications_for(
         let mut renderer = crate::social::Renderer::new(state, Some(user));
         let mut kept = Vec::with_capacity(entries.len());
         for notification in entries {
+            // The instance's own notices aren't the account's to mute.
+            if notification.extra.is_some() {
+                kept.push(notification);
+                continue;
+            }
             let actor = webid::actor(&notification.username, &state.base_domain);
             if !renderer.hides_notifications(&actor) && !renderer.blocked(&actor).await {
                 kept.push(notification);
@@ -3016,6 +3041,21 @@ pub(crate) async fn render_notification(
         "created_at": millis(&notification.time),
         "account": account,
     });
+    if let Some(extra) = &notification.extra {
+        if let Some(warning) = extra.get("moderation_warning") {
+            let mut warning = warning.clone();
+            warning["target_account"] = rendered["account"].clone();
+            rendered["moderation_warning"] = warning;
+        }
+        if let Some(report) = extra.get("report") {
+            // A report whose target is gone has no notification (M7).
+            let target = renderer.user(extra["target"].as_str()?).await?;
+            let target = renderer.author_of_user(&target).await;
+            let mut report = report.clone();
+            report["target_account"] = translate::account(&target, renderer.base_domain());
+            rendered["report"] = report;
+        }
+    }
     if let Some(status) = &notification.status {
         let (owner, note) = renderer.readable(status).await?;
         let status_author = renderer.author_of_user(&owner).await;

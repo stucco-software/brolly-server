@@ -1506,6 +1506,125 @@ pub async fn finish_account_deletion(state: &AppState, id: Uuid, deleted: bool) 
     }
 }
 
+/// How many of each kind of notice are shown (spec M7).
+const NOTICES: i64 = 50;
+
+/// A time as notification ids carry it: RFC 3339, UTC, nine fraction
+/// digits, so it sorts as text among the existing ids.
+fn notice_time(t: time::OffsetDateTime) -> String {
+    let t = t.to_offset(time::UtcOffset::UTC);
+    brolly_mastodon::settings::fixed_width(
+        &t.format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default(),
+    )
+}
+
+fn millis(t: time::OffsetDateTime) -> String {
+    let t = t.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{}T{:02}:{:02}:{:02}.{:03}Z",
+        t.date(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+        t.millisecond()
+    )
+}
+
+/// A note IRI's Mastodon status id, for `status_ids`.
+fn status_id_of(iri: &str, user: Uuid) -> Option<String> {
+    let note_id = brolly_mastodon::status_id::note_id_from_iri(iri)?;
+    brolly_mastodon::status_id::encode(note_id, user)
+}
+
+/// What `viewer` is told (spec M7): a `moderation_warning` for each `done`
+/// removal, restore, limit, unlimit or unsuspend of them, and for an admin
+/// an `admin.report` for each open report whose reporter and target both
+/// still exist. Newest 50 of each.
+pub(crate) async fn notices_for(
+    state: &AppState,
+    viewer: &User,
+) -> Result<Vec<crate::mastodon_api::Notification>, sqlx::Error> {
+    let mut out = Vec::new();
+    for row in db::warnings_for(&state.pool, viewer.id, NOTICES).await? {
+        let time = notice_time(row.created_at);
+        let action = match row.action.as_str() {
+            "remove_post" => "delete_statuses",
+            "limit" => "silence",
+            _ => "none",
+        };
+        let status_ids: Vec<String> = if row.action == "remove_post" {
+            row.subject_iri
+                .as_deref()
+                .and_then(|iri| status_id_of(iri, viewer.id))
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        out.push(crate::mastodon_api::Notification {
+            id: format!("{time}|moderation_warning|{}", row.id),
+            kind: "moderation_warning",
+            time,
+            username: viewer.username.clone(),
+            status: None,
+            extra: Some(json!({
+                "moderation_warning": {
+                    "id": row.id.to_string(),
+                    "action": action,
+                    "text": row.reason,
+                    "status_ids": status_ids,
+                    "created_at": millis(row.created_at),
+                    "appeal": Value::Null,
+                }
+            })),
+        });
+    }
+    if viewer.is_admin() {
+        for report in db::open_reports(&state.pool, None, NOTICES).await? {
+            // No reporter or no target: nothing Mastodon can show (M7).
+            let (Some(reporter), Some(target_id), Some(target)) = (
+                report.reporter_name.clone(),
+                report.target_id,
+                report.target_name.clone(),
+            ) else {
+                continue;
+            };
+            if report.reporter_id.is_none() {
+                continue;
+            }
+            let time = notice_time(report.created_at);
+            let status_ids: Vec<String> = report
+                .status_iris
+                .iter()
+                .filter_map(|iri| status_id_of(iri, target_id))
+                .collect();
+            out.push(crate::mastodon_api::Notification {
+                id: format!("{time}|admin.report|{}", report.id),
+                kind: "admin.report",
+                time,
+                username: reporter,
+                status: None,
+                extra: Some(json!({
+                    "target": target,
+                    "report": {
+                        "id": report.id.to_string(),
+                        "action_taken": false,
+                        "action_taken_at": Value::Null,
+                        "category": report.category,
+                        "comment": report.comment,
+                        "forwarded": report.forward,
+                        "created_at": millis(report.created_at),
+                        "status_ids": status_ids,
+                        "rule_ids": [],
+                    }
+                })),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Who a viewer doesn't see on the instance's public places (spec M6): a
 /// limited account they don't follow, unless it is them.
 pub struct LimitFilter {

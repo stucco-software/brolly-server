@@ -2871,3 +2871,274 @@ async fn an_old_pending_row_shows_interrupted_with_retry() {
     assert!(log.body.contains("/admin/users/bob/remove?iri="));
     assert!(log.body.contains(">Retry<"));
 }
+
+// --- Task 6.1: notifications ----------------------------------------------------------
+
+async fn notes_of(h: &Harness, m: &Member, query: &str) -> Vec<Value> {
+    let reply = get(h, &format!("/api/v1/notifications{query}"), Some(&m.token)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    reply.json().as_array().unwrap().clone()
+}
+
+fn of_type<'a>(list: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    list.iter().filter(|n| n["type"] == kind).collect()
+}
+
+#[tokio::test]
+async fn the_author_gets_a_moderation_warning() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=bad").await;
+    remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    let list = notes_of(&h, &bob, "").await;
+    let warnings = of_type(&list, "moderation_warning");
+    assert_eq!(warnings.len(), 1, "{list:?}");
+    let warning = &warnings[0]["moderation_warning"];
+    assert_eq!(warning["action"], "delete_statuses");
+    assert_eq!(warning["text"], "rule 1");
+    assert_eq!(warning["status_ids"], json!([sid(&status)]));
+    assert_eq!(warning["target_account"]["id"], bob.account_id());
+    assert_eq!(warning["appeal"], Value::Null);
+    assert_eq!(warnings[0]["account"]["id"], bob.account_id());
+}
+
+#[tokio::test]
+async fn a_limit_warns_silence() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    limit(&h, &keeper, &bob).await;
+    let list = notes_of(&h, &bob, "").await;
+    let warnings = of_type(&list, "moderation_warning");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["moderation_warning"]["action"], "silence");
+    unlimit(&h, &keeper, &bob).await;
+    let list = notes_of(&h, &bob, "").await;
+    let actions: Vec<&Value> = of_type(&list, "moderation_warning")
+        .iter()
+        .map(|n| &n["moderation_warning"]["action"])
+        .collect();
+    assert_eq!(actions, vec![&json!("none"), &json!("silence")]);
+}
+
+#[tokio::test]
+async fn dismissals_resolutions_and_failed_actions_never_warn() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=x").await;
+    let first = file_report(&h, &alice, &bob, &[&status]).await;
+    let second = file_report(&h, &alice, &bob, &[&status]).await;
+    let keeper_user = user_of(&h, &keeper).await;
+    moderation::resolve_report(&h.state, &keeper_user, first, Resolution::Dismissed, "no")
+        .await
+        .unwrap();
+    moderation::resolve_report(&h.state, &keeper_user, second, Resolution::Actioned, "ok")
+        .await
+        .unwrap();
+    for outcome in ["failed", "pending"] {
+        sqlx::query(
+            "INSERT INTO moderation_actions (id, moderator_name, action, target_id, target_name, subject_iri, outcome) \
+             VALUES ($1, 'keeper', 'remove_post', $2, 'bob', $3, $4)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(bob.id)
+        .bind(iri_of(&status))
+        .bind(outcome)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    }
+    let list = notes_of(&h, &bob, "").await;
+    assert!(of_type(&list, "moderation_warning").is_empty(), "{list:?}");
+}
+
+#[tokio::test]
+async fn admins_get_admin_report_until_resolved_with_the_reporter() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=x").await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    let list = notes_of(&h, &keeper, "").await;
+    let reports = of_type(&list, "admin.report");
+    assert_eq!(reports.len(), 1, "{list:?}");
+    assert_eq!(reports[0]["account"]["id"], alice.account_id());
+    let entity = &reports[0]["report"];
+    assert_eq!(entity["id"], report.to_string());
+    assert_eq!(entity["category"], "spam");
+    assert_eq!(entity["comment"], "please look");
+    assert_eq!(entity["status_ids"], json!([sid(&status)]));
+    assert_eq!(entity["target_account"]["id"], bob.account_id());
+    let keeper_user = user_of(&h, &keeper).await;
+    moderation::resolve_report(&h.state, &keeper_user, report, Resolution::Dismissed, "")
+        .await
+        .unwrap();
+    let list = notes_of(&h, &keeper, "").await;
+    assert!(of_type(&list, "admin.report").is_empty());
+}
+
+#[tokio::test]
+async fn members_never_get_admin_report() {
+    let h = on_both().await;
+    admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    let status = post_status(&h, &bob, "status=x").await;
+    file_report(&h, &alice, &bob, &[&status]).await;
+    for m in [&alice, &bob, &carol] {
+        let list = notes_of(&h, m, "").await;
+        assert!(of_type(&list, "admin.report").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_reporters_report_gives_no_notification() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=x").await;
+    file_report(&h, &alice, &bob, &[&status]).await;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(alice.id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let list = notes_of(&h, &keeper, "").await;
+    assert!(of_type(&list, "admin.report").is_empty());
+    // It's still in the queue.
+    let queue = console(&h, &keeper, "GET", "/admin/reports", None).await;
+    assert!(queue.body.contains("a deleted account"));
+}
+
+#[tokio::test]
+async fn moderation_ids_sort_by_time_among_the_rest() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    limit(&h, &keeper, &bob).await;
+    post_status(&h, &alice, "status=hey+%40bob").await;
+    unlimit(&h, &keeper, &bob).await;
+    let list = notes_of(&h, &bob, "").await;
+    let kinds: Vec<&str> = list.iter().map(|n| n["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "moderation_warning",
+            "mention",
+            "moderation_warning",
+            "follow"
+        ],
+        "{list:?}"
+    );
+    let ids: Vec<&str> = list.iter().map(|n| n["id"].as_str().unwrap()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort_by(|a, b| b.cmp(a));
+    assert_eq!(ids, sorted);
+    // types[] picks them out.
+    let only = notes_of(&h, &bob, "?types[]=moderation_warning").await;
+    assert_eq!(only.len(), 2);
+    let none = notes_of(&h, &bob, "?exclude_types[]=moderation_warning").await;
+    assert!(of_type(&none, "moderation_warning").is_empty());
+}
+
+#[tokio::test]
+async fn get_by_id_and_unread_count_see_them() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=x").await;
+    file_report(&h, &alice, &bob, &[&status]).await;
+    limit(&h, &keeper, &bob).await;
+    let list = notes_of(&h, &bob, "").await;
+    let id = list[0]["id"].as_str().unwrap().to_string();
+    let one = get(
+        &h,
+        &format!("/api/v1/notifications/{}", id.replace('|', "%7C")),
+        Some(&bob.token),
+    )
+    .await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    assert_eq!(one.json()["type"], "moderation_warning");
+    assert_eq!(unread(&h, &bob).await, 1);
+    let admin_list = notes_of(&h, &keeper, "").await;
+    let report_id = admin_list[0]["id"].as_str().unwrap().to_string();
+    assert!(report_id.contains("|admin.report|"));
+    let one = get(
+        &h,
+        &format!("/api/v1/notifications/{report_id}"),
+        Some(&keeper.token),
+    )
+    .await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    assert_eq!(unread(&h, &keeper).await, 1);
+}
+
+#[tokio::test]
+async fn both_kinds_dismiss_raw_and_encoded() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=x").await;
+    file_report(&h, &alice, &bob, &[&status]).await;
+    limit(&h, &keeper, &bob).await;
+    let warning = notes_of(&h, &bob, "").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dismissed = post(
+        &h,
+        &format!("/api/v1/notifications/{warning}/dismiss"),
+        &bob.token,
+        "",
+    )
+    .await;
+    assert_eq!(dismissed.status, StatusCode::OK, "{}", dismissed.body);
+    assert!(of_type(&notes_of(&h, &bob, "").await, "moderation_warning").is_empty());
+    let report = of_type(&notes_of(&h, &keeper, "").await, "admin.report")[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dismissed = post(
+        &h,
+        &format!(
+            "/api/v1/notifications/{}/dismiss",
+            report.replace('|', "%7C")
+        ),
+        &keeper.token,
+        "",
+    )
+    .await;
+    assert_eq!(dismissed.status, StatusCode::OK);
+    assert!(of_type(&notes_of(&h, &keeper, "").await, "admin.report").is_empty());
+}
+
+#[tokio::test]
+async fn with_moderation_off_no_new_notification_types_appear() {
+    let h = moderation_off().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=x").await;
+    file_report(&h, &alice, &bob, &[&status]).await;
+    raw_action(&h, "limit", "done", None).await.unwrap();
+    sqlx::query("UPDATE moderation_actions SET target_id = $1")
+        .bind(bob.id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    for m in [&keeper, &bob] {
+        let list = notes_of(&h, m, "").await;
+        assert!(of_type(&list, "admin.report").is_empty());
+        assert!(of_type(&list, "moderation_warning").is_empty());
+    }
+}
