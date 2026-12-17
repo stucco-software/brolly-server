@@ -1649,6 +1649,258 @@ async fn a_token_without_read_scope_reads_as_anonymous() {
     );
 }
 
+/// Overwrite a note's own ACL with one that grants only its owner, as a
+/// member tightening it through Solid would.
+fn owner_only_acl(h: &Harness, owner: uuid::Uuid, note_iri: &str) {
+    use oxigraph::model::{GraphName, NamedNode, NamedOrBlankNode, Quad, Term};
+    let acl = format!("{note_iri}.acl");
+    let auth = format!("{acl}#owner");
+    let quad = |p: &str, o: &str| {
+        Quad::new(
+            NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(&auth)),
+            NamedNode::new_unchecked(p),
+            Term::NamedNode(NamedNode::new_unchecked(o)),
+            GraphName::NamedNode(NamedNode::new_unchecked(&acl)),
+        )
+    };
+    let quads = vec![
+        quad(&format!("{ACL}accessTo"), note_iri),
+        quad(&format!("{ACL}mode"), &format!("{ACL}Read")),
+        quad(&format!("{ACL}mode"), &format!("{ACL}Write")),
+        quad(&format!("{ACL}mode"), &format!("{ACL}Control")),
+        quad(
+            &format!("{ACL}agent"),
+            "https://alice.brolly.test/profile#me",
+        ),
+    ];
+    h.stores
+        .pod(owner)
+        .unwrap()
+        .write(|w| {
+            w.put(&acl, brolly_store::resources::Content::Auxiliary(&quads))
+                .map(|_| ())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_public_note_whose_acl_was_tightened_still_reads_and_a_private_one_does_not() {
+    // Spec U1 step 5: public addressing is the author's stated intent, so an
+    // owner-only ACL on a publicly addressed note still reads anonymously; a
+    // followers-only note given the same ACL stays refused.
+    let h = harness().await;
+    let (alice, _) = a_member(&h, "alice").await;
+    let (_, bob_token) = a_member(&h, "bob").await;
+    bob_follows_alice(&h, alice);
+    let session = a_session(&h, alice).await;
+
+    let (_, public_iri) = publish_outbox(
+        &h,
+        &session,
+        json!(["as:Public"]),
+        json!([]),
+        serde_json::Value::Null,
+    )
+    .await;
+    owner_only_acl(&h, alice, &public_iri);
+    let reply = get_status(&h, &status_of(&public_iri, alice), None).await;
+    assert_eq!(reply.status, StatusCode::OK, "public: {}", reply.body);
+
+    let (_, private_iri) = publish_outbox(
+        &h,
+        &session,
+        json!([brolly_identity::webid::followers("alice", BASE)]),
+        json!([]),
+        serde_json::Value::Null,
+    )
+    .await;
+    owner_only_acl(&h, alice, &private_iri);
+    let id = status_of(&private_iri, alice);
+    assert_eq!(
+        get_status(&h, &id, None).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get_status(&h, &id, Some(&bob_token)).await.status,
+        StatusCode::NOT_FOUND,
+        "the tightened ACL no longer names the follower"
+    );
+}
+
+#[tokio::test]
+async fn the_http_spelling_of_public_reads_anonymously() {
+    let h = harness().await;
+    let (alice, _) = a_member(&h, "alice").await;
+    let session = a_session(&h, alice).await;
+    let (_, note_iri) = publish_outbox(
+        &h,
+        &session,
+        json!(["http://www.w3.org/ns/activitystreams#Public"]),
+        json!([]),
+        serde_json::Value::Null,
+    )
+    .await;
+    let reply = get_status(&h, &status_of(&note_iri, alice), None).await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+    // And with its own ACL gone (pre-ADR 0017), the addressing still decides.
+    strip_own_acl(&h, alice, &status_of(&note_iri, alice));
+    let reply = get_status(&h, &status_of(&note_iri, alice), None).await;
+    assert_eq!(reply.status, StatusCode::OK, "no ACL: {}", reply.body);
+}
+
+#[tokio::test]
+async fn a_note_whose_to_is_a_single_string_is_read_by_its_addressing() {
+    let h = harness().await;
+    let (alice, _) = a_member(&h, "alice").await;
+    let (_, bob_token) = a_member(&h, "bob").await;
+    let (_, carol_token) = a_member(&h, "carol").await;
+    let session = a_session(&h, alice).await;
+
+    let (_, public_iri) = publish_outbox(
+        &h,
+        &session,
+        json!("https://www.w3.org/ns/activitystreams#Public"),
+        json!([]),
+        serde_json::Value::Null,
+    )
+    .await;
+    let reply = get_status(&h, &status_of(&public_iri, alice), None).await;
+    assert_eq!(reply.status, StatusCode::OK, "public: {}", reply.body);
+
+    let (_, direct_iri) = publish_outbox(
+        &h,
+        &session,
+        json!(brolly_identity::webid::actor("bob", BASE)),
+        json!([]),
+        serde_json::Value::Null,
+    )
+    .await;
+    let id = status_of(&direct_iri, alice);
+    strip_own_acl(&h, alice, &id);
+    assert_eq!(
+        get_status(&h, &id, Some(&bob_token)).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_status(&h, &id, Some(&carol_token)).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn an_addressed_webid_reads_a_note_with_no_acl_of_its_own() {
+    // Addressing by WebID, not actor IRI, names the viewer too (spec U1 step 3).
+    let h = harness().await;
+    let (alice, _) = a_member(&h, "alice").await;
+    let (_, bob_token) = a_member(&h, "bob").await;
+    let (_, carol_token) = a_member(&h, "carol").await;
+    let session = a_session(&h, alice).await;
+    let (_, note_iri) = publish_outbox(
+        &h,
+        &session,
+        json!([brolly_identity::webid::webid("bob", BASE)]),
+        json!([]),
+        serde_json::Value::Null,
+    )
+    .await;
+    let id = status_of(&note_iri, alice);
+    strip_own_acl(&h, alice, &id);
+    assert_eq!(
+        get_status(&h, &id, Some(&bob_token)).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_status(&h, &id, Some(&carol_token)).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// A DPoP proof for `method url`, bound to `token`, as a Solid client makes
+/// one (`social_graph.rs`'s shape).
+fn solid_headers(
+    provider_key: &brolly_solid::oidc::keys::ProviderKey,
+    webid: &str,
+    method: &str,
+    url: &str,
+) -> (String, String) {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use p256::ecdsa::signature::Signer;
+    use sha2::Digest;
+    let key = p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).unwrap();
+    let sec1 = key.verifying_key().to_sec1_bytes();
+    let (x, y) = (B64.encode(&sec1[1..33]), B64.encode(&sec1[33..65]));
+    let jkt = brolly_identity::dpop::thumbprint(&brolly_identity::dpop::PublicJwk {
+        kty: "EC".into(),
+        crv: "P-256".into(),
+        x: x.clone(),
+        y: y.clone(),
+    });
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let token = brolly_solid::oidc::tokens::issue_access(
+        provider_key,
+        &format!("https://{BASE}"),
+        webid,
+        "https://tasks.example/client",
+        "openid webid offline_access",
+        &jkt,
+        now,
+    )
+    .unwrap();
+    let header = json!({
+        "alg": "ES256", "typ": "dpop+jwt",
+        "jwk": {"kty": "EC", "crv": "P-256", "x": x, "y": y},
+    });
+    let claims = json!({
+        "htm": method, "htu": url, "jti": uuid::Uuid::new_v4().to_string(), "iat": now,
+        "ath": B64.encode(sha2::Sha256::digest(token.as_bytes())),
+    });
+    let signed = format!(
+        "{}.{}",
+        B64.encode(serde_json::to_vec(&header).unwrap()),
+        B64.encode(serde_json::to_vec(&claims).unwrap())
+    );
+    let signature: p256::ecdsa::Signature = key.sign(signed.as_bytes());
+    (
+        format!("DPoP {token}"),
+        format!("{signed}.{}", B64.encode(signature.to_bytes())),
+    )
+}
+
+#[tokio::test]
+async fn a_solid_viewer_reads_a_followers_only_post_they_follow() {
+    let h = harness().await;
+    let (alice, token) = a_member(&h, "alice").await;
+    a_member(&h, "bob").await;
+    a_member(&h, "carol").await;
+    bob_follows_alice(&h, alice);
+    let id = post_status(&h, &token, "status=hush&visibility=private").await;
+    let key = brolly_solid::oidc::store::load_or_create_key(&h.db.pool)
+        .await
+        .unwrap();
+    let path = format!("/api/v1/statuses/{id}");
+    for (who, expected) in [("bob", StatusCode::OK), ("carol", StatusCode::NOT_FOUND)] {
+        let (authorization, proof) = solid_headers(
+            &key,
+            &brolly_identity::webid::webid(who, BASE),
+            "GET",
+            &format!("https://{BASE}{path}"),
+        );
+        let reply = send(
+            &h,
+            Request::builder()
+                .uri(&path)
+                .header(header::HOST, BASE)
+                .header(header::AUTHORIZATION, authorization)
+                .header("dpop", proof)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(reply.status, expected, "{who}: {}", reply.body);
+    }
+}
+
 // --- replies name their parent's author; content is safe (Tier 1, U2, U3) ---------
 
 #[tokio::test]

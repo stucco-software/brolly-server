@@ -913,7 +913,7 @@ pub async fn status(
     let Some(note) = brolly_store::collection::read_record(&pod.read_store(), &iri) else {
         return not_found();
     };
-    if !crate::social::can_read(&state, &user, &pod, viewer.as_ref(), &iri) {
+    if !crate::social::can_read(&state, &user, &pod, viewer.as_ref(), &iri, &note) {
         return not_found();
     }
 

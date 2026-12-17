@@ -19,7 +19,8 @@ use crate::AppState;
 const NOTES: &str = "/~/notes/";
 
 /// May `viewer` (`None` for anonymous) read the note at `iri`, which lives in
-/// `owner`'s `pod`?
+/// `owner`'s `pod`? `note` is the record the caller already read from there
+/// (it decides the two addressing cases), so it is not read twice.
 ///
 /// 1. The owner always may (ADR 0019), as on the pod.
 /// 2. A note with no ACL of its own predates ADR 0017 (2026-10-05), which
@@ -40,6 +41,7 @@ pub fn can_read(
     pod: &Pod,
     viewer: Option<&User>,
     iri: &str,
+    note: &Value,
 ) -> bool {
     if viewer.is_some_and(|v| v.id == owner.id) {
         return true;
@@ -56,13 +58,11 @@ pub fn can_read(
         return false;
     };
     let is_note = path.starts_with(NOTES);
-    let note = brolly_store::collection::read_record(&read, iri);
-    let addressed_publicly = note.as_ref().is_some_and(translate::addressed_publicly_any);
+    let addressed_publicly = translate::addressed_publicly_any(note);
 
     let direct = acl.as_ref().is_some_and(|a| a.direct);
     if is_note && !direct {
-        return addressed_publicly
-            || viewer.is_some_and(|v| note.as_ref().is_some_and(|n| addresses(state, n, v)));
+        return addressed_publicly || viewer.is_some_and(|v| addresses(state, note, v));
     }
 
     let agent = match viewer {
