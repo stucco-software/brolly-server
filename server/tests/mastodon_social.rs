@@ -584,7 +584,8 @@ async fn an_author_may_reblog_their_own_private_status() {
 async fn reblog_of_a_direct_status_is_422() {
     let h = on().await;
     let bob = member(&h, "bob").await;
-    let id = sid(&post_status(&h, &bob, "status=note%20to%20self&visibility=direct").await);
+    member(&h, "alice").await;
+    let id = sid(&post_status(&h, &bob, "status=%40alice%20hi&visibility=direct").await);
     let reply = post(&h, &format!("/api/v1/statuses/{id}/reblog"), &bob.token, "").await;
     assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
@@ -784,4 +785,130 @@ async fn the_routes_are_off_with_the_switch_off() {
     let favourites = get(&h, "/api/v1/favourites", Some(&alice.token)).await;
     assert_eq!(favourites.status, StatusCode::OK);
     assert_eq!(favourites.json(), json!([]));
+}
+
+// --- Task 4.2: mentions address and reach; the tag timeline -----------------
+
+fn inbox_creates(h: &Harness, member: &Member, note: &str) -> bool {
+    members_of(h, member, &member.inbox()).iter().any(|a| {
+        record(h, member, a).is_some_and(|r| r["object"]["id"] == note || r["object"] == note)
+    })
+}
+
+#[tokio::test]
+async fn a_mention_reaches_a_non_follower_and_links() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &alice, "status=hi%20%40bob").await;
+    assert!(
+        status["content"]
+            .as_str()
+            .unwrap()
+            .contains("u-url mention"),
+        "{}",
+        status["content"]
+    );
+    assert!(inbox_creates(&h, &bob, &iri_of(&status)));
+    let home = get(&h, "/api/v1/timelines/home", Some(&bob.token))
+        .await
+        .json();
+    assert!(
+        home.as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == status["id"])
+    );
+}
+
+#[tokio::test]
+async fn a_mentioned_member_reads_a_private_post_naming_them() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    let id = sid(&post_status(&h, &alice, "status=%40bob%20secret&visibility=private").await);
+    let uri = format!("/api/v1/statuses/{id}");
+    assert_eq!(get(&h, &uri, Some(&bob.token)).await.status, StatusCode::OK);
+    assert_eq!(
+        get(&h, &uri, Some(&carol.token)).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn a_direct_message_reaches_only_the_mentioned() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &alice).await;
+    let status = post_status(&h, &alice, "status=%40bob%20psst&visibility=direct").await;
+    assert_eq!(status["visibility"], "direct");
+    assert!(inbox_creates(&h, &bob, &iri_of(&status)));
+    assert!(!inbox_creates(&h, &carol, &iri_of(&status)));
+}
+
+#[tokio::test]
+async fn direct_without_a_local_mention_is_422() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let reply = post(
+        &h,
+        "/api/v1/statuses",
+        &alice.token,
+        "status=%40nobody%40elsewhere.example%20hi&visibility=direct",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply
+            .body
+            .contains("Direct messages need at least one recipient")
+    );
+}
+
+#[tokio::test]
+async fn mentions_and_tags_render_in_the_status() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &alice, "status=hi%20%40bob%20%23Rust").await;
+    let id = sid(&status);
+    let seen = get(&h, &format!("/api/v1/statuses/{id}"), None)
+        .await
+        .json();
+    assert_eq!(seen["mentions"][0]["acct"], "bob");
+    assert_eq!(seen["mentions"][0]["id"], bob.account_id());
+    assert_eq!(seen["tags"][0]["name"], "rust");
+}
+
+#[tokio::test]
+async fn the_tag_timeline_lists_public_tagged_posts_only() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let public = sid(&post_status(&h, &alice, "status=one%20%23Rust").await);
+    post_status(&h, &alice, "status=two%20%23rust&visibility=unlisted").await;
+    post_status(&h, &alice, "status=three%20%23rust&visibility=private").await;
+    post_status(&h, &alice, "status=four%20%23other").await;
+    let list = get(&h, "/api/v1/timelines/tag/RUST", None).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    assert_eq!(list.ids(), vec![public]);
+    let h = h.switched(false);
+    assert_eq!(
+        get(&h, "/api/v1/timelines/tag/rust", None).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn with_the_switch_off_compose_is_as_before() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &alice, "status=%40bob%20%23rust&visibility=direct").await;
+    assert_eq!(status["content"], "<p>@bob #rust</p>");
+    assert_eq!(status["tags"], json!([]));
+    assert_eq!(status["mentions"], json!([]));
+    assert!(!inbox_creates(&h, &bob, &iri_of(&status)));
 }

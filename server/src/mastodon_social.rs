@@ -639,3 +639,94 @@ pub async fn account_featured_tags(
     }
     stub("[]")
 }
+
+#[derive(Deserialize, Default)]
+pub struct TagQuery {
+    limit: Option<usize>,
+    max_id: Option<String>,
+    only_media: Option<String>,
+}
+
+fn truthy(value: Option<&str>) -> bool {
+    matches!(value, Some("true" | "1" | "on"))
+}
+
+/// The `published` of the note a status id names, as the tag timeline's
+/// cursor.
+async fn published_of(state: &AppState, id: &str) -> Option<String> {
+    let (note_id, owner) = status_id::decode(id)?;
+    let owner = db::find_by_id(&state.pool, owner).await.ok().flatten()?;
+    let iri = status_id::note_iri(&note_id, &owner.username, &state.base_domain);
+    let pod = state.stores.pod(owner.id).ok()?;
+    let note = brolly_store::collection::read_record(&pod.read_store(), &iri)?;
+    note["published"].as_str().map(str::to_string)
+}
+
+/// `GET /api/v1/timelines/tag/{hashtag}` (spec T6): public notes carrying
+/// the tag, newest first, from the index; each page dereferenced from its
+/// authors' pods.
+pub async fn tag_timeline(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(hashtag): Path<String>,
+    Query(query): Query<TagQuery>,
+) -> Response {
+    if !state.mastodon_tier_1 || wrong_host(&state, &headers) {
+        return not_found();
+    }
+    let viewer = match maybe_signed_in(&state, &headers, &method, &uri, None).await {
+        Ok(viewer) => viewer,
+        Err(refused) => return refused,
+    };
+    let tag = brolly_mastodon::mention::tag_name(&hashtag);
+    let limit = crate::mastodon_api::page_limit(query.limit);
+    let before = match query.max_id.as_deref() {
+        Some(id) => match published_of(&state, id).await {
+            Some(published) => Some(published),
+            None => return Json(Vec::<Value>::new()).into_response(),
+        },
+        None => None,
+    };
+    let only_media = truthy(query.only_media.as_deref());
+    // With only_media, read a wider window so a page of media posts fills.
+    let window = if only_media { limit * 4 } else { limit };
+    let iris = brolly_store::index::public_note_iris_tagged(
+        state.stores.instance(),
+        &tag,
+        window,
+        before.as_deref(),
+    );
+    let mut renderer = Renderer::new(&state, viewer.as_ref());
+    let mut statuses = Vec::new();
+    for (iri, _) in iris {
+        if statuses.len() == limit {
+            break;
+        }
+        let Some((owner, note)) = renderer.readable(&iri).await else {
+            continue;
+        };
+        if only_media && note["attachment"].as_array().is_none_or(Vec::is_empty) {
+            continue;
+        }
+        let author = renderer.author_of_user(&owner).await;
+        if let Some(status) = renderer.status(&note, &author).await {
+            statuses.push(status);
+        }
+    }
+    let next = (statuses.len() == limit)
+        .then(|| {
+            statuses
+                .last()
+                .and_then(|s| s["id"].as_str().map(str::to_string))
+        })
+        .flatten()
+        .map(|last| {
+            format!(
+                "https://{}/api/v1/timelines/tag/{tag}?limit={limit}&max_id={last}",
+                state.base_domain
+            )
+        });
+    with_links(Json(statuses).into_response(), next, None)
+}

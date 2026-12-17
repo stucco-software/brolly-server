@@ -445,3 +445,35 @@ impl<'a> Renderer<'a> {
         self.status(&row.note, &author).await
     }
 }
+
+/// The active local members `text` mentions (spec T6): one query for every
+/// candidate written in the local form.
+pub async fn resolve_mentions(
+    state: &AppState,
+    text: &str,
+) -> Vec<brolly_mastodon::mention::LocalMention> {
+    let mut names: Vec<String> = brolly_mastodon::mention::scan(text)
+        .mentions
+        .into_iter()
+        .filter(|c| c.is_local_form(&state.base_domain))
+        .map(|c| c.username)
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    sqlx::query_as::<_, (String,)>(
+        "SELECT username FROM users WHERE username = ANY($1) AND status = 'active'",
+    )
+    .bind(&names)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|(username,)| brolly_mastodon::mention::LocalMention {
+        actor: webid::actor(&username, &state.base_domain),
+        username,
+    })
+    .collect()
+}

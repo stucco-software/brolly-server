@@ -732,6 +732,36 @@ fn addressed_inboxes(state: &AppState, actor: &str, activity: &Value) -> Vec<Str
     inboxes
 }
 
+/// Is this activity for the author's followers (Mastodon Tier 1, spec T6)?
+/// Yes when it, or the object it carries, addresses the followers
+/// collection or the public, and when it carries no addressing at all (a
+/// Solid client's bare activity, delivered to followers as before). A
+/// direct message, addressed to named actors only, is not: delivering it
+/// to every follower's inbox would put it in their home timelines.
+fn for_followers(actor: &str, activity: &Value) -> bool {
+    let followers = format!("{}/followers", actor.trim_end_matches("/actor"));
+    let object = activity.get("object").filter(|o| o.is_object());
+    let mut addressed = false;
+    for value in [Some(activity), object].into_iter().flatten() {
+        for field in ["to", "cc"] {
+            let entries: Vec<&str> = match value.get(field) {
+                Some(Value::String(s)) => vec![s.as_str()],
+                Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+                Some(_) => Vec::new(),
+                None => continue,
+            };
+            addressed = true;
+            if entries
+                .iter()
+                .any(|e| *e == followers || brolly_mastodon::translate::is_public(e))
+            {
+                return true;
+            }
+        }
+    }
+    !addressed
+}
+
 /// Which inboxes this activity is for.
 ///
 /// With Mastodon Tier 1 (spec T3, T4, T6): a `Like` goes to the note's
@@ -794,10 +824,14 @@ fn recipients(
         }
     }
 
-    let mut inboxes: Vec<String> = follows::followers(author_pod, actor)
-        .into_iter()
-        .map(|follower| inbox_for(&follower))
-        .collect();
+    let mut inboxes: Vec<String> = if !tier_1 || for_followers(actor, activity) {
+        follows::followers(author_pod, actor)
+            .into_iter()
+            .map(|follower| inbox_for(&follower))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // A Follow, Like or Delete also goes to whoever it is *about*, who is
     // usually not a follower — that is the whole point of the notification.

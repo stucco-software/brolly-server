@@ -1535,15 +1535,35 @@ pub async fn create_status(
         None => None,
     };
 
+    let text = form.status.unwrap_or_default();
+    // Mastodon Tier 1 (spec T6, T13): the mentioned members, resolved in one
+    // query, and the member's posting defaults from their pod.
+    let (mentions, preferences) = if state.mastodon_tier_1 {
+        let preferences = {
+            let root = crate::social::root_of(&state, &user);
+            crate::social::mastodon_settings(&pod.read_store(), &root).preferences
+        };
+        (
+            crate::social::resolve_mentions(&state, &text).await,
+            preferences,
+        )
+    } else {
+        (Vec::new(), Default::default())
+    };
     let composition = compose::Composition {
-        text: form.status.unwrap_or_default(),
+        text,
         spoiler_text: form.spoiler_text.unwrap_or_default(),
-        sensitive: form.sensitive.unwrap_or(false),
-        language: form.language,
-        visibility: form.visibility.unwrap_or_else(|| "public".into()),
+        sensitive: form.sensitive.or(preferences.sensitive).unwrap_or(false),
+        language: form.language.or(preferences.language),
+        visibility: form
+            .visibility
+            .or(preferences.visibility)
+            .unwrap_or_else(|| "public".into()),
         in_reply_to: in_reply_to_iri,
         attachments,
-        ..Default::default()
+        tier_1: state.mastodon_tier_1,
+        mentions,
+        base_domain: state.base_domain.clone(),
     };
 
     if let Err(e) = compose::validate(&composition) {
@@ -1591,8 +1611,9 @@ pub async fn create_status(
         }
     }
 
-    let author = author_for(&state, &user).await;
-    match render(&state, &note, &author).await {
+    let mut renderer = crate::social::Renderer::new(&state, Some(&user));
+    let author = renderer.author_of_user(&user).await;
+    match renderer.status(&note, &author).await {
         Some(status) => (StatusCode::OK, Json(status)).into_response(),
         None => error(StatusCode::INTERNAL_SERVER_ERROR, "Could not render status"),
     }
@@ -2630,6 +2651,10 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
         .route("/api/v1/accounts/{id}/unfollow", post(unfollow_account))
         .route("/api/v1/timelines/home", get(home_timeline))
         .route("/api/v1/timelines/public", get(public_timeline))
+        .route(
+            "/api/v1/timelines/tag/{hashtag}",
+            only(get(crate::mastodon_social::tag_timeline), &[Method::GET]),
+        )
         .route("/api/v1/statuses/{id}", get(status).delete(delete_status))
         .route("/api/v1/statuses", post(create_status))
         .route("/api/v1/media", upload.clone())
