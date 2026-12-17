@@ -210,6 +210,11 @@ pub(crate) async fn author_for(state: &AppState, user: &User) -> translate::Auth
         author.following_count = active[followers_len..].iter().filter(|a| **a).count() as u64;
         author.created_at = created_at(state, user).await;
     }
+    // Instance moderation (spec M6): limited, for everyone but the account
+    // itself, which callers that know the viewer clear.
+    if state.instance_moderation {
+        author.limited = crate::moderation::limited(state).await.contains(&user.id);
+    }
     author
 }
 
@@ -373,7 +378,9 @@ pub async fn verify_credentials(
         Ok(member) => member,
         Err(refused) => return refused,
     };
-    let author = author_for(&state, &user).await;
+    let mut author = author_for(&state, &user).await;
+    // The account itself never reads as limited (spec M6).
+    author.limited = false;
     let mut account = translate::account(&author, &state.base_domain);
     // `source` appears only on your own account, and clients read it to
     // populate the preferences panel.
@@ -412,6 +419,8 @@ pub async fn verify_credentials(
 pub async fn account(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     Path(id): Path<String>,
 ) -> Response {
     if wrong_host(&state, &headers) {
@@ -422,7 +431,17 @@ pub async fn account(
     };
     match db::find_by_id(&state.pool, user_id).await {
         Ok(Some(user)) if user.is_active() => {
-            let author = author_for(&state, &user).await;
+            let mut author = author_for(&state, &user).await;
+            // Instance moderation (spec M6): the account itself, signed in,
+            // doesn't read as limited. A credential that doesn't verify is
+            // anonymous here, as this route never refused one.
+            if author.limited
+                && let Ok(Some((viewer, _, _))) =
+                    optional_viewer(&state, &headers, &method, &uri).await
+                && viewer.id == user.id
+            {
+                author.limited = false;
+            }
             Json(translate::account(&author, &state.base_domain)).into_response()
         }
         _ => not_found(),
@@ -938,9 +957,18 @@ pub async fn public_timeline(
             Ok(viewer) => viewer.map(|(user, _, _)| user),
             Err(refused) => return refused,
         }
+    } else if state.instance_moderation {
+        // Who follows a limited account (spec M6). A credential that doesn't
+        // verify is anonymous, as this route never refused one off.
+        optional_viewer(&state, &headers, &method, &uri)
+            .await
+            .ok()
+            .flatten()
+            .map(|(user, _, _)| user)
     } else {
         None
     };
+    let limits = crate::moderation::limit_filter(&state, viewer.as_ref()).await;
 
     let iris = match brolly_store::index::public_note_iris(
         state.stores.instance(),
@@ -965,6 +993,11 @@ pub async fn public_timeline(
     let mut renderer = crate::social::Renderer::new(&state, viewer.as_ref());
     let mut statuses = Vec::with_capacity(rows.len());
     for row in rows {
+        // A limited account's posts stay off the public timeline for those
+        // who don't follow it (spec M6).
+        if limits.hides(&row.author_actor) {
+            continue;
+        }
         if let Some(status) = renderer.timeline_row(&row).await {
             statuses.push(status);
         }
@@ -2931,6 +2964,18 @@ pub(crate) async fn notifications_for(
                 .is_none_or(|cleared| n.time > *cleared)
                 && !settings.dismissed.contains(&n.id)
         });
+    }
+    // A limited account's mention, favourite or boost doesn't notify someone
+    // who doesn't follow it (spec 2026-12-18, M6). Applied when read, so
+    // lifting the limit brings them back.
+    if state.instance_moderation {
+        let limits = crate::moderation::limit_filter(state, Some(user)).await;
+        if !limits.is_empty() {
+            entries.retain(|n| {
+                !(matches!(n.kind, "mention" | "favourite" | "reblog")
+                    && limits.hides(&webid::actor(&n.username, &state.base_domain)))
+            });
+        }
     }
     // Blocked accounts never notify; muted ones don't when the mute hides
     // notifications (spec T11).

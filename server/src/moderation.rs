@@ -1433,7 +1433,9 @@ pub async fn unlimit_account(
 /// limited account they don't follow, unless it is them.
 pub struct LimitFilter {
     limited: std::sync::Arc<std::collections::HashSet<Uuid>>,
-    viewer: Option<Uuid>,
+    /// The limited accounts' actor IRIs.
+    actors: std::collections::HashSet<String>,
+    viewer: Option<String>,
     following: std::collections::HashSet<String>,
 }
 
@@ -1442,31 +1444,54 @@ impl LimitFilter {
     pub fn none() -> Self {
         LimitFilter {
             limited: std::sync::Arc::default(),
+            actors: Default::default(),
             viewer: None,
             following: Default::default(),
         }
     }
 
-    /// Is `user` (whose actor is `actor`) hidden from this viewer?
-    pub fn hides(&self, user: Uuid, actor: &str) -> bool {
-        self.limited.contains(&user) && self.viewer != Some(user) && !self.following.contains(actor)
+    /// Is the account behind `actor` hidden from this viewer?
+    pub fn hides(&self, actor: &str) -> bool {
+        self.actors.contains(actor)
+            && self.viewer.as_deref() != Some(actor)
+            && !self.following.contains(actor)
     }
 
     /// Is `user` limited at all?
     pub fn is_limited(&self, user: Uuid) -> bool {
         self.limited.contains(&user)
     }
+
+    /// Does this filter hide anything?
+    pub fn is_empty(&self) -> bool {
+        self.actors.is_empty()
+    }
 }
 
-/// The viewer's [`LimitFilter`]: the limited set, and the viewer's
-/// following read once.
+/// The viewer's [`LimitFilter`]: the limited set, their actors, and the
+/// viewer's following read once.
 pub async fn limit_filter(state: &AppState, viewer: Option<&User>) -> LimitFilter {
     if !state.instance_moderation {
         return LimitFilter::none();
     }
     let limited = limited(state).await;
+    if limited.is_empty() {
+        return LimitFilter::none();
+    }
+    let ids: Vec<Uuid> = limited.iter().copied().collect();
+    let actors = sqlx::query_scalar::<_, String>("SELECT username FROM users WHERE id = ANY($1)")
+        .bind(&ids)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "reading the limited accounts' names failed");
+            Vec::new()
+        })
+        .into_iter()
+        .map(|username| webid::actor(&username, &state.base_domain))
+        .collect();
     let following = match viewer {
-        Some(viewer) if !limited.is_empty() => match state.stores.pod(viewer.id) {
+        Some(viewer) => match state.stores.pod(viewer.id) {
             Ok(pod) => brolly_activitypub::follows::following(
                 &pod.read_store(),
                 &webid::actor(&viewer.username, &state.base_domain),
@@ -1475,11 +1500,12 @@ pub async fn limit_filter(state: &AppState, viewer: Option<&User>) -> LimitFilte
             .collect(),
             Err(_) => Default::default(),
         },
-        _ => Default::default(),
+        None => Default::default(),
     };
     LimitFilter {
         limited,
-        viewer: viewer.map(|v| v.id),
+        actors,
+        viewer: viewer.map(|v| webid::actor(&v.username, &state.base_domain)),
         following,
     }
 }

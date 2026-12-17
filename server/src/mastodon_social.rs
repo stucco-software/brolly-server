@@ -710,6 +710,7 @@ pub async fn tag_timeline(
         before.as_deref(),
     );
     let mut renderer = Renderer::new(&state, viewer.as_ref());
+    let limits = crate::moderation::limit_filter(&state, viewer.as_ref()).await;
     let mut statuses = Vec::new();
     for (iri, _) in iris {
         if statuses.len() == limit {
@@ -718,6 +719,11 @@ pub async fn tag_timeline(
         let Some((owner, note)) = renderer.readable(&iri).await else {
             continue;
         };
+        // A limited account stays off the tag timeline for those who don't
+        // follow it (spec 2026-12-18, M6).
+        if limits.hides(&webid::actor(&owner.username, &state.base_domain)) {
+            continue;
+        }
         if only_media && note["attachment"].as_array().is_none_or(Vec::is_empty) {
             continue;
         }

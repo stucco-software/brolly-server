@@ -50,6 +50,9 @@ pub struct Author {
     pub statuses_count: u64,
     /// The newest shown post's date, `YYYY-MM-DD`.
     pub last_status_at: Option<String>,
+    /// Limited by the instance's moderators (spec 2026-12-18, M6), as the
+    /// viewer sees it: never set for the account itself.
+    pub limited: bool,
 }
 
 /// Every spelling of the public collection that can arrive on the wire.
@@ -224,6 +227,11 @@ pub fn account(author: &Author, base_domain: &str) -> Value {
     // Mastodon Tier 1 (spec T7): real counts, the directory opt-in as
     // `true` or `null`, and the keys clients read. Off, the account above
     // is today's byte for byte.
+    // Instance moderation (spec M6): only when limited, so every other
+    // account is today's byte for byte.
+    if author.limited {
+        account["limited"] = json!(true);
+    }
     if author.tier_1 {
         account["discoverable"] = if author.listed {
             json!(true)

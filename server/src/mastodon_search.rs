@@ -57,6 +57,10 @@ pub async fn directory(
     }
     let limit = query.limit.unwrap_or(40).clamp(1, 80);
     let mut renderer = Renderer::new(&state, viewer.as_ref());
+    // A limited account is left out for those who don't follow it (spec
+    // 2026-12-18, M6), before the offset applies.
+    let limits = crate::moderation::limit_filter(&state, viewer.as_ref()).await;
+    listed.retain(|entry| !limits.hides(&webid::actor(&entry.username, &state.base_domain)));
     let mut accounts = Vec::new();
     for entry in listed.into_iter().skip(query.offset.unwrap_or(0)) {
         if accounts.len() == limit {
@@ -187,6 +191,7 @@ async fn search_accounts(
     } else {
         Vec::new()
     };
+    let limits = crate::moderation::limit_filter(state, Some(viewer)).await;
     let mut out = Vec::new();
     let mut skipped = 0;
     for name in names {
@@ -195,6 +200,11 @@ async fn search_accounts(
         }
         let actor = webid::actor(&name, &state.base_domain);
         if following_only && !followed.contains(&actor) {
+            continue;
+        }
+        // A limited account only by its exact name, for those who don't
+        // follow it (spec 2026-12-18, M6).
+        if name != needle && limits.hides(&actor) {
             continue;
         }
         if renderer.blocked(&actor).await {
@@ -278,6 +288,7 @@ async fn search_statuses(
             .filter(|iri| seen.insert(iri.clone()))
             .collect()
     };
+    let limits = crate::moderation::limit_filter(state, Some(viewer)).await;
     let mut out = Vec::new();
     let mut skipped = 0;
     for iri in candidates {
@@ -287,6 +298,9 @@ async fn search_statuses(
         let Some((owner, note)) = renderer.readable(&iri).await else {
             continue;
         };
+        if limits.hides(&webid::actor(&owner.username, &state.base_domain)) {
+            continue;
+        }
         if author.is_some_and(|a| a != owner.id) {
             continue;
         }

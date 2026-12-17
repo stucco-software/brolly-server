@@ -462,7 +462,9 @@ impl<'a> Renderer<'a> {
         }
         let author = match crate::mastodon_api::local_username(self.state, actor) {
             Some(username) => match self.user(&username).await {
-                Some(user) => Some(crate::mastodon_api::author_for(self.state, &user).await),
+                Some(user) => Some(
+                    self.seen_by_viewer(crate::mastodon_api::author_for(self.state, &user).await),
+                ),
                 None => None,
             },
             None => None,
@@ -477,8 +479,17 @@ impl<'a> Renderer<'a> {
         if let Some(Some(hit)) = self.authors.get(&actor) {
             return hit.clone();
         }
-        let author = crate::mastodon_api::author_for(self.state, user).await;
+        let author = self.seen_by_viewer(crate::mastodon_api::author_for(self.state, user).await);
         self.authors.insert(actor, Some(author.clone()));
+        author
+    }
+
+    /// An account as the viewer sees it: the account itself never reads as
+    /// limited (spec 2026-12-18, M6).
+    fn seen_by_viewer(&self, mut author: translate::Author) -> translate::Author {
+        if self.viewer.as_ref().is_some_and(|v| v.id == author.user_id) {
+            author.limited = false;
+        }
         author
     }
 

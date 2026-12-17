@@ -1730,3 +1730,251 @@ async fn concurrent_misses_query_once() {
     let (a, b) = tokio::join!(moderation::limited(&h.state), moderation::limited(&h.state));
     assert!(std::sync::Arc::ptr_eq(&a, &b), "one query filled both");
 }
+
+// --- Task 4.2: where a limit shows ---------------------------------------------------
+
+async fn tag_ids(h: &Harness, viewer: Option<&Member>) -> Vec<String> {
+    get(
+        h,
+        "/api/v1/timelines/tag/limits",
+        viewer.map(|v| v.token.as_str()),
+    )
+    .await
+    .ids()
+}
+
+async fn public_ids_for(h: &Harness, viewer: &Member) -> Vec<String> {
+    get(h, "/api/v1/timelines/public", Some(&viewer.token))
+        .await
+        .ids()
+}
+
+#[tokio::test]
+async fn a_limited_accounts_posts_leave_the_public_and_tag_timelines_for_non_followers() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = sid(&post_status(&h, &bob, "status=loud%20%23limits").await);
+    limit(&h, &keeper, &bob).await;
+    assert!(!public_ids(&h).await.contains(&status));
+    assert!(!public_ids_for(&h, &alice).await.contains(&status));
+    assert!(!tag_ids(&h, None).await.contains(&status));
+    assert!(!tag_ids(&h, Some(&alice)).await.contains(&status));
+    // Bob still sees his own.
+    assert!(public_ids_for(&h, &bob).await.contains(&status));
+    // The post itself still answers by id.
+    let one = get(
+        &h,
+        &format!("/api/v1/statuses/{status}"),
+        Some(&alice.token),
+    )
+    .await;
+    assert_eq!(one.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_follower_still_sees_them() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    let status = sid(&post_status(&h, &bob, "status=loud%20%23limits").await);
+    limit(&h, &keeper, &bob).await;
+    assert!(public_ids_for(&h, &alice).await.contains(&status));
+    assert!(tag_ids(&h, Some(&alice)).await.contains(&status));
+}
+
+fn account_ids(list: &Value) -> Vec<String> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn discoverable(h: &Harness, m: &Member) {
+    let reply = call(
+        h,
+        "PATCH",
+        "/api/v1/accounts/update_credentials",
+        Some(&m.token),
+        Some("discoverable=true"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+}
+
+#[tokio::test]
+async fn the_directory_and_search_leave_them_out() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bobby = member(&h, "bobby").await;
+    discoverable(&h, &bobby).await;
+    let status = sid(&post_status(&h, &bobby, "status=findable+words").await);
+    limit(&h, &keeper, &bobby).await;
+    h.state.directory.invalidate().await;
+    let list = get(&h, "/api/v1/directory", Some(&alice.token))
+        .await
+        .json();
+    assert!(!account_ids(&list).contains(&bobby.account_id()));
+    let found = get(&h, "/api/v2/search?q=bob&type=accounts", Some(&alice.token))
+        .await
+        .json();
+    assert!(!account_ids(&found["accounts"]).contains(&bobby.account_id()));
+    let found = get(
+        &h,
+        "/api/v2/search?q=findable&type=statuses",
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert!(
+        !found["statuses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == status.as_str())
+    );
+}
+
+#[tokio::test]
+async fn exact_lookup_still_finds_them() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    limit(&h, &keeper, &bob).await;
+    let found = get(&h, "/api/v1/accounts/lookup?acct=bob", None).await;
+    assert_eq!(found.status, StatusCode::OK);
+    assert_eq!(found.json()["id"], bob.account_id());
+    let found = get(&h, "/api/v2/search?q=bob&type=accounts", Some(&alice.token))
+        .await
+        .json();
+    assert_eq!(account_ids(&found["accounts"]), vec![bob.account_id()]);
+}
+
+async fn kinds(h: &Harness, m: &Member) -> Vec<String> {
+    get(h, "/api/v1/notifications", Some(&m.token))
+        .await
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["type"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn unread(h: &Harness, m: &Member) -> i64 {
+    get(h, "/api/v1/notifications/unread_count", Some(&m.token))
+        .await
+        .json()["count"]
+        .as_i64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn their_mention_of_a_non_follower_does_not_notify_in_list_by_id_or_count() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    post_status(&h, &bob, "status=hey+%40alice").await;
+    let before = get(&h, "/api/v1/notifications", Some(&alice.token))
+        .await
+        .json();
+    let id = before[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(before[0]["type"], "mention");
+    limit(&h, &keeper, &bob).await;
+    assert!(!kinds(&h, &alice).await.contains(&"mention".to_string()));
+    let one = get(
+        &h,
+        &format!("/api/v1/notifications/{}", urlencoding(&id)),
+        Some(&alice.token),
+    )
+    .await;
+    assert_eq!(one.status, StatusCode::NOT_FOUND);
+    assert_eq!(unread(&h, &alice).await, 0);
+}
+
+fn urlencoding(s: &str) -> String {
+    s.replace('|', "%7C")
+}
+
+#[tokio::test]
+async fn their_mention_of_a_follower_does() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    limit(&h, &keeper, &bob).await;
+    post_status(&h, &bob, "status=hey+%40alice").await;
+    assert!(kinds(&h, &alice).await.contains(&"mention".to_string()));
+}
+
+#[tokio::test]
+async fn unlimit_brings_the_notification_back() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    limit(&h, &keeper, &bob).await;
+    post_status(&h, &bob, "status=hey+%40alice").await;
+    assert!(!kinds(&h, &alice).await.contains(&"mention".to_string()));
+    unlimit(&h, &keeper, &bob).await;
+    assert!(kinds(&h, &alice).await.contains(&"mention".to_string()));
+}
+
+#[tokio::test]
+async fn the_account_says_limited_to_others_only() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    limit(&h, &keeper, &bob).await;
+    let path = format!("/api/v1/accounts/{}", bob.account_id());
+    assert_eq!(
+        get(&h, &path, Some(&alice.token)).await.json()["limited"],
+        true
+    );
+    assert_eq!(get(&h, &path, None).await.json()["limited"], true);
+    assert!(
+        get(&h, &path, Some(&bob.token))
+            .await
+            .json()
+            .get("limited")
+            .is_none()
+    );
+    let me = get(&h, "/api/v1/accounts/verify_credentials", Some(&bob.token))
+        .await
+        .json();
+    assert!(me.get("limited").is_none());
+    let status = post_status(&h, &bob, "status=mine").await;
+    assert!(status["account"].get("limited").is_none());
+}
+
+#[tokio::test]
+async fn with_moderation_off_limited_is_absent_and_nothing_is_filtered() {
+    let h = moderation_off().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = sid(&post_status(&h, &bob, "status=hey+%40alice+%23limits").await);
+    // A limit row left behind by a switch flipped back off.
+    let mut conn = h.db.pool.acquire().await.unwrap();
+    mdb::limit(&mut conn, bob.id, None).await.unwrap();
+    drop(conn);
+    let path = format!("/api/v1/accounts/{}", bob.account_id());
+    assert!(
+        get(&h, &path, Some(&alice.token))
+            .await
+            .json()
+            .get("limited")
+            .is_none()
+    );
+    assert!(public_ids(&h).await.contains(&status));
+    assert!(tag_ids(&h, Some(&alice)).await.contains(&status));
+    assert!(kinds(&h, &alice).await.contains(&"mention".to_string()));
+}
