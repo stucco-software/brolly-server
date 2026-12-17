@@ -772,7 +772,8 @@ async fn with_moderation_off_nothing_is_refused() {
 use brolly_server::moderation::{self, ActionError};
 
 /// Upload an image as `m`; its media id back.
-async fn upload(h: &Harness, m: &Member) -> String {
+/// A Mastodon upload: its API id and its path segment under `/~/media/`.
+async fn upload(h: &Harness, m: &Member) -> (String, String) {
     let boundary = "----brollytest";
     let body = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\
@@ -794,7 +795,12 @@ async fn upload(h: &Harness, m: &Member) -> String {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK, "upload: {}", reply.body);
-    reply.json()["id"].as_str().unwrap().to_string()
+    let json = reply.json();
+    let url = json["url"].as_str().unwrap();
+    (
+        json["id"].as_str().unwrap().to_string(),
+        url.rsplit('/').next().unwrap().to_string(),
+    )
 }
 
 fn note_id_of(status: &Value) -> String {
@@ -966,21 +972,21 @@ async fn the_attachment_is_copied_then_the_original_goes_with_the_delete() {
     let h = on_both().await;
     let keeper = admin(&h, "keeper").await;
     let bob = member(&h, "bob").await;
-    let media = upload(&h, &bob).await;
+    let (media, slug) = upload(&h, &bob).await;
     let status = post_status(
         &h,
         &bob,
         &format!("status=look&visibility=public&media_ids[]={media}"),
     )
     .await;
-    let url = format!("{}media/{media}", root_of(&bob));
+    let url = format!("{}media/{slug}", root_of(&bob));
     assert!(exists_in_pod(&h, &bob, &url));
     remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
     assert!(
         !exists_in_pod(&h, &bob, &url),
         "the Delete took the composer's media"
     );
-    let held = format!("{}moderation/held/media/{media}", root_of(&bob));
+    let held = format!("{}moderation/held/media/{slug}", root_of(&bob));
     assert!(exists_in_pod(&h, &bob, &held));
     assert_eq!(
         meta_literal(&h, &bob, &held, brolly_solid::hold::HELD_FROM),
@@ -1055,7 +1061,7 @@ async fn a_long_error_is_stored_without_breaking_the_reason_check() {
     let h = on_both().await;
     let keeper = admin(&h, "keeper").await;
     let bob = member(&h, "bob").await;
-    let media = upload(&h, &bob).await;
+    let (media, slug) = upload(&h, &bob).await;
     let status = post_status(
         &h,
         &bob,
@@ -1081,7 +1087,7 @@ async fn a_long_error_is_stored_without_breaking_the_reason_check() {
     assert!(exists_in_pod(
         &h,
         &bob,
-        &format!("{}media/{media}", root_of(&bob))
+        &format!("{}media/{slug}", root_of(&bob))
     ));
     // A retry finds the held copy and completes.
     let retried = remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
@@ -1363,7 +1369,7 @@ async fn media_cleanup_never_deletes_held_media() {
     let h = on_both().await;
     let keeper = admin(&h, "keeper").await;
     let bob = member(&h, "bob").await;
-    let media = upload(&h, &bob).await;
+    let (media, slug) = upload(&h, &bob).await;
     let status = post_status(
         &h,
         &bob,
@@ -1371,7 +1377,7 @@ async fn media_cleanup_never_deletes_held_media() {
     )
     .await;
     remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
-    let held = format!("{}moderation/held/media/{media}", root_of(&bob));
+    let held = format!("{}moderation/held/media/{slug}", root_of(&bob));
     // Held media carries only the held predicates: nothing the cleanup reads.
     let pod = h.stores.pod(bob.id).unwrap();
     assert_eq!(
@@ -1481,7 +1487,7 @@ async fn a_restored_note_is_back_in_account_statuses_and_its_author_can_delete_i
     let h = on_both().await;
     let keeper = admin(&h, "keeper").await;
     let bob = member(&h, "bob").await;
-    let media = upload(&h, &bob).await;
+    let (media, slug) = upload(&h, &bob).await;
     let status = post_status(
         &h,
         &bob,
@@ -1498,7 +1504,7 @@ async fn a_restored_note_is_back_in_account_statuses_and_its_author_can_delete_i
             .ids()
             .contains(&sid(&status))
     );
-    let url = format!("{}media/{media}", root_of(&bob));
+    let url = format!("{}media/{slug}", root_of(&bob));
     assert!(exists_in_pod(&h, &bob, &url), "the media is back");
     // The author's own delete finds its carrier.
     let deleted = delete(
