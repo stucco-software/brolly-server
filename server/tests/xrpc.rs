@@ -3772,6 +3772,9 @@ async fn the_pass_repairs_a_lost_announcement_with_one_sync() {
             dirty: 1,
             synced: 1,
             cleared: 1,
+            // On the sequence the refused announcement rolled back the index
+            // step with it, so the pass rebuilds the index (4d, P7).
+            indexed: usize::from(h.state.media_sync && h.state.one_write_path),
             ..PassReport::default()
         }
     );
