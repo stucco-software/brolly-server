@@ -142,9 +142,26 @@ pub fn note_id_from_iri(iri: &str) -> Option<&str> {
     is_note_id(id).then_some(id)
 }
 
+/// The ULID an IRI this instance minted ends in: a note's, or an activity's
+/// once activities are minted as ULIDs. Paging compares rows by it alone
+/// (spec U5), never by a re-encoded status id, which names an owner.
+pub fn ulid_of(iri: &str) -> Option<&str> {
+    let (_, last) = iri.rsplit_once('/')?;
+    is_note_id(last).then_some(last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ulid_of_reads_the_last_segment_only_when_it_is_one() {
+        let note = new_note_id(1_724_000_000_000, [5; 10]);
+        let iri = note_iri(&note, "bob", "brolly.test");
+        assert_eq!(ulid_of(&iri), Some(note.as_str()));
+        assert_eq!(ulid_of("https://bob.brolly.test/~/notes/not-a-ulid"), None);
+        assert_eq!(ulid_of("no-slash"), None);
+    }
 
     #[test]
     fn the_encoding_is_stable_for_a_known_value() {

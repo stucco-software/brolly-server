@@ -1768,6 +1768,129 @@ async fn an_unlisted_post_is_not_on_the_public_timeline() {
     assert_eq!(get_status(&h, &unlisted, None).await.status, StatusCode::OK);
 }
 
+// --- home timeline paging (Tier 1, U5) -----------------------------------------------
+
+/// GET an API path with a bearer token.
+async fn get_api(h: &Harness, uri: &str, token: &str) -> Reply {
+    send(
+        h,
+        Request::builder()
+            .uri(uri)
+            .header(header::HOST, BASE)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+/// Alice follows bob, and bob posts `n` public statuses. Returns alice's token.
+async fn alice_follows_a_prolific_bob(h: &Harness, n: usize) -> String {
+    let (_, alice_token) = a_member(h, "alice").await;
+    let (bob, bob_token) = a_member(h, "bob").await;
+    h.stores
+        .pod(bob)
+        .unwrap()
+        .write(|w| {
+            brolly_activitypub::follows::put(
+                w,
+                &brolly_identity::webid::actor("bob", BASE),
+                brolly_activitypub::follows::Role::Follower,
+                &brolly_identity::webid::actor("alice", BASE),
+                "2026-01-01T00:00:00.000000000Z",
+                None,
+            )
+        })
+        .unwrap();
+    for i in 0..n {
+        post_status(
+            h,
+            &bob_token,
+            &format!("status=post%20{i}&visibility=public"),
+        )
+        .await;
+    }
+    alice_token
+}
+
+fn ids(page: &Reply) -> Vec<String> {
+    page.json()
+        .as_array()
+        .unwrap_or_else(|| panic!("expected an array: {}", page.body))
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn home_paging_over_other_authors_reaches_page_two() {
+    // The defect: `max_id` was matched by re-encoding each row with the
+    // viewer's uuid, so another author's status never matched and page two
+    // was page one again.
+    let h = harness().await;
+    let token = alice_follows_a_prolific_bob(&h, 25).await;
+
+    let first = ids(&get_api(&h, "/api/v1/timelines/home?limit=20", &token).await);
+    assert_eq!(first.len(), 20);
+    let last = first.last().unwrap();
+    let second = ids(&get_api(
+        &h,
+        &format!("/api/v1/timelines/home?limit=20&max_id={last}"),
+        &token,
+    )
+    .await);
+    assert_eq!(second.len(), 5, "page two: {second:?}");
+    assert!(
+        second.iter().all(|id| !first.contains(id)),
+        "page two repeats page one"
+    );
+}
+
+#[tokio::test]
+async fn home_paging_never_repeats() {
+    let h = harness().await;
+    let token = alice_follows_a_prolific_bob(&h, 25).await;
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut max_id: Option<String> = None;
+    for _ in 0..10 {
+        let uri = match &max_id {
+            Some(id) => format!("/api/v1/timelines/home?limit=7&max_id={id}"),
+            None => "/api/v1/timelines/home?limit=7".to_string(),
+        };
+        let page = ids(&get_api(&h, &uri, &token).await);
+        if page.is_empty() {
+            break;
+        }
+        for id in &page {
+            assert!(!seen.contains(id), "{id} came back on a later page");
+        }
+        max_id = page.last().cloned();
+        seen.extend(page);
+    }
+    assert_eq!(seen.len(), 25, "every post, once");
+
+    // And `since_id` answers only what is newer.
+    let newest = seen[0].clone();
+    let third = seen[2].clone();
+    let newer = ids(&get_api(
+        &h,
+        &format!("/api/v1/timelines/home?since_id={third}"),
+        &token,
+    )
+    .await);
+    assert_eq!(newer, vec![newest, seen[1].clone()]);
+    // `min_id` pages forward from the id: the oldest rows newer than it.
+    let oldest = seen[24].clone();
+    let forward = ids(&get_api(
+        &h,
+        &format!("/api/v1/timelines/home?limit=2&min_id={oldest}"),
+        &token,
+    )
+    .await);
+    assert_eq!(forward, vec![seen[22].clone(), seen[23].clone()]);
+}
+
 // --- deleting a status deletes its media (spec 4, H5) --------------------------------
 
 #[tokio::test]

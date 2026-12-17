@@ -673,6 +673,8 @@ async fn follow_or_unfollow(
 pub struct TimelineQuery {
     limit: Option<usize>,
     max_id: Option<String>,
+    since_id: Option<String>,
+    min_id: Option<String>,
 }
 
 pub(crate) fn page_limit(requested: Option<usize>) -> usize {
@@ -702,27 +704,49 @@ pub async fn home_timeline(
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
     };
 
-    // `max_id` is a status id; the cursor the collection pages on is receipt
-    // time. Translating between them is a lookup of the row it names.
-    let cursor = query.max_id.as_deref().and_then(|id| {
-        let inbox = webid::inbox(&user.username, &state.base_domain);
-        timeline::home(&pod.read_store(), &inbox, MAX_LIMIT * 4, None)
-            .into_iter()
-            .find(|row| {
-                status_id::note_id_from_iri(row.note["id"].as_str().unwrap_or_default())
-                    .and_then(|note| status_id::encode(note, user.id))
-                    .is_some_and(|encoded| encoded == id)
-            })
-            .map(|row| row.cursor)
-    });
-
+    // The ids are status ids; the cursor the collection pages on is receipt
+    // time. Translating between them is a lookup of the row an id names, by
+    // its ULID alone (spec U5): the owner half is the author's, and encoding
+    // every row with the viewer's uuid matched only the viewer's own posts,
+    // so page two was page one again.
     let inbox = webid::inbox(&user.username, &state.base_domain);
-    let rows = timeline::home(
-        &pod.read_store(),
-        &inbox,
-        page_limit(query.limit),
-        cursor.as_deref(),
-    );
+    let limit = page_limit(query.limit);
+    let rows = {
+        let read = pod.read_store();
+        let window = |before: Option<&str>| timeline::home(&read, &inbox, MAX_LIMIT * 4, before);
+        let upper = match query.max_id.as_deref() {
+            Some(max_id) => match cursor_for(&window(None), max_id) {
+                Some(cursor) => Some(cursor),
+                // A `max_id` we can't place ends the scroll. Answering page
+                // one again is the loop this fixes.
+                None => return Json(Vec::<Value>::new()).into_response(),
+            },
+            None => None,
+        };
+        // `min_id` pages forward from the id (the oldest newer rows);
+        // `since_id` is the newest rows newer than it. Either bounds below.
+        let lower = query
+            .min_id
+            .as_deref()
+            .or(query.since_id.as_deref())
+            .and_then(|id| cursor_for(&window(None), id));
+        match lower {
+            Some(lower) => {
+                let mut newer: Vec<_> = window(upper.as_deref())
+                    .into_iter()
+                    .filter(|row| row.cursor.as_str() > lower.as_str())
+                    .collect();
+                if query.min_id.is_some() {
+                    let excess = newer.len().saturating_sub(limit);
+                    newer.drain(..excess);
+                } else {
+                    newer.truncate(limit);
+                }
+                newer
+            }
+            None => timeline::home(&read, &inbox, limit, upper.as_deref()),
+        }
+    };
 
     let mut statuses = Vec::with_capacity(rows.len());
     for row in rows {
@@ -733,6 +757,21 @@ pub async fn home_timeline(
         }
     }
     Json(statuses).into_response()
+}
+
+/// The paging cursor of the row a status id names, compared by ULID alone
+/// (spec U5), against each row's note id. `None` when the id doesn't decode
+/// or no row in `rows` matches.
+pub(crate) fn cursor_for(rows: &[timeline::Row], status: &str) -> Option<String> {
+    let (ulid, _) = status_id::decode(status)?;
+    rows.iter()
+        .find(|row| {
+            row.note["id"]
+                .as_str()
+                .and_then(status_id::ulid_of)
+                .is_some_and(|row_ulid| row_ulid == ulid)
+        })
+        .map(|row| row.cursor.clone())
 }
 
 /// `GET /api/v1/timelines/public` — the server index (ADR 0005 R1).
