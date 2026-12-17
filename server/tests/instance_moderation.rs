@@ -25,11 +25,7 @@ async fn moderation_off() -> Harness {
 #[tokio::test]
 async fn the_migration_adds_the_tables() {
     let h = on_both().await;
-    for table in [
-        "report_evidence",
-        "moderation_actions",
-        "account_limits",
-    ] {
+    for table in ["report_evidence", "moderation_actions", "account_limits"] {
         let (count,): (i64,) = sqlx::query_as(&format!("SELECT count(*) FROM {table}"))
             .fetch_one(&h.db.pool)
             .await
@@ -83,7 +79,12 @@ async fn a_resolution_without_a_time_is_refused() {
         .unwrap();
 }
 
-async fn raw_action(h: &Harness, action: &str, outcome: &str, reverses: Option<uuid::Uuid>) -> Result<uuid::Uuid, sqlx::Error> {
+async fn raw_action(
+    h: &Harness,
+    action: &str,
+    outcome: &str,
+    reverses: Option<uuid::Uuid>,
+) -> Result<uuid::Uuid, sqlx::Error> {
     let id = uuid::Uuid::new_v4();
     sqlx::query(
         "INSERT INTO moderation_actions (id, moderator_name, action, outcome, reverses) VALUES ($1, 'keeper', $2, $3, $4)",
@@ -102,10 +103,250 @@ async fn a_second_live_reversal_is_refused() {
     let h = on_both().await;
     let removal = raw_action(&h, "remove_post", "done", None).await.unwrap();
     // A failed restore doesn't count: a second attempt may follow it.
-    raw_action(&h, "restore_post", "failed", Some(removal)).await.unwrap();
-    raw_action(&h, "restore_post", "pending", Some(removal)).await.unwrap();
+    raw_action(&h, "restore_post", "failed", Some(removal))
+        .await
+        .unwrap();
+    raw_action(&h, "restore_post", "pending", Some(removal))
+        .await
+        .unwrap();
     assert!(
-        raw_action(&h, "restore_post", "done", Some(removal)).await.is_err(),
+        raw_action(&h, "restore_post", "done", Some(removal))
+            .await
+            .is_err(),
         "one live reversal per action"
     );
+}
+
+// --- Task 1.3: moderation_db -----------------------------------------------------
+
+use brolly_server::moderation_db::{self as mdb, ActionKind, NewAction, Outcome, Resolution};
+
+fn days(n: i64) -> time::Duration {
+    time::Duration::days(n)
+}
+
+async fn admin(h: &Harness, username: &str) -> Member {
+    let m = member(h, username).await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(m.id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    m
+}
+
+async fn user_of(h: &Harness, m: &Member) -> brolly_identity::db::User {
+    brolly_identity::db::find_by_id(&h.db.pool, m.id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn resolve_happens_once() {
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = raw_report(&h, &alice, &bob).await;
+    let later = time::OffsetDateTime::now_utc() + days(180);
+    let mut conn = h.db.pool.acquire().await.unwrap();
+    assert!(
+        mdb::resolve(&mut conn, id, Some(alice.id), Resolution::Dismissed, later)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !mdb::resolve(&mut conn, id, Some(alice.id), Resolution::Actioned, later)
+            .await
+            .unwrap()
+    );
+    let row = mdb::report(&h.db.pool, id).await.unwrap().unwrap();
+    assert_eq!(row.resolution.as_deref(), Some("dismissed"));
+    assert_eq!(row.resolver_name.as_deref(), Some("alice"));
+    assert_eq!(mdb::count_open(&h.db.pool).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn purge_removes_only_past_evidence() {
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let due = raw_report(&h, &alice, &bob).await;
+    let kept = raw_report(&h, &alice, &bob).await;
+    let open = raw_report(&h, &alice, &bob).await;
+    let mut conn = h.db.pool.acquire().await.unwrap();
+    for id in [due, kept, open] {
+        mdb::insert_evidence(
+            &mut conn,
+            id,
+            "https://bob.brolly.test/~/notes/x",
+            &json!({"content": "x"}),
+        )
+        .await
+        .unwrap();
+    }
+    let now = time::OffsetDateTime::now_utc();
+    mdb::resolve(&mut conn, due, None, Resolution::Actioned, now - days(1))
+        .await
+        .unwrap();
+    mdb::resolve(&mut conn, kept, None, Resolution::Actioned, now + days(1))
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(mdb::purge_evidence(&h.db.pool, now, 100).await.unwrap(), 1);
+    assert!(mdb::evidence(&h.db.pool, due).await.unwrap().is_empty());
+    assert_eq!(mdb::evidence(&h.db.pool, kept).await.unwrap().len(), 1);
+    assert_eq!(mdb::evidence(&h.db.pool, open).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn deleted_targets_get_a_purge_time() {
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = raw_report(&h, &alice, &bob).await;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(bob.id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let at = time::OffsetDateTime::now_utc() + days(180);
+    assert_eq!(
+        mdb::set_purge_for_deleted_targets(&h.db.pool, at)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        mdb::set_purge_for_deleted_targets(&h.db.pool, at)
+            .await
+            .unwrap(),
+        0,
+        "once"
+    );
+    let row = mdb::report(&h.db.pool, id).await.unwrap().unwrap();
+    assert!(row.resolved_at.is_none(), "it stays open");
+    assert!(row.evidence_purge_after.is_some());
+}
+
+#[tokio::test]
+async fn actions_page_newest_first_and_filter_by_member() {
+    let h = on_both().await;
+    let keeper = user_of(&h, &admin(&h, "keeper").await).await;
+    let bob = user_of(&h, &member(&h, "bob").await).await;
+    let carol = user_of(&h, &member(&h, "carol").await).await;
+    let mut conn = h.db.pool.acquire().await.unwrap();
+    let first = mdb::insert_action(
+        &mut conn,
+        &NewAction::by(&keeper, ActionKind::Limit, Some(&bob), "one"),
+    )
+    .await
+    .unwrap();
+    let second = mdb::insert_action(
+        &mut conn,
+        &NewAction::by(&keeper, ActionKind::Suspend, Some(&carol), "two"),
+    )
+    .await
+    .unwrap();
+    let third = mdb::insert_action(
+        &mut conn,
+        &NewAction::by(&keeper, ActionKind::Unlimit, Some(&bob), "three"),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let all: Vec<_> = mdb::actions(&h.db.pool, None, None, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(all, vec![third, second, first]);
+    let bobs: Vec<_> = mdb::actions(&h.db.pool, Some(bob.id), None, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(bobs, vec![third, first]);
+}
+
+#[tokio::test]
+async fn warnings_skip_reports_and_unfinished_actions() {
+    let h = on_both().await;
+    let keeper = user_of(&h, &admin(&h, "keeper").await).await;
+    let bob = user_of(&h, &member(&h, "bob").await).await;
+    let mut conn = h.db.pool.acquire().await.unwrap();
+    let limit = mdb::insert_action(
+        &mut conn,
+        &NewAction::by(&keeper, ActionKind::Limit, Some(&bob), ""),
+    )
+    .await
+    .unwrap();
+    mdb::insert_action(
+        &mut conn,
+        &NewAction::by(&keeper, ActionKind::DismissReport, Some(&bob), ""),
+    )
+    .await
+    .unwrap();
+    mdb::insert_action(
+        &mut conn,
+        &NewAction::by(&keeper, ActionKind::ResolveReport, Some(&bob), ""),
+    )
+    .await
+    .unwrap();
+    for outcome in [Outcome::Pending, Outcome::Failed] {
+        let mut new = NewAction::by(&keeper, ActionKind::RemovePost, Some(&bob), "");
+        new.outcome = outcome;
+        mdb::insert_action(&mut conn, &new).await.unwrap();
+    }
+    drop(conn);
+    let warned: Vec<_> = mdb::warnings_for(&h.db.pool, bob.id, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(warned, vec![limit]);
+}
+
+#[tokio::test]
+async fn limited_ids_reflects_limit_and_unlimit() {
+    let h = on_both().await;
+    let bob = member(&h, "bob").await;
+    let mut conn = h.db.pool.acquire().await.unwrap();
+    assert!(mdb::limit(&mut conn, bob.id, None).await.unwrap());
+    assert!(!mdb::limit(&mut conn, bob.id, None).await.unwrap());
+    drop(conn);
+    assert_eq!(mdb::limited_ids(&h.db.pool).await.unwrap(), vec![bob.id]);
+    assert!(mdb::is_limited(&h.db.pool, bob.id).await.unwrap());
+    let mut conn = h.db.pool.acquire().await.unwrap();
+    assert!(mdb::unlimit(&mut conn, bob.id).await.unwrap());
+    drop(conn);
+    assert!(mdb::limited_ids(&h.db.pool).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_action_survives_both_accounts_deletion() {
+    let h = on_both().await;
+    let keeper = user_of(&h, &admin(&h, "keeper").await).await;
+    let bob = user_of(&h, &member(&h, "bob").await).await;
+    let mut conn = h.db.pool.acquire().await.unwrap();
+    let id = mdb::insert_action(
+        &mut conn,
+        &NewAction::by(&keeper, ActionKind::Suspend, Some(&bob), "spam"),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(vec![keeper.id, bob.id])
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let row = mdb::action(&h.db.pool, id).await.unwrap().unwrap();
+    assert_eq!((row.moderator_id, row.target_id), (None, None));
+    assert_eq!(row.moderator_name, "keeper");
+    assert_eq!(row.target_name.as_deref(), Some("bob"));
+    assert_eq!(row.reason, "spam");
 }
