@@ -82,31 +82,19 @@ This call is public. `alice`, `@alice` and `alice@id.example.org` all work.
 const alice = await api("/api/v1/accounts/lookup?acct=alice");
 ```
 
-### List the instance's members (stopgap)
+### List the instance's members
 
-There's no member directory yet (Mastodon's `/api/v1/directory` returns 404). Until there is, the public Bluesky endpoint `com.atproto.sync.listRepos` lists every member who has a Bluesky repo. It returns DIDs, so you need one call per member for the handle:
+With the instance's Tier 1 switch on, `/api/v1/directory` lists the members who chose to be listed (they sent `discoverable=true` through `update_credentials`). It is public, like Mastodon's:
 
 ```js
-async function members() {
-  const out = [];
-  let cursor;
-  do {
-    const q = new URLSearchParams({ limit: "100", ...(cursor && { cursor }) });
-    const page = await fetch(`${INSTANCE}/xrpc/com.atproto.sync.listRepos?${q}`).then(r => r.json());
-    for (const { did, active } of page.repos) {
-      if (!active) continue;
-      const { handle } = await fetch(
-        `${INSTANCE}/xrpc/com.atproto.repo.describeRepo?repo=${did}`
-      ).then(r => r.json());
-      out.push({ did, handle, username: handle.split(".")[0] }); // "alice" for /api/v1/accounts/lookup
-    }
-    cursor = page.cursor;
-  } while (cursor);
-  return out;
-}
+const listed = await fetch(`${INSTANCE}/api/v1/directory?order=active&limit=40`).then(r => r.json());
 ```
 
-This list has no opt-out: relays need to crawl every repo, so it includes members who never chose to be listed. Treat it as a stopgap. Don't build a public "members" page on it. The planned directory will list only members who opt in, the way Mastodon's does.
+A member who never chose is not listed, and their Account's `discoverable` is `null`. Don't build a members page on `com.atproto.sync.listRepos`: relays need to crawl every repo, so it includes members who never opted in.
+
+### Search
+
+Signed in, `/api/v2/search?q=…` finds members by username (and, for listed members, by display name), hashtags by prefix, and statuses in your own pod: what you wrote and what was delivered to you. A local status URL or `@user@instance` handle resolves directly.
 
 ### Follow and unfollow
 
@@ -140,12 +128,20 @@ for (const account of pending) {
 
 ### Notifications
 
-Follows and follow requests arrive here:
+Follows and follow requests arrive here, and, with the Tier 1 switch on, mentions, favourites and boosts of your posts:
 
 ```js
 const notes = await api("/api/v1/notifications");
-// [{ type: "follow" | "follow_request", account: {...}, created_at }, ...]
+// [{ type: "follow" | "follow_request" | "mention" | "favourite" | "reblog", account: {...}, status?, created_at }, ...]
 ```
+
+### Favourites, boosts and mentions
+
+With the Tier 1 switch on, `POST /api/v1/statuses/{id}/favourite` and `/reblog` (and their `un…` pairs) work from any client. A favourite is stored as a `Like` in your pod and reaches only the post's author; a boost is an `Announce` your followers see. Mentioning `@user` in a post addresses them, so they receive it whether or not they follow you; a `direct` post must mention someone. Favourites are not Bluesky likes: nothing here writes to your Bluesky repo.
+
+### Blocks and mutes
+
+With the Tier 1 switch on, `/api/v1/accounts/{id}/block`, `/mute` and their undos store your choice in `/~/settings/moderation.ttl` in your pod. A block removes follows both ways and hides each of you from the other everywhere the Mastodon API reads.
 
 ### Post and read
 
