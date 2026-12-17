@@ -76,6 +76,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mastodon_tier_1 = brolly_server::social::MASTODON_TIER_1;
     tracing::info!(mastodon_tier_1, "Mastodon Tier 1");
 
+    // Instance moderation's switch (spec 2026-12-18, M10), read once.
+    let instance_moderation = brolly_server::moderation::INSTANCE_MODERATION;
+    tracing::info!(instance_moderation, "instance moderation");
+
     let data_dir = std::env::var("BROLLY_DATA_DIR").unwrap_or_else(|_| "data".to_string());
     // The ATProto layout's guard installed (stage 4c, H0).
     let stores = brolly_server::open_stores(
@@ -233,6 +237,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         media_sync,
         // Mastodon Tier 1's switch (spec T15).
         mastodon_tier_1,
+        // Instance moderation's switch (spec M10).
+        instance_moderation,
+        limited_cache: Default::default(),
         directory: brolly_server::social::Directory::default(),
         max_blob_bytes,
         relocations: Default::default(),

@@ -34,6 +34,12 @@ pub async fn off() -> Harness {
 }
 
 pub async fn harness(tier_1: bool) -> Harness {
+    harness_with(tier_1, brolly_test_support::instance_moderation()).await
+}
+
+/// The app with both switches named by the test: Tier 1 and instance
+/// moderation (spec 2026-12-18).
+pub async fn harness_with(tier_1: bool, moderation: bool) -> Harness {
     let db = brolly_test_support::postgres().await;
     db::MIGRATOR.run(&db.pool).await.expect("migrations");
     let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
@@ -58,6 +64,8 @@ pub async fn harness(tier_1: bool) -> Harness {
         profile_sync: brolly_test_support::profile_sync(),
         media_sync: brolly_test_support::media_sync(),
         mastodon_tier_1: tier_1,
+        instance_moderation: moderation,
+        limited_cache: Default::default(),
         directory: Default::default(),
         max_blob_bytes: brolly_domain::media::DEFAULT_MAX_BLOB_BYTES,
         relocations: Default::default(),

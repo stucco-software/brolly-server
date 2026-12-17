@@ -83,6 +83,8 @@ async fn harness_with(
         profile_sync: brolly_test_support::profile_sync(),
         media_sync: brolly_test_support::media_sync(),
         mastodon_tier_1: brolly_test_support::mastodon_tier_1(),
+        instance_moderation: brolly_test_support::instance_moderation(),
+        limited_cache: Default::default(),
         directory: Default::default(),
         max_blob_bytes: brolly_domain::media::DEFAULT_MAX_BLOB_BYTES,
         relocations: Default::default(),

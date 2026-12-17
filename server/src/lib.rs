@@ -35,6 +35,8 @@ pub mod mastodon_social;
 pub mod mastodon_state;
 pub mod media;
 pub mod member_locks;
+pub mod moderation;
+pub mod moderation_db;
 pub mod outbox;
 pub mod pod;
 pub mod profile;
@@ -146,6 +148,14 @@ pub struct AppState {
     /// 2026-12-17). `main` sets it from [`social::MASTODON_TIER_1`]; tests
     /// from `BROLLY_TEST_MASTODON_TIER_1=1`.
     pub mastodon_tier_1: bool,
+    /// Whether instance moderation answers (spec 2026-12-18). `main` sets it
+    /// from [`moderation::INSTANCE_MODERATION`]; tests from
+    /// `BROLLY_TEST_INSTANCE_MODERATION=1`. Never a global: the hold's
+    /// enforcement points read it from here.
+    pub instance_moderation: bool,
+    /// The limited accounts, cached for thirty seconds (spec M6). See
+    /// [`moderation::limited`].
+    pub limited_cache: moderation::LimitedCache,
     /// The directory's in-process cache of pod reads (spec T10, D17): never
     /// persisted, rebuilt when older than a minute.
     pub directory: social::Directory,

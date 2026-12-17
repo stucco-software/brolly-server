@@ -45,6 +45,13 @@ pub fn mastodon_tier_1() -> bool {
     std::env::var("BROLLY_TEST_MASTODON_TIER_1").is_ok_and(|value| value == "1")
 }
 
+/// Whether this run turns on instance moderation (spec 2026-12-18):
+/// `BROLLY_TEST_INSTANCE_MODERATION=1`. The switch production flips is
+/// `moderation::INSTANCE_MODERATION`.
+pub fn instance_moderation() -> bool {
+    std::env::var("BROLLY_TEST_INSTANCE_MODERATION").is_ok_and(|value| value == "1")
+}
+
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
