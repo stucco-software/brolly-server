@@ -1070,3 +1070,120 @@ fn count_in_counts_and_dates_what_a_profile_shows() {
         3
     );
 }
+
+// --- the recipient's side of an Undo (T4) ----------------------------------------
+
+fn member_with(pod: &Pod, activity: &Value, undo: bool) -> Result<(), ProcessError> {
+    pod.write(|w| {
+        Ok(processor::process_member_with(
+            w,
+            ALICE_INBOX,
+            ALICE_OUTBOX,
+            activity,
+            "2026-01-01T00:00:02Z",
+            undo,
+        ))
+    })
+    .map_err(ProcessError::from)
+    .flatten()
+}
+
+fn bobs_like() -> Value {
+    json!({
+        "type": "Like",
+        "id": "https://bob.brolly.test/~/activities/like-1",
+        "actor": BOB_ACTOR,
+        "object": "https://alice.brolly.test/~/notes/1",
+    })
+}
+
+fn undo_of(actor_host: &str, object: &str) -> Value {
+    json!({
+        "type": "Undo",
+        "id": format!("https://{actor_host}/~/activities/undo-1"),
+        "actor": format!("https://{actor_host}/actor"),
+        "object": object,
+    })
+}
+
+#[test]
+fn an_undo_removes_the_carried_like() {
+    let (_dir, stores) = stores();
+    let pod = stores.pod(uuid::Uuid::new_v4()).unwrap();
+    member_with(&pod, &bobs_like(), true).unwrap();
+    member_with(
+        &pod,
+        &undo_of(
+            "bob.brolly.test",
+            "https://bob.brolly.test/~/activities/like-1",
+        ),
+        true,
+    )
+    .unwrap();
+    assert!(inbox::members(&pod.read_store(), ALICE_INBOX).is_empty());
+}
+
+#[test]
+fn an_undo_by_someone_else_removes_nothing() {
+    let (_dir, stores) = stores();
+    let pod = stores.pod(uuid::Uuid::new_v4()).unwrap();
+    member_with(&pod, &bobs_like(), true).unwrap();
+    member_with(
+        &pod,
+        &undo_of(
+            "mallory.brolly.test",
+            "https://bob.brolly.test/~/activities/like-1",
+        ),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        inbox::members(&pod.read_store(), ALICE_INBOX),
+        ["https://bob.brolly.test/~/activities/like-1"]
+    );
+}
+
+#[test]
+fn an_undo_of_a_follow_is_untouched() {
+    let (_dir, stores) = stores();
+    let pod = stores.pod(uuid::Uuid::new_v4()).unwrap();
+    let follow = json!({
+        "type": "Follow",
+        "id": "https://bob.brolly.test/~/activities/follow-1",
+        "actor": BOB_ACTOR,
+        "object": "https://alice.brolly.test/actor",
+    });
+    member_with(&pod, &follow, true).unwrap();
+    member_with(
+        &pod,
+        &undo_of(
+            "bob.brolly.test",
+            "https://bob.brolly.test/~/activities/follow-1",
+        ),
+        true,
+    )
+    .unwrap();
+    let members = inbox::members(&pod.read_store(), ALICE_INBOX);
+    assert_eq!(
+        members.len(),
+        2,
+        "the Follow and its Undo, as today: {members:?}"
+    );
+}
+
+#[test]
+fn undo_off_stores_the_undo_as_today() {
+    let (_dir, stores) = stores();
+    let pod = stores.pod(uuid::Uuid::new_v4()).unwrap();
+    member_with(&pod, &bobs_like(), false).unwrap();
+    member_with(
+        &pod,
+        &undo_of(
+            "bob.brolly.test",
+            "https://bob.brolly.test/~/activities/like-1",
+        ),
+        false,
+    )
+    .unwrap();
+    assert_eq!(inbox::members(&pod.read_store(), ALICE_INBOX).len(), 2);
+}

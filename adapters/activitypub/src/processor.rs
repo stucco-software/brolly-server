@@ -86,7 +86,43 @@ pub fn process_member(
     activity: &Value,
     received_at: &str,
 ) -> Result<(), ProcessError> {
+    process_member_with(w, inbox, outbox, activity, received_at, false)
+}
+
+/// [`process_member`], with Mastodon Tier 1's recipient-side `Undo` (spec
+/// T4) when `undo` is set: an `Undo` whose actor owns the undone activity
+/// (same origin, as for `Delete`) and whose undone `Like` or `Announce` is
+/// carried in this inbox removes that copy, and is not stored itself. An
+/// `Undo` naming nothing carried is a no-op. An `Undo` of anything else (a
+/// `Follow`, which the follow lifecycle reads) is stored as before.
+pub fn process_member_with(
+    w: &mut PodWrite<'_>,
+    inbox: &str,
+    outbox: &str,
+    activity: &Value,
+    received_at: &str,
+    undo: bool,
+) -> Result<(), ProcessError> {
     let actor = owning_actor(activity)?;
+    if undo && activity["type"] == "Undo" {
+        let Some(target) = activity["object"].as_str() else {
+            return Ok(());
+        };
+        let carried = inbox::received_at(&*w, inbox, target).is_some();
+        let stored = carried.then(|| inbox::read_activity(&*w, target)).flatten();
+        match stored {
+            Some(stored)
+                if same_origin(target, actor)
+                    && stored["actor"].as_str() == Some(actor)
+                    && matches!(stored["type"].as_str(), Some("Like" | "Announce")) =>
+            {
+                inbox::remove(w, inbox, target)?;
+                return Ok(());
+            }
+            Some(_) => {}
+            None => return Ok(()),
+        }
+    }
     if activity["type"] == "Delete" {
         // Remove only what delivery put there: a graph on the actor's origin
         // that arrived as the embedded object of one of the actor's activities,

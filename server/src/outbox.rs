@@ -863,8 +863,13 @@ async fn deliver_locally(state: &AppState, inbox: &str, activity: &Value, receiv
     let outbox = webid::outbox(&user.username, &state.base_domain);
     match pod
         .write(|w| {
-            Ok(processor::process_member(
-                w, inbox, &outbox, activity, received,
+            Ok(processor::process_member_with(
+                w,
+                inbox,
+                &outbox,
+                activity,
+                received,
+                state.mastodon_tier_1,
             ))
         })
         .map_err(ProcessError::from)
