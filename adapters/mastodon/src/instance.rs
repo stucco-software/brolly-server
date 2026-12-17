@@ -38,16 +38,25 @@ pub const EMPTY_READS: &[(&str, &str)] = &[
     ("/api/v2/filters", "[]"),
     ("/api/v1/announcements", "[]"),
     ("/api/v1/bookmarks", "[]"),
-    ("/api/v1/favourites", "[]"),
     ("/api/v1/trends/tags", "[]"),
     ("/api/v1/trends/statuses", "[]"),
     ("/api/v1/trends/links", "[]"),
-    ("/api/v1/conversations", "[]"),
     ("/api/v2/suggestions", "[]"),
     ("/api/v1/scheduled_statuses", "[]"),
-    // An object, not an array — clients index into it by timeline name.
-    ("/api/v1/markers", "{}"),
 ];
+
+/// What `/api/v1/favourites` answered as a stub, and still answers with
+/// Mastodon Tier 1 off (spec T14): the path is routed now, so it can't stay
+/// in [`EMPTY_READS`].
+pub const FAVOURITES_OFF: &str = "[]";
+/// `/api/v1/conversations` with Tier 1 off, as above.
+pub const CONVERSATIONS_OFF: &str = "[]";
+/// `GET /api/v1/markers` with Tier 1 off, as above. An object, not an array:
+/// clients index into it by timeline name.
+pub const MARKERS_OFF: &str = "{}";
+
+/// How many statuses a member may pin (spec T13), advertised with Tier 1 on.
+pub const MAX_PINNED_STATUSES: usize = 5;
 
 /// Endpoints served without a token.
 ///
@@ -55,9 +64,10 @@ pub const EMPTY_READS: &[(&str, &str)] = &[
 /// makes the login screen itself show an error.
 pub const PUBLIC_EMPTY_READS: &[(&str, &str)] = &[("/api/v1/custom_emojis", "[]")];
 
-/// What the instance can actually do.
-fn configuration() -> Value {
-    json!({
+/// What the instance can actually do. `max_pinned_statuses` is emitted only
+/// with Tier 1 on (spec T14), so the off answer is today's byte for byte.
+fn configuration(tier_1: bool) -> Value {
+    let mut config = json!({
         "urls": {},
         "accounts": {
             "max_featured_tags": 0,
@@ -95,11 +105,27 @@ fn configuration() -> Value {
             "max_expiration": 0,
         },
         "translation": {"enabled": false},
-    })
+    });
+    if tier_1 {
+        config["accounts"]["max_pinned_statuses"] = json!(MAX_PINNED_STATUSES);
+    }
+    config
 }
 
 /// `GET /api/v2/instance` — the modern shape (Mastodon 4.x).
 pub fn instance_v2(domain: &str, title: &str, description: &str, users: i64, posts: i64) -> Value {
+    instance_v2_with(domain, title, description, users, posts, false)
+}
+
+/// [`instance_v2`], with Mastodon Tier 1 on or off.
+pub fn instance_v2_with(
+    domain: &str,
+    title: &str,
+    description: &str,
+    users: i64,
+    posts: i64,
+    tier_1: bool,
+) -> Value {
     json!({
         "domain": domain,
         "title": title,
@@ -109,7 +135,7 @@ pub fn instance_v2(domain: &str, title: &str, description: &str, users: i64, pos
         "usage": {"users": {"active_month": users}},
         "thumbnail": {"url": format!("https://{domain}/static/thumbnail.png")},
         "languages": ["en"],
-        "configuration": configuration(),
+        "configuration": configuration(tier_1),
         // Invite-only, and said in the field clients actually read.
         "registrations": {
             "enabled": false,
@@ -127,6 +153,18 @@ pub fn instance_v2(domain: &str, title: &str, description: &str, users: i64, pos
 /// Kept because a client that gets a 404 here often refuses to continue at all,
 /// and the cost of both is one function.
 pub fn instance_v1(domain: &str, title: &str, description: &str, users: i64, posts: i64) -> Value {
+    instance_v1_with(domain, title, description, users, posts, false)
+}
+
+/// [`instance_v1`], with Mastodon Tier 1 on or off.
+pub fn instance_v1_with(
+    domain: &str,
+    title: &str,
+    description: &str,
+    users: i64,
+    posts: i64,
+    tier_1: bool,
+) -> Value {
     json!({
         "uri": domain,
         "title": title,
@@ -141,7 +179,7 @@ pub fn instance_v1(domain: &str, title: &str, description: &str, users: i64, pos
         "registrations": false,
         "approval_required": false,
         "invites_enabled": true,
-        "configuration": configuration(),
+        "configuration": configuration(tier_1),
         "rules": [],
     })
 }
@@ -161,7 +199,7 @@ mod tests {
         // The point of the whole module: a client must be able to tell what
         // *not* to offer. A poll composer that silently drops the poll is the
         // exact defect class Phase 6 closes.
-        let config = configuration();
+        let config = configuration(false);
         assert_eq!(config["polls"]["max_options"], 0);
         assert_eq!(config["media_attachments"]["video_size_limit"], 0);
         assert_eq!(config["translation"]["enabled"], false);
@@ -169,7 +207,7 @@ mod tests {
 
     #[test]
     fn the_limits_we_advertise_are_the_ones_we_enforce() {
-        let config = configuration();
+        let config = configuration(false);
         assert_eq!(config["statuses"]["max_characters"], MAX_CHARACTERS);
         assert_eq!(
             config["statuses"]["max_media_attachments"],
@@ -190,7 +228,7 @@ mod tests {
         // stores, so a client that offers the composer's formats never hits a
         // 415 it was told nothing about. A subset, not equality: the
         // allow-list is the Solid surface's too, and it is wider.
-        let config = configuration();
+        let config = configuration(false);
         let advertised = config["media_attachments"]["supported_mime_types"]
             .as_array()
             .expect("a list");
@@ -262,10 +300,48 @@ mod tests {
     }
 
     #[test]
+    fn the_stub_list_is_pinned() {
+        // Favourites, conversations and markers are routed now (spec T14),
+        // so a path cannot be stubbed and routed both.
+        let paths: Vec<&str> = EMPTY_READS.iter().map(|(path, _)| *path).collect();
+        assert_eq!(
+            paths,
+            [
+                "/api/v1/lists",
+                "/api/v1/filters",
+                "/api/v2/filters",
+                "/api/v1/announcements",
+                "/api/v1/bookmarks",
+                "/api/v1/trends/tags",
+                "/api/v1/trends/statuses",
+                "/api/v1/trends/links",
+                "/api/v2/suggestions",
+                "/api/v1/scheduled_statuses",
+            ]
+        );
+    }
+
+    #[test]
+    fn max_pinned_statuses_is_advertised_only_with_tier_1() {
+        assert!(
+            configuration(false)["accounts"]
+                .get("max_pinned_statuses")
+                .is_none()
+        );
+        assert_eq!(
+            configuration(true)["accounts"]["max_pinned_statuses"],
+            MAX_PINNED_STATUSES
+        );
+    }
+
+    #[test]
     fn no_stub_shadows_a_real_endpoint() {
         // A stub mounted over something implemented would silently return
         // nothing forever.
-        const REAL: [&str; 6] = [
+        const REAL: [&str; 9] = [
+            "/api/v1/favourites",
+            "/api/v1/conversations",
+            "/api/v1/markers",
             "/api/v1/instance",
             "/api/v2/instance",
             "/api/v1/timelines/home",

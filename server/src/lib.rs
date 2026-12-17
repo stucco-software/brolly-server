@@ -28,7 +28,11 @@ pub mod consent;
 mod follow_lifecycle;
 pub mod internal_api;
 pub mod mastodon_api;
+pub mod mastodon_moderation;
 pub mod mastodon_oauth;
+pub mod mastodon_search;
+pub mod mastodon_social;
+pub mod mastodon_state;
 pub mod media;
 pub mod member_locks;
 pub mod outbox;
@@ -138,6 +142,13 @@ pub struct AppState {
     /// Whether media flows between the protocols (stage 4d). `main` sets it
     /// from [`media::MEDIA_SYNC`]; tests from `BROLLY_TEST_MEDIA_SYNC=1`.
     pub media_sync: bool,
+    /// Whether Mastodon Tier 1 and moderation basics answer (spec
+    /// 2026-12-17). `main` sets it from [`social::MASTODON_TIER_1`]; tests
+    /// from `BROLLY_TEST_MASTODON_TIER_1=1`.
+    pub mastodon_tier_1: bool,
+    /// The directory's in-process cache of pod reads (spec T10, D17): never
+    /// persisted, rebuilt when older than a minute.
+    pub directory: social::Directory,
     /// `uploadBlob`'s size limit. `BROLLY_MAX_BLOB_BYTES`, read once in
     /// `main`; defaults to `media::DEFAULT_MAX_BLOB_BYTES`.
     pub max_blob_bytes: u64,

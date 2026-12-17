@@ -58,6 +58,8 @@ async fn harness_as(
         one_write_path: brolly_test_support::one_write_path(),
         profile_sync: brolly_test_support::profile_sync(),
         media_sync: brolly_test_support::media_sync(),
+        mastodon_tier_1: brolly_test_support::mastodon_tier_1(),
+        directory: Default::default(),
         max_blob_bytes: brolly_domain::media::DEFAULT_MAX_BLOB_BYTES,
         relocations: Default::default(),
         layout_cutover_ms: 0,

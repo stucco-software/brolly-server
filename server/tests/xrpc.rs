@@ -163,6 +163,8 @@ async fn harness_built(
         one_write_path,
         profile_sync,
         media_sync,
+        mastodon_tier_1: brolly_test_support::mastodon_tier_1(),
+        directory: Default::default(),
         max_blob_bytes: brolly_domain::media::DEFAULT_MAX_BLOB_BYTES,
         relocations: Default::default(),
         layout_cutover_ms,

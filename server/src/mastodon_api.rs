@@ -252,12 +252,13 @@ pub async fn instance_v1(State(state): State<AppState>, headers: HeaderMap) -> R
         return not_found();
     }
     let (users, posts) = counts(&state).await;
-    Json(instance::instance_v1(
+    Json(instance::instance_v1_with(
         &state.base_domain,
         &state.instance_name,
         &state.instance_description,
         users,
         posts,
+        state.mastodon_tier_1,
     ))
     .into_response()
 }
@@ -267,12 +268,13 @@ pub async fn instance_v2(State(state): State<AppState>, headers: HeaderMap) -> R
         return not_found();
     }
     let (users, posts) = counts(&state).await;
-    Json(instance::instance_v2(
+    Json(instance::instance_v2_with(
         &state.base_domain,
         &state.instance_name,
         &state.instance_description,
         users,
         posts,
+        state.mastodon_tier_1,
     ))
     .into_response()
 }
@@ -2510,6 +2512,26 @@ pub async fn unmatched() -> Response {
     not_found()
 }
 
+/// A route for the methods `served` names; every other method answers the
+/// wildcard's JSON 404 (spec T14), never axum's 405, so neither a wrong
+/// method nor the off switch can tell a client the path exists.
+pub(crate) fn only(
+    served: axum::routing::MethodRouter<AppState>,
+    methods: &[Method],
+) -> axum::routing::MethodRouter<AppState> {
+    use axum::routing::MethodFilter;
+    [
+        (Method::GET, MethodFilter::GET),
+        (Method::POST, MethodFilter::POST),
+        (Method::PUT, MethodFilter::PUT),
+        (Method::PATCH, MethodFilter::PATCH),
+        (Method::DELETE, MethodFilter::DELETE),
+    ]
+    .into_iter()
+    .filter(|(method, _)| !methods.contains(method))
+    .fold(served, |router, (_, filter)| router.on(filter, unmatched))
+}
+
 /// Mount the Client API.
 ///
 /// `max_upload_bytes` is the one upload limit (spec 4, H3), threaded from
@@ -2575,7 +2597,38 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
             "/api/v1/follow_requests/{id}/authorize",
             post(authorize_follow),
         )
-        .route("/api/v1/follow_requests/{id}/reject", post(reject_follow));
+        .route("/api/v1/follow_requests/{id}/reject", post(reject_follow))
+        // Mastodon Tier 1 (spec T14): registered always; each handler answers
+        // what the path answered before when the switch is off.
+        .route(
+            "/api/v1/favourites",
+            only(get(crate::mastodon_social::favourites), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/conversations",
+            only(get(crate::mastodon_state::conversations), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/markers",
+            only(
+                get(crate::mastodon_state::markers).post(crate::mastodon_state::save_markers),
+                &[Method::GET, Method::POST],
+            ),
+        )
+        .route(
+            "/api/v1/featured_tags",
+            only(
+                get(crate::mastodon_social::own_featured_tags),
+                &[Method::GET],
+            ),
+        )
+        .route(
+            "/api/v1/accounts/{id}/featured_tags",
+            only(
+                get(crate::mastodon_social::account_featured_tags),
+                &[Method::GET],
+            ),
+        );
 
     // Empty reads. Behind auth, matching Mastodon — except the public ones,
     // which clients fetch before login.

@@ -1,4 +1,5 @@
-//! Who may read a note, for the Mastodon surface (Tier 1, U1).
+//! Mastodon Tier 1 and moderation basics (spec 2026-12-17): the switch, and
+//! who may read a note for the Mastodon surface (U1).
 //!
 //! The Mastodon routes read a member's notes with the server's own handle, so
 //! nothing on the way checks what the pod's own GET would. This module is
@@ -14,6 +15,40 @@ use brolly_store::resources::Pod;
 use serde_json::Value;
 
 use crate::AppState;
+
+/// Mastodon Tier 1 and moderation basics (spec 2026-12-17). As with
+/// `ONE_WRITE_PATH`, `PROFILE_SYNC` and `MEDIA_SYNC`, only `main.rs` reads
+/// it, into `AppState::mastodon_tier_1`. Flip once verified on
+/// test.brolly.cc with Phanpy, Elk and Ivory.
+pub const MASTODON_TIER_1: bool = false;
+
+/// One active member as the directory sees them (spec T10): what the
+/// listing, its two orders and display-name search read, from their pod.
+#[derive(Debug, Clone)]
+pub struct DirectoryEntry {
+    pub user_id: uuid::Uuid,
+    pub username: String,
+    pub display_name: String,
+    /// `brolly:listedInDirectory true` on their WebID: the explicit opt-in.
+    pub listed: bool,
+    /// The newest outbox `Create`'s receipt time, direct posts excluded.
+    pub last_status_at: Option<String>,
+    /// The account's creation, RFC 3339.
+    pub created_at: String,
+}
+
+/// The directory cache (spec T10, D17): a cache of pod reads, in-process
+/// only, rebuilt when older than [`DIRECTORY_TTL`], one rebuild at a time.
+#[derive(Clone, Default)]
+pub struct Directory {
+    cached: std::sync::Arc<
+        tokio::sync::RwLock<Option<(std::time::Instant, std::sync::Arc<Vec<DirectoryEntry>>)>>,
+    >,
+    rebuilding: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+/// How long a directory snapshot answers before it is rebuilt.
+pub const DIRECTORY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Where every note the server mints lives, under the owner's storage.
 const NOTES: &str = "/~/notes/";

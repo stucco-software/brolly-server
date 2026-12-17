@@ -72,6 +72,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         brolly_server::media::cutover(&pool).await?;
     }
 
+    // Mastodon Tier 1's switch (spec 2026-12-17, T15), read once.
+    let mastodon_tier_1 = brolly_server::social::MASTODON_TIER_1;
+    tracing::info!(mastodon_tier_1, "Mastodon Tier 1");
+
     let data_dir = std::env::var("BROLLY_DATA_DIR").unwrap_or_else(|_| "data".to_string());
     // The ATProto layout's guard installed (stage 4c, H0).
     let stores = brolly_server::open_stores(
@@ -227,6 +231,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         profile_sync: brolly_server::profile_sync::PROFILE_SYNC,
         // Media's switch (stage 4d, P11).
         media_sync,
+        // Mastodon Tier 1's switch (spec T15).
+        mastodon_tier_1,
+        directory: brolly_server::social::Directory::default(),
         max_blob_bytes,
         relocations: Default::default(),
         layout_cutover_ms,
