@@ -350,3 +350,49 @@ fn concurrent_first_records_of_one_note_write_one_pointer() {
 
     assert_eq!(index::count_notes(stores.instance()).unwrap(), 1);
 }
+
+#[test]
+fn forget_unlisted_removes_old_unlisted_rows_once() {
+    // Spec U4: rows indexed before the fix for notes that are unlisted
+    // (Public in `cc` only) come off the public timeline, once.
+    let (mgr, _dir) = manager();
+    let index = mgr.instance();
+    seed_index(index);
+    let public = "https://alice.brolly.id/notes/1";
+    let unlisted = "https://alice.brolly.id/notes/2";
+    let fetch = |note: &str| {
+        Some(if note == unlisted {
+            json!({"id": note, "to": ["https://alice.brolly.id/followers"],
+                   "cc": ["https://www.w3.org/ns/activitystreams#Public"]})
+        } else {
+            json!({"id": note, "to": ["https://www.w3.org/ns/activitystreams#Public"]})
+        })
+    };
+
+    assert_eq!(
+        index::forget_unlisted(index, "2026-12-17T00:00:00Z", fetch).unwrap(),
+        1
+    );
+    assert!(index::is_indexed(index, &node(public)).unwrap());
+    assert!(!index::is_indexed(index, &node(unlisted)).unwrap());
+    assert_eq!(index::count_notes(index).unwrap(), 1);
+
+    // The marker holds: a second run fetches nothing and forgets nothing.
+    let mut fetched = 0;
+    let again = index::forget_unlisted(index, "2026-12-18T00:00:00Z", |_| {
+        fetched += 1;
+        None
+    })
+    .unwrap();
+    assert_eq!((again, fetched), (0, 0));
+
+    // And the marker is an allowed predicate, not a note on the timeline.
+    let page = index::public_timeline(
+        index,
+        &node("https://www.w3.org/ns/activitystreams#Public"),
+        10,
+        None,
+    )
+    .unwrap();
+    assert_eq!(page.len(), 1);
+}

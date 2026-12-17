@@ -256,6 +256,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         webid_documents: std::sync::Arc::new(fetchers.webid_documents),
     };
 
+    // Spec U4, once per index: unlisted posts indexed before the fix come off
+    // the public timeline before anything is served. A failure is logged and
+    // the start goes on: the rows are what production served yesterday, and
+    // the next start retries (the marker is written only on success).
+    match brolly_server::mastodon_api::sweep_unlisted(&state).await {
+        Ok(0) => {}
+        Ok(forgotten) => tracing::info!(forgotten, "unlisted posts taken off the public timeline"),
+        Err(error) => tracing::error!(%error, "the unlisted sweep failed; retried next start"),
+    }
+
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, static_dir, "brolly-server listening");

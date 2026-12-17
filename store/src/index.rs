@@ -75,6 +75,9 @@ pub const P_AUTHOR: &str = "https://brolly.id/ns#author";
 pub const P_PUBLISHED: &str = "https://brolly.id/ns#published";
 pub const P_AUDIENCE: &str = "https://brolly.id/ns#audience";
 pub const P_IN_REPLY_TO: &str = "https://brolly.id/ns#inReplyTo";
+/// When [`forget_unlisted`] swept the index (spec U4): a fact about the
+/// index, on the graph's own IRI, never about a note.
+pub const P_UNLISTED_SWEPT_AT: &str = "https://brolly.id/ns#unlistedSweptAt";
 
 /// Every predicate the index is permitted to use.
 ///
@@ -82,7 +85,13 @@ pub const P_IN_REPLY_TO: &str = "https://brolly.id/ns#inReplyTo";
 /// so "pointers and filter keys only" is a build failure rather than a
 /// convention. The ActivityPub processor is checked separately, since it is the
 /// only thing that writes here.
-pub const ALLOWED_PREDICATES: &[&str] = &[P_AUTHOR, P_PUBLISHED, P_AUDIENCE, P_IN_REPLY_TO];
+pub const ALLOWED_PREDICATES: &[&str] = &[
+    P_AUTHOR,
+    P_PUBLISHED,
+    P_AUDIENCE,
+    P_IN_REPLY_TO,
+    P_UNLISTED_SWEPT_AT,
+];
 
 /// One timeline row. Note the absence of any content field — that is the point.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +210,102 @@ pub fn forget_note(store: &InstanceStore, note: &NamedNode) -> Result<(), StoreE
         store.store.remove(quad)?;
     }
     Ok(())
+}
+
+/// Take the unlisted notes indexed before spec U4 off the public timeline,
+/// once. Returns how many rows it forgot.
+///
+/// Until U4 an unlisted note (Public in `cc` only) was indexed like a public
+/// one. `fetch` dereferences a pointer's note from its owner's pod; a note
+/// whose `to` and `audience` name no spelling of `as:Public` is forgotten. A
+/// pointer that no longer resolves is left: dangling rows are the steady
+/// state, swept on dereference.
+///
+/// Guarded by a marker triple, so it runs once per index: a second call reads
+/// the marker and returns 0 without fetching anything. A rebuilt index
+/// ([`clear`]) loses the marker with the rows, and is rebuilt by delivery
+/// that already applies U4, so a rerun then finds nothing to forget.
+pub fn forget_unlisted(
+    store: &InstanceStore,
+    swept_at: &str,
+    mut fetch: impl FnMut(&str) -> Option<serde_json::Value>,
+) -> Result<usize, StoreError> {
+    let graph_node = iri(PUBLIC_TIMELINE);
+    let marker_subject = NamedOrBlankNode::NamedNode(graph_node.clone());
+    let swept = store
+        .quads_for_pattern(
+            Some((&marker_subject).into()),
+            Some(iri(P_UNLISTED_SWEPT_AT).as_ref()),
+            None,
+            Some(GraphNameRef::NamedNode(graph_node.as_ref())),
+        )
+        .next()
+        .transpose()?
+        .is_some();
+    if swept {
+        return Ok(0);
+    }
+
+    let notes: Vec<NamedNode> = store
+        .quads_for_pattern(
+            None,
+            Some(iri(P_AUTHOR).as_ref()),
+            None,
+            Some(GraphNameRef::NamedNode(graph_node.as_ref())),
+        )
+        .filter_map(Result::ok)
+        .filter_map(|q| match q.subject {
+            NamedOrBlankNode::NamedNode(n) => Some(n),
+            NamedOrBlankNode::BlankNode(_) => None,
+        })
+        .collect();
+
+    let mut forgotten = 0;
+    for note in notes {
+        let Some(record) = fetch(note.as_str()) else {
+            continue;
+        };
+        if !listed(&record) {
+            forget_note(store, &note)?;
+            forgotten += 1;
+        }
+    }
+
+    insert_quads(
+        &store.store,
+        &[Quad::new(
+            marker_subject,
+            iri(P_UNLISTED_SWEPT_AT),
+            Term::Literal(Literal::new_simple_literal(swept_at)),
+            graph(),
+        )],
+    )
+    .map_err(|e| match e {
+        WriteError::Store(e) => e,
+        WriteError::Encode(e) => StoreError::Backend(e.to_string()),
+    })?;
+    Ok(forgotten)
+}
+
+/// Does a stored note name `as:Public`, in any spelling AS2 permits, in `to`
+/// or `audience`?
+fn listed(note: &serde_json::Value) -> bool {
+    const SPELLINGS: [&str; 4] = [
+        PUBLIC_AUDIENCE,
+        "http://www.w3.org/ns/activitystreams#Public",
+        "as:Public",
+        "Public",
+    ];
+    ["to", "audience"]
+        .iter()
+        .any(|field| match note.get(*field) {
+            Some(serde_json::Value::String(s)) => SPELLINGS.contains(&s.as_str()),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|s| SPELLINGS.contains(&s)),
+            _ => false,
+        })
 }
 
 /// The AS2 public collection — the audience a public post is addressed to.

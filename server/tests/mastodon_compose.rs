@@ -1735,6 +1735,39 @@ async fn a_solid_outbox_note_with_onerror_renders_stripped() {
     assert!(content.starts_with("<p>hi"), "{content}");
 }
 
+// --- unlisted posts stay off the public timeline (Tier 1, U4) ----------------------
+
+#[tokio::test]
+async fn an_unlisted_post_is_not_on_the_public_timeline() {
+    let h = harness().await;
+    let (_, token) = a_member(&h, "alice").await;
+    post_status(&h, &token, "status=listed&visibility=public").await;
+    let unlisted = post_status(&h, &token, "status=quiet&visibility=unlisted").await;
+
+    let timeline = send(
+        &h,
+        Request::builder()
+            .uri("/api/v1/timelines/public")
+            .header(header::HOST, BASE)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(timeline.status, StatusCode::OK, "body: {}", timeline.body);
+    assert!(timeline.body.contains("listed"), "{}", timeline.body);
+    assert!(
+        !timeline.body.contains("quiet"),
+        "an unlisted post is on the public timeline: {}",
+        timeline.body
+    );
+    assert_eq!(
+        brolly_store::index::count_notes(h.stores.instance()).unwrap(),
+        1
+    );
+    // Still readable by anyone who has its id: unlisted is about listing.
+    assert_eq!(get_status(&h, &unlisted, None).await.status, StatusCode::OK);
+}
+
 // --- deleting a status deletes its media (spec 4, H5) --------------------------------
 
 #[tokio::test]

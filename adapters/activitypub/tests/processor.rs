@@ -227,6 +227,33 @@ fn a_private_post_never_reaches_the_public_index() {
 }
 
 #[test]
+fn an_unlisted_create_is_not_indexed() {
+    // Spec U4: unlisted is Public in `cc`, readable by anyone and listed
+    // nowhere. Indexing it put it on the public timeline.
+    let (_dir, manager) = stores();
+    let index_store = manager.instance();
+    let mut unlisted = create("https://bob.brolly.test/followers", "quiet");
+    unlisted["cc"] = json!([PUBLIC]);
+    unlisted["object"]["to"] = json!(["https://bob.brolly.test/followers"]);
+    unlisted["object"]["cc"] = json!([PUBLIC]);
+
+    processor::process_instance(index_store, &unlisted).expect("process");
+    assert_eq!(index::count_notes(index_store).unwrap(), 0);
+}
+
+#[test]
+fn a_public_create_is_indexed() {
+    // Public in `to`, on the activity or only on its object.
+    let (_dir, manager) = stores();
+    let index_store = manager.instance();
+    let mut object_only = create("https://bob.brolly.test/followers", "loud");
+    object_only["object"]["to"] = json!([PUBLIC]);
+
+    processor::process_instance(index_store, &object_only).expect("process");
+    assert_eq!(index::count_notes(index_store).unwrap(), 1);
+}
+
+#[test]
 fn a_like_is_a_notification_and_not_a_timeline_entry() {
     let (_dir, manager) = stores();
     let index_store = manager.instance();

@@ -795,6 +795,39 @@ pub(crate) async fn fetch_note(state: &AppState, iri: &str) -> Option<Value> {
     brolly_store::collection::read_record(&pod.read_store(), iri)
 }
 
+/// Take the unlisted notes indexed before spec U4 off the public timeline,
+/// once per index (`index::forget_unlisted`'s marker), before the server
+/// listens. Returns how many it forgot.
+///
+/// Every member is resolved, active or not: a disabled member's unlisted
+/// note is hidden today, but would be listed again on re-enable. The sweep
+/// reads each pointer's note from its owner's pod off the async runtime.
+pub async fn sweep_unlisted(state: &AppState) -> Result<usize, String> {
+    let members: std::collections::HashMap<String, uuid::Uuid> =
+        sqlx::query_as::<_, (String, uuid::Uuid)>("SELECT username, id FROM users")
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+    let stores = std::sync::Arc::clone(&state.stores);
+    let base_domain = state.base_domain.clone();
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        brolly_store::index::forget_unlisted(stores.instance(), &now, |iri| {
+            let host = iri.strip_prefix("https://")?.split('/').next()?;
+            let username = extract::subdomain_user(host, &base_domain)?;
+            let pod = stores.pod(*members.get(&username)?).ok()?;
+            brolly_store::collection::read_record(&pod.read_store(), iri)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
 // --- statuses ------------------------------------------------------------------
 
 /// `GET /api/v1/statuses/{id}`

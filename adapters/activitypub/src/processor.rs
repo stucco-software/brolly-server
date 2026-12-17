@@ -160,8 +160,14 @@ fn process_for_instance(
         // A Create publishes the actor's own note. Indexing one that names
         // somebody else's would put it on the public timeline under the wrong
         // name.
+        //
+        // Only a post with `as:Public` in `to` (or `audience`) is listed
+        // (spec U4). Unlisted is Public in `cc`: readable by anyone, listed
+        // nowhere, which is exactly what indexing it would undo.
         Some("Create") => match object_id(activity) {
-            Some(note) if same_origin(note, actor) => index_note(instance, activity),
+            Some(note) if same_origin(note, actor) && listed_publicly(activity) => {
+                index_note(instance, activity)
+            }
             _ => Ok(()),
         },
         // An Announce names someone else's note by definition, so it can keep a
@@ -176,6 +182,7 @@ fn process_for_instance(
         // today this writes nothing new. The guard is what matters.
         Some("Announce") => {
             if let Some(note) = object_id(activity)
+                && addressed_publicly(activity)
                 && index::is_indexed(instance, &NamedNode::new_unchecked(note))?
             {
                 index_note(instance, activity)?;
@@ -201,13 +208,10 @@ fn process_for_instance(
     }
 }
 
+/// Record the pointer. The callers decide whether the activity is public
+/// enough to list: the index backs the public timeline, so indexing a
+/// followers-only post would publish it.
 fn index_note(instance: &InstanceStore, activity: &Value) -> Result<(), ProcessError> {
-    // Public only. The index backs the public timeline, so indexing a
-    // followers-only post would publish it.
-    if !addressed_publicly(activity) {
-        return Ok(());
-    }
-
     let (Some(note), Some(author)) = (object_id(activity), activity["actor"].as_str()) else {
         return Ok(());
     };
@@ -299,6 +303,18 @@ fn addressed_publicly(activity: &Value) -> bool {
         .any(|field| mentions_public(activity.get(*field)))
 }
 
+/// Is the post listed: `as:Public` in `to` or `audience`, on the activity or
+/// on its embedded object (a Solid client may address only the object)?
+/// Public in `cc` alone is unlisted (spec U4).
+fn listed_publicly(activity: &Value) -> bool {
+    let object = activity.get("object").filter(|o| o.is_object());
+    [Some(activity), object].into_iter().flatten().any(|v| {
+        ["to", "audience"]
+            .iter()
+            .any(|field| mentions_public(v.get(*field)))
+    })
+}
+
 fn mentions_public(value: Option<&Value>) -> bool {
     match value {
         Some(Value::String(s)) => s == PUBLIC,
@@ -347,6 +363,23 @@ mod tests {
         assert!(!addressed_publicly(
             &json!({"to": ["https://www.w3.org/ns/activitystreams#PublicIsh"]})
         ));
+    }
+
+    #[test]
+    fn an_unlisted_create_is_not_listed() {
+        // Spec U4: Public in `cc` is unlisted.
+        assert!(!listed_publicly(&json!({
+            "to": ["https://x/followers"],
+            "cc": [PUBLIC],
+            "object": {"to": ["https://x/followers"], "cc": [PUBLIC]},
+        })));
+    }
+
+    #[test]
+    fn a_public_create_is_listed_from_the_activity_or_its_object() {
+        assert!(listed_publicly(&json!({"to": [PUBLIC]})));
+        assert!(listed_publicly(&json!({"audience": PUBLIC})));
+        assert!(listed_publicly(&json!({"object": {"to": [PUBLIC]}})));
     }
 
     #[test]
