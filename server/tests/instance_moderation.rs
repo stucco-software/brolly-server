@@ -1671,3 +1671,62 @@ async fn a_quota_refused_restore_keeps_the_hold() {
         ("restore_post", "failed")
     );
 }
+
+// --- Task 4.1: limit and the cache --------------------------------------------------
+
+async fn limit(h: &Harness, keeper: &Member, m: &Member) {
+    let keeper = user_of(h, keeper).await;
+    let target = user_of(h, m).await;
+    moderation::limit_account(&h.state, &keeper, &target, "noisy", None)
+        .await
+        .unwrap();
+}
+
+async fn unlimit(h: &Harness, keeper: &Member, m: &Member) {
+    let keeper = user_of(h, keeper).await;
+    let target = user_of(h, m).await;
+    moderation::unlimit_account(&h.state, &keeper, &target, "better now")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn limit_and_unlimit_write_the_log() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    limit(&h, &keeper, &bob).await;
+    unlimit(&h, &keeper, &bob).await;
+    let log = mdb::actions(&h.db.pool, Some(bob.id), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(
+        (log[0].action.as_str(), log[0].reason.as_str()),
+        ("unlimit", "better now")
+    );
+    assert_eq!(
+        (log[1].action.as_str(), log[1].reason.as_str()),
+        ("limit", "noisy")
+    );
+    assert_eq!(log[0].reverses, Some(log[1].id));
+}
+
+#[tokio::test]
+async fn the_cache_clears_on_change() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    assert!(moderation::limited(&h.state).await.is_empty());
+    limit(&h, &keeper, &bob).await;
+    assert!(moderation::limited(&h.state).await.contains(&bob.id));
+    unlimit(&h, &keeper, &bob).await;
+    assert!(moderation::limited(&h.state).await.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_misses_query_once() {
+    let h = on_both().await;
+    let (a, b) = tokio::join!(moderation::limited(&h.state), moderation::limited(&h.state));
+    assert!(std::sync::Arc::ptr_eq(&a, &b), "one query filled both");
+}

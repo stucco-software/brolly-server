@@ -1340,3 +1340,146 @@ fn media_back(w: &mut PodWrite<'_>, held: &str, from: &str) -> Result<(), StoreE
     }
     Ok(())
 }
+
+// --- limits (spec M6) ---------------------------------------------------------------
+
+/// How long the limited set is trusted before it is read again.
+pub const LIMITED_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The limited accounts (spec M6): cached for [`LIMITED_TTL`]. A miss reads
+/// under the cache's lock, so concurrent misses wait for one query. Empty
+/// with moderation off, and when the read fails (logged, not cached).
+pub async fn limited(state: &AppState) -> std::sync::Arc<std::collections::HashSet<Uuid>> {
+    if !state.instance_moderation {
+        return std::sync::Arc::default();
+    }
+    let mut slot = state.limited_cache.lock().await;
+    if let Some((at, set)) = slot.as_ref()
+        && at.elapsed() < LIMITED_TTL
+    {
+        return std::sync::Arc::clone(set);
+    }
+    match db::limited_ids(&state.pool).await {
+        Ok(ids) => {
+            let set = std::sync::Arc::new(ids.into_iter().collect());
+            *slot = Some((std::time::Instant::now(), std::sync::Arc::clone(&set)));
+            set
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "reading the limited accounts failed; none are filtered");
+            std::sync::Arc::default()
+        }
+    }
+}
+
+async fn forget_limited(state: &AppState) {
+    *state.limited_cache.lock().await = None;
+}
+
+/// Limit `target` (spec M6): the limit and a `done` `limit` row in one
+/// transaction; the cache cleared after it commits; the report resolved
+/// `actioned` when one is named.
+pub async fn limit_account(
+    state: &AppState,
+    moderator: &User,
+    target: &User,
+    why: &str,
+    report_id: Option<Uuid>,
+) -> Result<Uuid, ActionError> {
+    let why = reason(why)?;
+    let mut tx = state.pool.begin().await?;
+    if !db::limit(&mut tx, target.id, Some(moderator.id)).await? {
+        return Err(ActionError::refused("this account is already limited"));
+    }
+    let mut new = NewAction::by(moderator, ActionKind::Limit, Some(target), &why);
+    new.report_id = report_id;
+    let id = db::insert_action(&mut tx, &new).await?;
+    tx.commit().await?;
+    forget_limited(state).await;
+    if let Some(report) = report_id {
+        mark_actioned(state, moderator, report).await?;
+    }
+    tracing::info!(moderator = %moderator.username, member = %target.username, "account limited");
+    Ok(id)
+}
+
+/// Lift `target`'s limit: a `done` `unlimit` row reversing the latest
+/// limit, in the same transaction; the cache cleared after it commits.
+pub async fn unlimit_account(
+    state: &AppState,
+    moderator: &User,
+    target: &User,
+    why: &str,
+) -> Result<Uuid, ActionError> {
+    let why = reason(why)?;
+    let reverses = db::latest_limit(&state.pool, target.id).await?;
+    let mut tx = state.pool.begin().await?;
+    if !db::unlimit(&mut tx, target.id).await? {
+        return Err(ActionError::refused("this account isn't limited"));
+    }
+    let mut new = NewAction::by(moderator, ActionKind::Unlimit, Some(target), &why);
+    new.reverses = match reverses {
+        Some(limit) if !db::has_live_reversal(&state.pool, limit).await? => Some(limit),
+        _ => None,
+    };
+    let id = db::insert_action(&mut tx, &new).await?;
+    tx.commit().await?;
+    forget_limited(state).await;
+    tracing::info!(moderator = %moderator.username, member = %target.username, "account unlimited");
+    Ok(id)
+}
+
+/// Who a viewer doesn't see on the instance's public places (spec M6): a
+/// limited account they don't follow, unless it is them.
+pub struct LimitFilter {
+    limited: std::sync::Arc<std::collections::HashSet<Uuid>>,
+    viewer: Option<Uuid>,
+    following: std::collections::HashSet<String>,
+}
+
+impl LimitFilter {
+    /// Filters nothing: moderation off.
+    pub fn none() -> Self {
+        LimitFilter {
+            limited: std::sync::Arc::default(),
+            viewer: None,
+            following: Default::default(),
+        }
+    }
+
+    /// Is `user` (whose actor is `actor`) hidden from this viewer?
+    pub fn hides(&self, user: Uuid, actor: &str) -> bool {
+        self.limited.contains(&user) && self.viewer != Some(user) && !self.following.contains(actor)
+    }
+
+    /// Is `user` limited at all?
+    pub fn is_limited(&self, user: Uuid) -> bool {
+        self.limited.contains(&user)
+    }
+}
+
+/// The viewer's [`LimitFilter`]: the limited set, and the viewer's
+/// following read once.
+pub async fn limit_filter(state: &AppState, viewer: Option<&User>) -> LimitFilter {
+    if !state.instance_moderation {
+        return LimitFilter::none();
+    }
+    let limited = limited(state).await;
+    let following = match viewer {
+        Some(viewer) if !limited.is_empty() => match state.stores.pod(viewer.id) {
+            Ok(pod) => brolly_activitypub::follows::following(
+                &pod.read_store(),
+                &webid::actor(&viewer.username, &state.base_domain),
+            )
+            .into_iter()
+            .collect(),
+            Err(_) => Default::default(),
+        },
+        _ => Default::default(),
+    };
+    LimitFilter {
+        limited,
+        viewer: viewer.map(|v| v.id),
+        following,
+    }
+}
