@@ -145,3 +145,731 @@ pub async fn pass_step(state: &AppState, now: time::OffsetDateTime) -> (u64, u64
         });
     (purged, scheduled)
 }
+
+// --- the hold: removing and restoring a post (spec M3–M5) ------------------------
+
+use brolly_identity::webid;
+use brolly_solid::hold;
+use brolly_store::StoreError;
+use brolly_store::resources::{Content, PodRead, PodWrite};
+use oxigraph_model::{GraphName, GraphNameRef, NamedNode, Quad};
+use serde_json::{Value, json};
+
+/// The sentence a removal that failed answers (spec M11).
+pub const REMOVAL_FAILED: &str = "removal failed; the post is still public; try again";
+/// The sentence for an IRI the instance can't remove (spec M11).
+pub const NOT_REMOVABLE: &str = "this isn't a post the instance can remove";
+
+/// What a removal names (spec M4, step 1).
+#[derive(Debug, Clone)]
+pub enum Target {
+    /// A Mastodon note at `/~/notes/<id>`.
+    Note {
+        user: User,
+        note_id: String,
+        /// The note's IRI.
+        iri: String,
+    },
+    /// A Bluesky record at `/~/at/<collection>/<rkey>`.
+    Record {
+        user: User,
+        collection: String,
+        rkey: String,
+        /// The record's pod IRI.
+        iri: String,
+    },
+}
+
+impl Target {
+    pub fn user(&self) -> &User {
+        match self {
+            Target::Note { user, .. } | Target::Record { user, .. } => user,
+        }
+    }
+
+    /// The pod IRI the post lives at: what `subject_iri` records.
+    pub fn iri(&self) -> &str {
+        match self {
+            Target::Note { iri, .. } | Target::Record { iri, .. } => iri,
+        }
+    }
+
+    /// Where the hold keeps it.
+    pub fn held_iri(&self, state: &AppState) -> String {
+        let root = crate::social::root_of(state, self.user());
+        match self {
+            Target::Note { note_id, .. } => format!("{root}{}notes/{note_id}", hold::HELD),
+            Target::Record {
+                collection, rkey, ..
+            } => format!("{root}{}at/{collection}/{rkey}", hold::HELD),
+        }
+    }
+}
+
+/// Classify an IRI a moderator named (spec M4, step 1): a note or a record
+/// IRI in a member's pod, or an `at://` URI resolved to its member by DID.
+/// Anything else is refused.
+pub async fn classify(state: &AppState, iri: &str) -> Result<Target, ActionError> {
+    let refused = || ActionError::refused(NOT_REMOVABLE);
+    let iri = iri.trim();
+    if let Some(rest) = iri.strip_prefix("at://") {
+        let mut parts = rest.splitn(3, '/');
+        let (Some(did), Some(collection), Some(rkey)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(refused());
+        };
+        let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE did_plc = $1")
+            .bind(did)
+            .fetch_optional(&state.pool)
+            .await?;
+        let Some(user) = (match id {
+            Some(id) => brolly_identity::db::find_by_id(&state.pool, id)
+                .await
+                .map_err(|_| ActionError::Failed("Something went wrong. Try again.".into()))?,
+            None => None,
+        }) else {
+            return Err(refused());
+        };
+        return record_target(state, user, collection, rkey).ok_or_else(refused);
+    }
+    let Ok(url) = url::Url::parse(iri) else {
+        return Err(refused());
+    };
+    if url.scheme() != "https" || url.query().is_some() || url.fragment().is_some() {
+        return Err(refused());
+    }
+    let Some(username) = url
+        .host_str()
+        .and_then(|host| brolly_identity::extract::subdomain_user(host, &state.base_domain))
+    else {
+        return Err(refused());
+    };
+    let Some(user) = brolly_identity::db::find_by_username(&state.pool, &username)
+        .await
+        .map_err(|_| ActionError::Failed("Something went wrong. Try again.".into()))?
+    else {
+        return Err(refused());
+    };
+    let path = url.path();
+    if let Some(note_id) = path.strip_prefix("/~/notes/")
+        && brolly_mastodon::status_id::is_note_id(note_id)
+    {
+        let iri = brolly_mastodon::status_id::note_iri(note_id, &user.username, &state.base_domain);
+        return Ok(Target::Note {
+            user,
+            note_id: note_id.to_string(),
+            iri,
+        });
+    }
+    if let Some(rest) = path.strip_prefix("/~/at/")
+        && let Some((collection, rkey)) = rest.split_once('/')
+    {
+        return record_target(state, user, collection, rkey).ok_or_else(refused);
+    }
+    Err(refused())
+}
+
+fn record_target(state: &AppState, user: User, collection: &str, rkey: &str) -> Option<Target> {
+    let root = crate::social::root_of(state, &user);
+    let iri = brolly_atproto::ingest::resource_iri(&root, collection, rkey);
+    if brolly_atproto::layout::classify(&root, &iri) != brolly_store::reserved::Class::Reserved {
+        return None;
+    }
+    Some(Target::Record {
+        user,
+        collection: collection.to_string(),
+        rkey: rkey.to_string(),
+        iri,
+    })
+}
+
+/// What a removal did.
+#[derive(Debug, Clone)]
+pub struct Removed {
+    pub action_id: Uuid,
+    pub target: Target,
+}
+
+/// Remove a post (spec M4) in a task of its own, awaited: closing the
+/// moderator's tab can't cancel it halfway.
+pub async fn remove_post(
+    state: &AppState,
+    moderator: &User,
+    expected: Option<&User>,
+    iri: &str,
+    why: &str,
+    report_id: Option<Uuid>,
+) -> Result<Removed, ActionError> {
+    let (state, moderator) = (state.clone(), moderator.clone());
+    let (expected, iri, why) = (expected.cloned(), iri.to_string(), why.to_string());
+    tokio::spawn(async move {
+        remove_post_now(&state, &moderator, expected.as_ref(), &iri, &why, report_id).await
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "a removal's task did not finish");
+        Err(ActionError::Failed(REMOVAL_FAILED.into()))
+    })
+}
+
+async fn remove_post_now(
+    state: &AppState,
+    moderator: &User,
+    expected: Option<&User>,
+    iri: &str,
+    why: &str,
+    report_id: Option<Uuid>,
+) -> Result<Removed, ActionError> {
+    let why = reason(why)?;
+    // 1. Classify, and refuse what is already gone.
+    let target = classify(state, iri).await?;
+    if expected.is_some_and(|member| member.id != target.user().id) {
+        return Err(ActionError::refused(NOT_REMOVABLE));
+    }
+    if !exists(state, &target)? {
+        return Err(
+            match db::done_removal_of(&state.pool, target.iri()).await? {
+                Some(_) => ActionError::refused("already removed"),
+                None => ActionError::refused("deleted by the author"),
+            },
+        );
+    }
+    // 2. The pending row, before anything in the pod changes (D14).
+    let held_iri = target.held_iri(state);
+    let mut new = NewAction::by(moderator, ActionKind::RemovePost, Some(target.user()), &why);
+    new.subject_iri = Some(target.iri().to_string());
+    new.held_iri = Some(held_iri.clone());
+    new.report_id = report_id;
+    new.outcome = Outcome::Pending;
+    let action_id = {
+        let mut conn = state.pool.acquire().await?;
+        db::insert_action(&mut conn, &new).await?
+    };
+    match remove_steps(state, &target, action_id).await {
+        Ok(()) => {
+            db::set_outcome(&state.pool, action_id, Outcome::Done, None).await?;
+            tracing::info!(moderator = %moderator.username, member = %target.user().username, iri = target.iri(), action = %action_id, "post removed into the hold");
+            Ok(Removed { action_id, target })
+        }
+        Err(detail) => {
+            tracing::error!(action = %action_id, iri = target.iri(), error = %detail, "a removal failed; the held copy stays");
+            if let Err(e) =
+                db::set_outcome(&state.pool, action_id, Outcome::Failed, Some(&detail)).await
+            {
+                tracing::error!(error = %e, action = %action_id, "recording a failed removal failed; it shows as interrupted");
+            }
+            Err(ActionError::Failed(REMOVAL_FAILED.into()))
+        }
+    }
+}
+
+/// Is the post still at its original place?
+fn exists(state: &AppState, target: &Target) -> Result<bool, ActionError> {
+    let pod = state
+        .stores
+        .pod(target.user().id)
+        .map_err(|e| ActionError::Failed(e.to_string()))?;
+    let read = pod.read_store();
+    Ok(match target {
+        Target::Note { iri, .. } => brolly_store::collection::read_record(&read, iri).is_some(),
+        Target::Record { iri, .. } => brolly_atproto::ingest::read(&read, iri).is_some(),
+    })
+}
+
+/// Steps 3 and 4: the hold under the member's lock, released, then the
+/// ordinary delete. An `Err` is the detail the row's `error` keeps.
+async fn remove_steps(state: &AppState, target: &Target, action_id: Uuid) -> Result<(), String> {
+    let user = target.user().clone();
+    let plan = HoldPlan::new(state, &user, action_id);
+    // 3. The hold, under the member's lock for this one write. The lock is
+    // released when the write ends: both delete paths below take it
+    // themselves, and it isn't reentrant.
+    let held = {
+        let serial = state.member_locks.lock(user.id).await;
+        let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
+        let target = target.clone();
+        crate::member_locks::finish_holding(serial, async move {
+            tokio::task::spawn_blocking(move || pod.write(|w| plan.write_hold(w, &target)))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
+    #[cfg(feature = "test-hooks")]
+    if let Some(detail) = seam::fail_delete(user.id) {
+        return Err(detail);
+    }
+    // 4. The ordinary delete, as the author.
+    match target {
+        Target::Note { iri, .. } => delete_note_everywhere(state, &user, iri).await,
+        Target::Record {
+            collection, rkey, ..
+        } => delete_record(state, &user, collection, rkey, &held.blob_cids).await,
+    }
+}
+
+/// Step 4 for a note: the author's own delete, then, for a note no carrier
+/// names (a Solid client's PUT), one pod write that removes it, and the
+/// instance processor on a synthesized `Delete` for its pointers.
+async fn delete_note_everywhere(state: &AppState, user: &User, iri: &str) -> Result<(), String> {
+    match crate::mastodon_api::delete_note(state, user, iri).await {
+        Ok(_) | Err(crate::mastodon_api::DeleteNoteError::NotFound) => {}
+        Err(e) => return Err(format!("the author's delete failed: {e:?}")),
+    }
+    let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
+    if brolly_store::collection::read_record(&pod.read_store(), iri).is_none() {
+        return Ok(());
+    }
+    // No carrier: the Delete removed nothing in the pod.
+    let base = format!("https://{}.{}", user.username, state.base_domain);
+    let actor = webid::actor(&user.username, &state.base_domain);
+    {
+        let serial = state.member_locks.lock(user.id).await;
+        let (pod, iri) = (pod.clone(), iri.to_string());
+        crate::member_locks::finish_holding(serial, async move {
+            tokio::task::spawn_blocking(move || {
+                pod.write(|w| {
+                    w.remove(&iri)?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+    let delete = json!({
+        "type": "Delete",
+        "id": format!("{base}/~/activities/{}", Uuid::new_v4()),
+        "actor": actor,
+        "object": iri,
+    });
+    let social = brolly_activitypub::processor::Social {
+        replies: state.mastodon_tier_1,
+        tags: state.mastodon_tier_1,
+    };
+    if let Err(e) = brolly_activitypub::processor::process_instance_with(
+        state.stores.instance(),
+        &delete,
+        social,
+    ) {
+        tracing::warn!(error = %e, iri, "dropping a carrierless note's pointers failed");
+    }
+    if brolly_store::collection::read_record(&pod.read_store(), iri).is_some() {
+        return Err("the note is still there after its direct removal".into());
+    }
+    Ok(())
+}
+
+/// Step 4 for a record: a delete commit through the write path the switch
+/// names (`xrpc::commit_write`), then, with media on and an exact index,
+/// the originals of blobs no other record names.
+async fn delete_record(
+    state: &AppState,
+    user: &User,
+    collection: &str,
+    rkey: &str,
+    cids: &[String],
+) -> Result<(), String> {
+    let write = brolly_atproto::repo::PlannedWrite::delete(collection, rkey)
+        .map_err(|e| format!("the delete did not plan: {e}"))?;
+    if let Err(response) =
+        crate::xrpc::commit_write(state, user, vec![write], crate::xrpc::HeadSwap::Plain, 0).await
+    {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .unwrap_or_default();
+        return Err(format!("the delete commit failed: {status} {body}"));
+    }
+    if !state.media_sync || cids.is_empty() {
+        return Ok(());
+    }
+    match crate::media::index_exact(&state.pool, &state.stores, user.id).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(e) => {
+            tracing::warn!(error = %e, user = %user.id, "the blob index did not read; the blob originals stay");
+            return Ok(());
+        }
+    }
+    let referenced = match brolly_atproto::blob_index::referenced_any(&state.pool, user.id, cids)
+        .await
+    {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(error = %e, user = %user.id, "the blob index did not read; the blob originals stay");
+            return Ok(());
+        }
+    };
+    let digests: Vec<String> = cids
+        .iter()
+        .filter(|cid| !referenced.contains(*cid))
+        .filter_map(|cid| brolly_atproto::blob::digest_of(cid))
+        .collect();
+    if digests.is_empty() {
+        return Ok(());
+    }
+    let root = crate::social::root_of(state, user);
+    let serial = state.member_locks.lock(user.id).await;
+    let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
+    let removed = crate::member_locks::finish_holding(serial, async move {
+        tokio::task::spawn_blocking(move || {
+            pod.write(|w| {
+                for digest in &digests {
+                    for iri in w.resources_with_digest(digest)? {
+                        if brolly_store::media::in_media(&root, &iri) {
+                            w.remove(&iri)?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+    })
+    .await;
+    if let Err(e) = removed.map_err(|e| e.to_string()).and_then(|r| r) {
+        // The record left the repo; its blob originals outliving it is
+        // today's author-delete behaviour, logged.
+        tracing::warn!(error = %e, user = %user.id, "removing a removed record's blob originals failed");
+    }
+    Ok(())
+}
+
+/// What one hold write needs: where, as whom, for which action, when.
+struct HoldPlan {
+    root: String,
+    webid: String,
+    outbox: String,
+    action: String,
+    now: String,
+}
+
+/// What a hold write found.
+struct Held {
+    /// The removed record's blob CIDs.
+    blob_cids: Vec<String>,
+}
+
+impl HoldPlan {
+    fn new(state: &AppState, user: &User, action_id: Uuid) -> Self {
+        HoldPlan {
+            root: crate::social::root_of(state, user),
+            webid: webid::webid(&user.username, &state.base_domain),
+            outbox: webid::outbox(&user.username, &state.base_domain),
+            action: action_id.to_string(),
+            now: crate::social::now_stamp(),
+        }
+    }
+
+    fn held(&self, rest: &str) -> String {
+        format!("{}{}{rest}", self.root, hold::HELD)
+    }
+
+    /// The marks every held resource carries, plus `extra`.
+    fn marks(&self, from: &str, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut marks = vec![
+            (hold::HELD_AT.to_string(), self.now.clone()),
+            (hold::HELD_BY.to_string(), self.action.clone()),
+            (hold::HELD_FROM.to_string(), from.to_string()),
+        ];
+        marks.extend(extra.iter().map(|(p, v)| (p.to_string(), v.to_string())));
+        marks
+    }
+
+    /// Make each folder of the hold the first time, owner-only and marked
+    /// `heldFor "container"` (spec M3). A folder already there, the
+    /// member's own, is left exactly as it is.
+    fn ensure(&self, w: &mut PodWrite<'_>, folders: &[&str]) -> Result<(), StoreError> {
+        let mut path = self.root.clone();
+        let mut chain: Vec<String> = Vec::new();
+        for segment in hold::MODERATION
+            .split('/')
+            .chain(["held"])
+            .filter(|s| !s.is_empty())
+        {
+            path.push_str(segment);
+            path.push('/');
+            chain.push(path.clone());
+        }
+        for folder in folders {
+            let mut sub = chain.last().cloned().unwrap_or_default();
+            for segment in folder.split('/').filter(|s| !s.is_empty()) {
+                sub.push_str(segment);
+                sub.push('/');
+                if !chain.contains(&sub) {
+                    chain.push(sub.clone());
+                }
+            }
+        }
+        for container in chain {
+            if w.meta(&container)?.is_none() {
+                w.put(&container, Content::Container(&[]))?;
+                w.put(
+                    &format!("{container}.acl"),
+                    Content::Auxiliary(&hold::owner_only_acl(&container, &self.webid)),
+                )?;
+                w.put(
+                    &format!("{container}.meta"),
+                    Content::Auxiliary(&hold::mark(&container, hold::FOR_CONTAINER, &[])),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The hold write (spec M4, step 3): the post, what carried it, and its
+    /// media, copied, never moved. A held copy already at the place with the
+    /// same content (a retry) is kept, and re-marked for this action.
+    fn write_hold(&self, w: &mut PodWrite<'_>, target: &Target) -> Result<Held, StoreError> {
+        match target {
+            Target::Note { note_id, iri, .. } => {
+                let note = brolly_store::collection::read_record(&*w, iri)
+                    .ok_or_else(|| StoreError::Invalid("the note is gone".into()))?;
+                self.ensure(w, &["notes/", "activities/", "media/"])?;
+                let held_note = self.held(&format!("notes/{note_id}"));
+                self.copy(w, iri, &held_note, &self.marks(iri, &[]))?;
+                // The carrier: the outbox's Create that brought this note in,
+                // found as the Delete will find it.
+                for carrier in carriers(&*w, &self.outbox, iri) {
+                    let received =
+                        brolly_store::collection::received_at(&*w, &self.outbox, &carrier)
+                            .unwrap_or_default();
+                    let name = carrier.rsplit('/').next().unwrap_or_default().to_string();
+                    let held_carrier = self.held(&format!("activities/{name}"));
+                    self.copy(
+                        w,
+                        &carrier,
+                        &held_carrier,
+                        &self.marks(&carrier, &[(hold::HELD_RECEIVED, &received)]),
+                    )?;
+                }
+                let ground = format!("{}media/", self.root);
+                for url in note["attachment"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a["url"].as_str())
+                    .filter(|u| brolly_store::media::in_media(&self.root, u))
+                {
+                    let name = url.strip_prefix(&ground).unwrap_or_default();
+                    self.copy_media(w, url, &self.held(&format!("media/{name}")))?;
+                }
+                Ok(Held {
+                    blob_cids: Vec::new(),
+                })
+            }
+            Target::Record {
+                collection,
+                rkey,
+                iri,
+                ..
+            } => {
+                let record = brolly_atproto::ingest::read(&*w, iri)
+                    .ok_or_else(|| StoreError::Invalid("the record is gone".into()))?;
+                self.ensure(w, &[&format!("at/{collection}/"), "media/"])?;
+                let held_record = self.held(&format!("at/{collection}/{rkey}"));
+                let quads = brolly_atproto::ingest::record_quads(&record, &held_record)
+                    .map_err(|e| StoreError::Invalid(e.to_string()))?;
+                self.place(w, &held_record, &quads, &self.marks(iri, &[]))?;
+                copy_acl(w, iri, &held_record)?;
+                let mut cids = Vec::new();
+                for blob in brolly_atproto::blob::refs(&record) {
+                    cids.push(blob.cid.clone());
+                    let ground = format!("{}media/", self.root);
+                    for original in w.resources_with_digest(&blob.digest)? {
+                        if !brolly_store::media::in_media(&self.root, &original) {
+                            continue;
+                        }
+                        let name = original.strip_prefix(&ground).unwrap_or_default();
+                        self.copy_media(w, &original, &self.held(&format!("media/{name}")))?;
+                    }
+                }
+                cids.sort();
+                cids.dedup();
+                Ok(Held { blob_cids: cids })
+            }
+        }
+    }
+
+    /// Copy an RDF resource and its `.acl` to `to`, marked. A copy with the
+    /// same content already there is kept.
+    fn copy(
+        &self,
+        w: &mut PodWrite<'_>,
+        from: &str,
+        to: &str,
+        marks: &[(String, String)],
+    ) -> Result<(), StoreError> {
+        let quads = graph_as(&*w, from, to);
+        self.place(w, to, &quads, marks)?;
+        copy_acl(w, from, to)
+    }
+
+    /// Put `quads` at `to` unless the same content is there, then mark it.
+    /// A different held copy in the way is refused: a held copy is never
+    /// overwritten.
+    fn place(
+        &self,
+        w: &mut PodWrite<'_>,
+        to: &str,
+        quads: &[Quad],
+        marks: &[(String, String)],
+    ) -> Result<(), StoreError> {
+        if w.meta(to)?.is_some() {
+            if !same_quads(&graph_as(&*w, to, to), quads) {
+                return Err(StoreError::Invalid(format!(
+                    "a different held copy is already at {to}"
+                )));
+            }
+        } else {
+            w.put(to, Content::Rdf(quads))?;
+        }
+        self.mark(w, to, marks)
+    }
+
+    fn mark(
+        &self,
+        w: &mut PodWrite<'_>,
+        to: &str,
+        marks: &[(String, String)],
+    ) -> Result<(), StoreError> {
+        let extra: Vec<(&str, &str)> = marks
+            .iter()
+            .map(|(p, v)| (p.as_str(), v.as_str()))
+            .collect();
+        w.put(
+            &format!("{to}.meta"),
+            Content::Auxiliary(&hold::mark(to, hold::FOR_REMOVE_POST, &extra)),
+        )?;
+        Ok(())
+    }
+
+    /// Copy a binary in `/~/media/`, its `.acl`, and its description with
+    /// the upload mark under held predicates (spec M3).
+    fn copy_media(&self, w: &mut PodWrite<'_>, from: &str, to: &str) -> Result<(), StoreError> {
+        let Some(blob) = w.meta(from)?.and_then(|m| m.blob) else {
+            return Ok(());
+        };
+        match w.meta(to)?.and_then(|m| m.blob) {
+            Some(existing) if existing.digest == blob.digest => {}
+            Some(_) => {
+                return Err(StoreError::Invalid(format!(
+                    "a different held copy is already at {to}"
+                )));
+            }
+            None => {
+                w.put(to, Content::Binary(blob))?;
+            }
+        }
+        copy_acl(w, from, to)?;
+        let mut extra: Vec<(String, String)> = Vec::new();
+        if let Some(alt) = brolly_store::media::alt(&*w, from) {
+            extra.push((brolly_domain::vocab::BROLLY_ALT_TEXT.to_string(), alt));
+        }
+        if let Some(via) = hold::literal(&*w, from, brolly_domain::vocab::BROLLY_UPLOADED_VIA) {
+            extra.push((hold::HELD_UPLOADED_VIA.to_string(), via));
+        }
+        if let Some(at) = hold::literal(&*w, from, brolly_domain::vocab::BROLLY_UPLOADED_AT) {
+            extra.push((hold::HELD_UPLOADED_AT.to_string(), at));
+        }
+        let extra_refs: Vec<(&str, &str)> = extra
+            .iter()
+            .map(|(p, v)| (p.as_str(), v.as_str()))
+            .collect();
+        let marks = self.marks(from, &extra_refs);
+        self.mark(w, to, &marks)
+    }
+}
+
+/// The quads of `from`'s graph, renamed into `to`'s. Subjects and objects
+/// are kept, so a held copy decodes as the original did and puts back
+/// byte for byte.
+fn graph_as(r: &impl PodRead, from: &str, to: &str) -> Vec<Quad> {
+    let graph = GraphName::NamedNode(NamedNode::new_unchecked(to));
+    r.quads_for_pattern(
+        None,
+        None,
+        None,
+        Some(GraphNameRef::NamedNode(
+            NamedNode::new_unchecked(from).as_ref(),
+        )),
+    )
+    .filter_map(Result::ok)
+    .map(|q| Quad::new(q.subject, q.predicate, q.object, graph.clone()))
+    .collect()
+}
+
+fn same_quads(a: &[Quad], b: &[Quad]) -> bool {
+    let mut a: Vec<String> = a.iter().map(ToString::to_string).collect();
+    let mut b: Vec<String> = b.iter().map(ToString::to_string).collect();
+    a.sort();
+    b.sort();
+    a == b
+}
+
+/// Copy `from`'s `.acl`, if it has one, to `to`'s. Its grants still name
+/// the original, so a held copy grants nothing by it and a restore puts it
+/// back exactly.
+fn copy_acl(w: &mut PodWrite<'_>, from: &str, to: &str) -> Result<(), StoreError> {
+    let (from_acl, to_acl) = (format!("{from}.acl"), format!("{to}.acl"));
+    if w.meta(&from_acl)?.is_none() {
+        return Ok(());
+    }
+    let quads = graph_as(&*w, &from_acl, &to_acl);
+    w.put(&to_acl, Content::Auxiliary(&quads))?;
+    Ok(())
+}
+
+/// The outbox's `Create`s that carried `note` in as their embedded object,
+/// as `processor::carriers` finds them for a `Delete`.
+fn carriers(r: &impl PodRead, outbox: &str, note: &str) -> Vec<String> {
+    brolly_store::collection::members(r, outbox)
+        .into_iter()
+        .filter(|member| {
+            brolly_store::collection::read_record(r, member).is_some_and(|stored| {
+                stored["type"] == "Create"
+                    && stored["object"].is_object()
+                    && stored["object"]["id"].as_str() == Some(note)
+            })
+        })
+        .collect()
+}
+
+/// Test hooks for the removal's failure path.
+#[cfg(feature = "test-hooks")]
+pub mod seam {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use uuid::Uuid;
+
+    static FAIL: Mutex<Option<HashMap<Uuid, String>>> = Mutex::new(None);
+
+    /// Make `member`'s next removals fail at the delete step with `detail`,
+    /// until [`allow_delete`].
+    pub fn refuse_delete(member: Uuid, detail: &str) {
+        let mut fail = FAIL.lock().unwrap_or_else(|e| e.into_inner());
+        fail.get_or_insert_with(HashMap::new)
+            .insert(member, detail.to_string());
+    }
+
+    pub fn allow_delete(member: Uuid) {
+        let mut fail = FAIL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = fail.as_mut() {
+            map.remove(&member);
+        }
+    }
+
+    pub(crate) fn fail_delete(member: Uuid) -> Option<String> {
+        let fail = FAIL.lock().unwrap_or_else(|e| e.into_inner());
+        fail.as_ref().and_then(|map| map.get(&member).cloned())
+    }
+}

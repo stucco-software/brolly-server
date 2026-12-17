@@ -766,3 +766,333 @@ async fn with_moderation_off_nothing_is_refused() {
     let anonymous = pod_call(&h, &alice, None, "GET", HELD_DOC, None).await;
     assert_eq!(anonymous.status, StatusCode::OK);
 }
+
+// --- Task 3.2: removing a note ----------------------------------------------------
+
+use brolly_server::moderation::{self, ActionError};
+
+/// Upload an image as `m`; its media id back.
+async fn upload(h: &Harness, m: &Member) -> String {
+    let boundary = "----brollytest";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\
+         Content-Type: image/png\r\n\r\nPNG-BYTES\r\n--{boundary}--\r\n"
+    );
+    let reply = send(
+        h,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/media")
+            .header(header::HOST, BASE)
+            .header(header::AUTHORIZATION, format!("Bearer {}", m.token))
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "upload: {}", reply.body);
+    reply.json()["id"].as_str().unwrap().to_string()
+}
+
+fn note_id_of(status: &Value) -> String {
+    iri_of(status).rsplit('/').next().unwrap().to_string()
+}
+
+fn held_note(m: &Member, status: &Value) -> String {
+    format!("{}moderation/held/notes/{}", root_of(m), note_id_of(status))
+}
+
+fn meta_literal(h: &Harness, m: &Member, resource: &str, predicate: &str) -> Option<String> {
+    let pod = h.stores.pod(m.id).unwrap();
+    brolly_solid::hold::literal(&pod.read_store(), resource, predicate)
+}
+
+fn exists_in_pod(h: &Harness, m: &Member, resource: &str) -> bool {
+    use brolly_store::resources::PodRead;
+    let pod = h.stores.pod(m.id).unwrap();
+    pod.read_store().meta(resource).unwrap().is_some()
+}
+
+/// `keeper` removes `iri` from `m`, as the console does.
+async fn remove(
+    h: &Harness,
+    keeper: &Member,
+    m: &Member,
+    iri: &str,
+) -> Result<moderation::Removed, ActionError> {
+    let keeper = user_of(h, keeper).await;
+    let target = user_of(h, m).await;
+    moderation::remove_post(&h.state, &keeper, Some(&target), iri, "rule 1", None).await
+}
+
+async fn public_ids(h: &Harness) -> Vec<String> {
+    get(h, "/api/v1/timelines/public", None).await.ids()
+}
+
+#[tokio::test]
+async fn removing_a_note_holds_it_and_its_carrier_and_unpublishes_it() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=rule+breaking&visibility=public").await;
+    assert!(public_ids(&h).await.contains(&sid(&status)));
+    let removed = remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+
+    let held = held_note(&bob, &status);
+    assert!(exists_in_pod(&h, &bob, &held));
+    assert_eq!(
+        meta_literal(&h, &bob, &held, brolly_solid::hold::HELD_BY),
+        Some(removed.action_id.to_string())
+    );
+    assert_eq!(
+        meta_literal(&h, &bob, &held, brolly_solid::hold::HELD_FROM),
+        Some(iri_of(&status))
+    );
+    // The carrier, with its received time.
+    let pod = h.stores.pod(bob.id).unwrap();
+    let held_activities: Vec<String> = {
+        use brolly_store::resources::PodRead;
+        let read = pod.read_store();
+        read.quads_for_pattern(
+            None,
+            Some(
+                oxigraph::model::NamedNode::new_unchecked(brolly_solid::hold::HELD_RECEIVED)
+                    .as_ref(),
+            ),
+            None,
+            None,
+        )
+        .filter_map(Result::ok)
+        .map(|q| q.subject.to_string())
+        .collect()
+    };
+    assert_eq!(
+        held_activities.len(),
+        1,
+        "the carrier is held with heldReceived"
+    );
+    assert!(held_activities[0].contains("/moderation/held/activities/"));
+
+    for token in [Some(bob.token.as_str()), Some(alice.token.as_str()), None] {
+        let reply = get(&h, &format!("/api/v1/statuses/{}", sid(&status)), token).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+    assert!(!public_ids(&h).await.contains(&sid(&status)));
+    let row = mdb::action(&h.db.pool, removed.action_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.outcome, "done");
+    assert_eq!(row.held_iri.as_deref(), Some(held.as_str()));
+}
+
+#[tokio::test]
+async fn a_follower_loses_the_removed_note() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    let status = post_status(&h, &bob, "status=to+my+followers&visibility=private").await;
+    let home = get(&h, "/api/v1/timelines/home", Some(&alice.token)).await;
+    assert!(home.ids().contains(&sid(&status)));
+    remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    let home = get(&h, "/api/v1/timelines/home", Some(&alice.token)).await;
+    assert!(!home.ids().contains(&sid(&status)));
+}
+
+#[tokio::test]
+async fn the_removed_note_leaves_account_statuses() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=mine&visibility=public").await;
+    let uri = format!("/api/v1/accounts/{}/statuses", bob.account_id());
+    assert!(
+        get(&h, &uri, Some(&bob.token))
+            .await
+            .ids()
+            .contains(&sid(&status))
+    );
+    remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    assert!(
+        !get(&h, &uri, Some(&bob.token))
+            .await
+            .ids()
+            .contains(&sid(&status))
+    );
+}
+
+/// Strip a note's carrier from the outbox, as a note a Solid client wrote
+/// straight into `/~/notes/` would have none.
+fn strip_carrier(h: &Harness, m: &Member, note: &str) {
+    let pod = h.stores.pod(m.id).unwrap();
+    let outbox = m.outbox();
+    pod.write(|w| {
+        for carrier in brolly_store::collection::members(&*w, &outbox) {
+            let carries = brolly_store::collection::read_record(&*w, &carrier)
+                .is_some_and(|a| a["object"]["id"].as_str() == Some(note));
+            if carries {
+                brolly_activitypub::inbox::remove(w, &outbox, &carrier)
+                    .map_err(|e| brolly_store::StoreError::Backend(e.to_string()))?;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_carrierless_note_is_removed_directly() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=no+carrier&visibility=public").await;
+    strip_carrier(&h, &bob, &iri_of(&status));
+    assert!(record(&h, &bob, &iri_of(&status)).is_some());
+    assert!(public_ids(&h).await.contains(&sid(&status)));
+    remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    assert!(record(&h, &bob, &iri_of(&status)).is_none());
+    assert!(!public_ids(&h).await.contains(&sid(&status)));
+    assert!(exists_in_pod(&h, &bob, &held_note(&bob, &status)));
+}
+
+#[tokio::test]
+async fn the_attachment_is_copied_then_the_original_goes_with_the_delete() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let media = upload(&h, &bob).await;
+    let status = post_status(
+        &h,
+        &bob,
+        &format!("status=look&visibility=public&media_ids[]={media}"),
+    )
+    .await;
+    let url = format!("{}media/{media}", root_of(&bob));
+    assert!(exists_in_pod(&h, &bob, &url));
+    remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    assert!(
+        !exists_in_pod(&h, &bob, &url),
+        "the Delete took the composer's media"
+    );
+    let held = format!("{}moderation/held/media/{media}", root_of(&bob));
+    assert!(exists_in_pod(&h, &bob, &held));
+    assert_eq!(
+        meta_literal(&h, &bob, &held, brolly_solid::hold::HELD_FROM),
+        Some(url)
+    );
+    // The bytes are still there, by the held copy.
+    let read = pod_call(
+        &h,
+        &bob,
+        Some(&bob),
+        "GET",
+        &held.replace(&format!("https://bob.{BASE}"), ""),
+        None,
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(read.body, "PNG-BYTES");
+}
+
+#[tokio::test]
+async fn removing_twice_is_already_removed() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=once&visibility=public").await;
+    remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    match remove(&h, &keeper, &bob, &iri_of(&status)).await {
+        Err(ActionError::Refused(why)) => assert_eq!(why, "already removed"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn removing_an_author_deleted_note_is_deleted_by_the_author() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=gone&visibility=public").await;
+    delete(
+        &h,
+        &format!("/api/v1/statuses/{}", sid(&status)),
+        &bob.token,
+    )
+    .await;
+    match remove(&h, &keeper, &bob, &iri_of(&status)).await {
+        Err(ActionError::Refused(why)) => assert_eq!(why, "deleted by the author"),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn suspend(h: &Harness, m: &Member) {
+    let user = user_of(h, m).await;
+    brolly_server::provision::disable_account(&h.db.pool, &h.state.commits, &user)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_suspended_authors_note_can_be_removed() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=before+suspension&visibility=public").await;
+    suspend(&h, &bob).await;
+    remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    assert!(record(&h, &bob, &iri_of(&status)).is_none());
+    assert!(exists_in_pod(&h, &bob, &held_note(&bob, &status)));
+}
+
+#[tokio::test]
+async fn a_long_error_is_stored_without_breaking_the_reason_check() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let media = upload(&h, &bob).await;
+    let status = post_status(
+        &h,
+        &bob,
+        &format!("status=x&visibility=public&media_ids[]={media}"),
+    )
+    .await;
+    let detail = "e".repeat(5000);
+    moderation::seam::refuse_delete(bob.id, &detail);
+    let failed = remove(&h, &keeper, &bob, &iri_of(&status)).await;
+    moderation::seam::allow_delete(bob.id);
+    match failed {
+        Err(ActionError::Failed(why)) => assert_eq!(why, moderation::REMOVAL_FAILED),
+        other => panic!("{other:?}"),
+    }
+    let log = mdb::actions(&h.db.pool, Some(bob.id), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(log[0].outcome, "failed");
+    assert_eq!(log[0].error.as_deref().map(str::len), Some(5000));
+    // The hold stays; the live post keeps its media.
+    assert!(exists_in_pod(&h, &bob, &held_note(&bob, &status)));
+    assert!(record(&h, &bob, &iri_of(&status)).is_some());
+    assert!(exists_in_pod(
+        &h,
+        &bob,
+        &format!("{}media/{media}", root_of(&bob))
+    ));
+    // A retry finds the held copy and completes.
+    let retried = remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    assert!(record(&h, &bob, &iri_of(&status)).is_none());
+    assert_eq!(
+        meta_literal(
+            &h,
+            &bob,
+            &held_note(&bob, &status),
+            brolly_solid::hold::HELD_BY
+        ),
+        Some(retried.action_id.to_string())
+    );
+}

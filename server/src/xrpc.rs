@@ -1598,7 +1598,7 @@ pub(crate) const WRITE_ATTEMPTS: usize = 3;
 
 /// What a write named as the head it must land against (1, C).
 #[derive(Debug, Clone)]
-enum HeadSwap {
+pub(crate) enum HeadSwap {
     /// A plain write: the client named no prior state, so the server retries
     /// the whole write when the head moves first — optimistic concurrency,
     /// the reference PDS's own behaviour, and the difference between two tabs
@@ -2023,7 +2023,7 @@ async fn ingest_written(state: &AppState, user: &User, landed: &Landed, projecti
 /// When the switch is on (`AppState::one_write_path`, stage 4c), the write
 /// goes through `record_write`'s one sequence instead, which takes the
 /// member's lock itself. Either way the answer is the applied batch.
-async fn commit_write(
+pub(crate) async fn commit_write(
     state: &AppState,
     user: &User,
     writes: Vec<brolly_atproto::repo::PlannedWrite>,

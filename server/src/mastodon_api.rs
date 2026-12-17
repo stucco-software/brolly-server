@@ -1763,6 +1763,64 @@ pub async fn create_status(
     }
 }
 
+/// Why [`delete_note`] deleted nothing.
+#[derive(Debug)]
+pub(crate) enum DeleteNoteError {
+    /// No note at that IRI.
+    NotFound,
+    /// The author's pod could not be opened.
+    Unavailable,
+    /// Delivery refused the `Delete`, with why.
+    Refused(&'static str),
+    /// Delivery failed.
+    Failed,
+}
+
+/// Delete `author`'s note at `note_iri` the way `DELETE
+/// /api/v1/statuses/{id}` does: a `Delete` addressed where the note went,
+/// through [`crate::outbox::deliver`], which takes the outbox entry and its
+/// carrier, recipients' copies, index and reply pointers, and the composer's
+/// media with it. Answers the note as it was. No auth and no `is_active`
+/// check: the handler authorizes its caller, and a moderator's removal
+/// (spec 2026-12-18, M4) runs it for a suspended author too.
+pub(crate) async fn delete_note(
+    state: &AppState,
+    author: &User,
+    note_iri: &str,
+) -> Result<Value, DeleteNoteError> {
+    let Ok(pod) = state.stores.pod(author.id) else {
+        return Err(DeleteNoteError::Unavailable);
+    };
+    // Read before the deletion: the Delete is addressed where the publication
+    // went, and the response is the deleted status the client is about to
+    // remove from its UI. A status that isn't there is a 404, not a 200 that
+    // deleted nothing.
+    let Some(note) = brolly_store::collection::read_record(&pod.read_store(), note_iri) else {
+        return Err(DeleteNoteError::NotFound);
+    };
+
+    let base = format!("https://{}.{}", author.username, state.base_domain);
+    let actor = webid::actor(&author.username, &state.base_domain);
+    let activity = json!({
+        "type": "Delete",
+        "id": format!("{base}/~/activities/{}", uuid::Uuid::new_v4()),
+        "actor": actor,
+        "to": note.get("to").cloned().unwrap_or_else(|| json!([])),
+        "cc": note.get("cc").cloned().unwrap_or_else(|| json!([])),
+        "object": note_iri,
+    });
+
+    match crate::outbox::deliver(state, author, &actor, &activity).await {
+        Ok(()) => Ok(note),
+        Err(crate::outbox::DeliverError::Refused(refusal)) => {
+            Err(DeleteNoteError::Refused(refusal.describe()))
+        }
+        Err(crate::outbox::DeliverError::Failed | crate::outbox::DeliverError::MediaGone) => {
+            Err(DeleteNoteError::Failed)
+        }
+    }
+}
+
 /// `DELETE /api/v1/statuses/{id}`
 ///
 /// Drives the outbox's `Delete` path, so the note, its activity, its outbox
@@ -1802,40 +1860,22 @@ pub async fn delete_status(
     }
 
     let iri = status_id::note_iri(&note_id, &user.username, &state.base_domain);
-    let Ok(pod) = state.stores.pod(user.id) else {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
-    };
-    // Read before the deletion: the Delete is addressed where the publication
-    // went, and the response is the deleted status the client is about to
-    // remove from its UI. A status that isn't there is a 404, not a 200 that
-    // deleted nothing.
-    let Some(note) = brolly_store::collection::read_record(&pod.read_store(), &iri) else {
-        return not_found();
-    };
-
-    let base = format!("https://{}.{}", user.username, state.base_domain);
-    let actor = webid::actor(&user.username, &state.base_domain);
-    let activity = json!({
-        "type": "Delete",
-        "id": format!("{base}/~/activities/{}", uuid::Uuid::new_v4()),
-        "actor": actor,
-        "to": note.get("to").cloned().unwrap_or_else(|| json!([])),
-        "cc": note.get("cc").cloned().unwrap_or_else(|| json!([])),
-        "object": iri,
-    });
-
-    match crate::outbox::deliver(&state, &user, &actor, &activity).await {
-        Ok(()) => {}
-        Err(crate::outbox::DeliverError::Refused(refusal)) => {
-            return error(StatusCode::BAD_REQUEST, refusal.describe());
+    let note = match delete_note(&state, &user, &iri).await {
+        Ok(note) => note,
+        Err(DeleteNoteError::NotFound) => return not_found(),
+        Err(DeleteNoteError::Unavailable) => {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
         }
-        Err(crate::outbox::DeliverError::Failed | crate::outbox::DeliverError::MediaGone) => {
+        Err(DeleteNoteError::Refused(refusal)) => {
+            return error(StatusCode::BAD_REQUEST, refusal);
+        }
+        Err(DeleteNoteError::Failed) => {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Something went wrong. Try again.",
             );
         }
-    }
+    };
 
     let author = author_for(&state, &user).await;
     match render(&state, &note, &author).await {
