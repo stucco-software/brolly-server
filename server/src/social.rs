@@ -51,6 +51,79 @@ impl Directory {
     pub async fn invalidate(&self) {
         *self.cached.write().await = None;
     }
+
+    /// Every active member as the directory sees them, from a snapshot no
+    /// older than [`DIRECTORY_TTL`]. One rebuild at a time: the member list
+    /// from Postgres, then the pod reads off the runtime, and the finished
+    /// list swapped in under a brief write lock.
+    pub async fn entries(&self, state: &AppState) -> std::sync::Arc<Vec<DirectoryEntry>> {
+        let fresh = |cached: &Option<Snapshot>| {
+            cached
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < DIRECTORY_TTL)
+                .map(|(_, entries)| std::sync::Arc::clone(entries))
+        };
+        if let Some(entries) = fresh(&*self.cached.read().await) {
+            return entries;
+        }
+        let _rebuilding = self.rebuilding.lock().await;
+        if let Some(entries) = fresh(&*self.cached.read().await) {
+            return entries;
+        }
+        let members: Vec<(uuid::Uuid, String, time::OffsetDateTime)> = sqlx::query_as(
+            "SELECT id, username, created_at FROM users WHERE status = 'active' ORDER BY username",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default();
+        let stores = std::sync::Arc::clone(&state.stores);
+        let base_domain = state.base_domain.clone();
+        let built = tokio::task::spawn_blocking(move || {
+            members
+                .into_iter()
+                .map(|(user_id, username, created)| {
+                    let webid = webid::webid(&username, &base_domain);
+                    let document = webid::profile_document(&username, &base_domain);
+                    let outbox = webid::outbox(&username, &base_domain);
+                    let (listed, display_name, last_status_at) = match stores.pod(user_id) {
+                        Ok(pod) => {
+                            let read = pod.read_store();
+                            (
+                                brolly_solid::profile::listed_in_directory(
+                                    &read, &webid, &document,
+                                ),
+                                brolly_solid::profile::read(&read, &webid, &document).display_name,
+                                brolly_store::collection::count_in(
+                                    &read,
+                                    &outbox,
+                                    &["Create"],
+                                    true,
+                                )
+                                .1,
+                            )
+                        }
+                        Err(_) => (false, String::new(), None),
+                    };
+                    DirectoryEntry {
+                        user_id,
+                        username,
+                        display_name,
+                        listed,
+                        last_status_at,
+                        created_at: created
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .unwrap_or_default(),
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        let built = std::sync::Arc::new(built);
+        *self.cached.write().await =
+            Some((std::time::Instant::now(), std::sync::Arc::clone(&built)));
+        built
+    }
 }
 
 /// One directory build and when it was made.

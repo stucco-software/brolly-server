@@ -2361,6 +2361,10 @@ pub async fn update_credentials(
         // The cleanup's backfill (`media requeue`) finds it again.
         tracing::warn!(error = %e, user = %user.id, "a replaced profile picture was not queued for cleanup");
     }
+    // Mastodon Tier 1 (spec T10): the directory shows an opt-in at once.
+    if state.mastodon_tier_1 {
+        state.directory.invalidate().await;
+    }
     crate::profile_sync::after_edit(
         &state,
         &user,
@@ -3061,6 +3065,18 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
                     .delete(crate::mastodon_moderation::unblock_domain),
                 &[Method::GET, Method::POST, Method::DELETE],
             ),
+        )
+        .route(
+            "/api/v1/directory",
+            only(get(crate::mastodon_search::directory), &[Method::GET]),
+        )
+        .route(
+            "/api/v2/search",
+            only(get(crate::mastodon_search::search), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/accounts/search",
+            only(get(crate::mastodon_search::accounts_search), &[Method::GET]),
         )
         .route(
             "/api/v1/reports",
