@@ -1429,6 +1429,83 @@ pub async fn unlimit_account(
     Ok(id)
 }
 
+/// Log a suspension made by the console's disable (spec D7): a `done`
+/// `suspend`, and with a report, the report resolved `actioned`. The account
+/// is already disabled; a failure here is logged, not undone.
+pub async fn log_suspension(
+    state: &AppState,
+    moderator: &User,
+    target: &User,
+    why: &str,
+    report_id: Option<Uuid>,
+) {
+    let result: Result<(), sqlx::Error> = async {
+        // A report id that names nothing is dropped, not an error.
+        let report = match report_id {
+            Some(id) => db::report(&state.pool, id).await?.map(|_| id),
+            None => None,
+        };
+        let mut new = NewAction::by(moderator, ActionKind::Suspend, Some(target), why);
+        new.report_id = report;
+        let mut conn = state.pool.acquire().await?;
+        db::insert_action(&mut conn, &new).await?;
+        drop(conn);
+        if let Some(id) = report {
+            mark_actioned(state, moderator, id).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        tracing::error!(error = %e, member = %target.username, "logging a suspension failed");
+    }
+}
+
+/// Log an enable (spec D7): a `done` `unsuspend` reversing the latest
+/// suspension, when there is one not already reversed.
+pub async fn log_unsuspension(state: &AppState, moderator: &User, target: &User, why: &str) {
+    let result: Result<(), sqlx::Error> = async {
+        let mut new = NewAction::by(moderator, ActionKind::Unsuspend, Some(target), why);
+        new.reverses = match db::latest_suspension(&state.pool, target.id).await? {
+            Some(id) if !db::has_live_reversal(&state.pool, id).await? => Some(id),
+            _ => None,
+        };
+        let mut conn = state.pool.acquire().await?;
+        db::insert_action(&mut conn, &new).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        tracing::error!(error = %e, member = %target.username, "logging an unsuspension failed");
+    }
+}
+
+/// The `pending` `delete_account` row written before an account deletion
+/// starts (spec M1). Its `target_name` outlives the account.
+pub async fn begin_account_deletion(
+    state: &AppState,
+    moderator: &User,
+    target: &User,
+    why: &str,
+) -> Result<Uuid, sqlx::Error> {
+    let mut new = NewAction::by(moderator, ActionKind::DeleteAccount, Some(target), why);
+    new.outcome = Outcome::Pending;
+    let mut conn = state.pool.acquire().await?;
+    db::insert_action(&mut conn, &new).await
+}
+
+/// Settle the deletion's row: `done` or `failed`.
+pub async fn finish_account_deletion(state: &AppState, id: Uuid, deleted: bool) {
+    let (outcome, error) = if deleted {
+        (Outcome::Done, None)
+    } else {
+        (Outcome::Failed, Some("the account could not be deleted"))
+    };
+    if let Err(e) = db::set_outcome(&state.pool, id, outcome, error).await {
+        tracing::error!(error = %e, action = %id, "settling an account deletion's log row failed");
+    }
+}
+
 /// Who a viewer doesn't see on the instance's public places (spec M6): a
 /// limited account they don't follow, unless it is them.
 pub struct LimitFilter {

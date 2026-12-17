@@ -26,6 +26,14 @@
           <label for="confirm">Type <span class="mono">{{ username }}</span> to confirm</label>
           <input id="confirm" name="confirm" autocomplete="off" required>
         </div>
+        {% endif %}{% if reason_field %}
+        <div class="field">
+          <label for="reason">Reason <span class="muted">(kept in the moderation log)</span></label>
+          <textarea id="reason" name="reason" maxlength="1000" rows="3"></textarea>
+        </div>
+        {% if let Some(report) = report %}
+        <input type="hidden" name="report" value="{{ report }}">
+        {% endif %}
         {% endif %}
         <button type="submit">{{ button }}</button>
         <a href="/admin/users">Cancel</a>

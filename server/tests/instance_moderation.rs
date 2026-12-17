@@ -1978,3 +1978,282 @@ async fn with_moderation_off_limited_is_absent_and_nothing_is_filtered() {
     assert!(tag_ids(&h, Some(&alice)).await.contains(&status));
     assert!(kinds(&h, &alice).await.contains(&"mention".to_string()));
 }
+
+// --- Task 4.3: suspend, unsuspend and delete, logged ----------------------------------
+
+/// A console request as `m`, signed in with a session cookie, on the apex.
+async fn console(h: &Harness, m: &Member, method: &str, uri: &str, form: Option<&str>) -> Reply {
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    let cookie = session(h, m).await;
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, BASE)
+        .header(
+            header::COOKIE,
+            format!("{}={cookie}", brolly_identity::extract::SESSION_COOKIE),
+        );
+    let body = match form {
+        Some(form) => {
+            request = request.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            Body::from(form.to_string())
+        }
+        None => Body::empty(),
+    };
+    send(h, request.body(body).unwrap()).await
+}
+
+#[tokio::test]
+async fn suspend_from_a_report_resolves_it_and_logs() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=spam").await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    let page = console(
+        &h,
+        &keeper,
+        "GET",
+        &format!("/admin/users/bob/disable?report={report}"),
+        None,
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("name=\"reason\""), "{}", page.body);
+    assert!(page.body.contains(&report.to_string()), "{}", page.body);
+    let done = console(
+        &h,
+        &keeper,
+        "POST",
+        "/admin/users/bob/disable",
+        Some(&format!("reason=spam+account&report={report}")),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(!user_of(&h, &bob).await.is_active());
+    let row = mdb::report(&h.db.pool, report).await.unwrap().unwrap();
+    assert_eq!(row.resolution.as_deref(), Some("actioned"));
+    let log = mdb::actions(&h.db.pool, Some(bob.id), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].action, "suspend");
+    assert_eq!(log[0].reason, "spam account");
+    assert_eq!(log[0].report_id, Some(report));
+}
+
+#[tokio::test]
+async fn enable_logs_unsuspend() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    console(
+        &h,
+        &keeper,
+        "POST",
+        "/admin/users/bob/disable",
+        Some("reason=x"),
+    )
+    .await;
+    let done = console(&h, &keeper, "POST", "/admin/users/bob/enable", Some("")).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(user_of(&h, &bob).await.is_active());
+    let log = mdb::actions(&h.db.pool, Some(bob.id), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(log[0].action, "unsuspend");
+    assert_eq!(log[0].reverses, Some(log[1].id));
+}
+
+#[tokio::test]
+async fn delete_logs_pending_then_done_and_the_row_survives() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let done = console(
+        &h,
+        &keeper,
+        "POST",
+        "/admin/users/bob/delete",
+        Some("confirm=bob&reason=asked+to+leave"),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    type Row = (Option<uuid::Uuid>, Option<String>, String, String, String);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT target_id, target_name, action, outcome, reason FROM moderation_actions",
+    )
+    .fetch_all(&h.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![(
+            None,
+            Some("bob".to_string()),
+            "delete_account".to_string(),
+            "done".to_string(),
+            "asked to leave".to_string()
+        )]
+    );
+    let _ = bob;
+}
+
+#[tokio::test]
+async fn a_bodyless_disable_post_still_works() {
+    for moderation in [true, false] {
+        let h = harness_with(true, moderation).await;
+        let keeper = admin(&h, "keeper").await;
+        let bob = member(&h, "bob").await;
+        let done = console(&h, &keeper, "POST", "/admin/users/bob/disable", None).await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+        assert!(!user_of(&h, &bob).await.is_active());
+        let done = console(&h, &keeper, "POST", "/admin/users/bob/enable", None).await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+        assert!(user_of(&h, &bob).await.is_active());
+    }
+}
+
+/// The disable confirmation as it renders today, moderation off.
+const DISABLE_PAGE_TODAY: &str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Disable @bob? — brolly.test</title>
+  <link rel="stylesheet" href="/static/tokens.css">
+  <link rel="stylesheet" href="/static/brolly.css">
+  
+  
+  <link rel="icon" type="image/png" sizes="96x96" href="/static/favicon/favicon-96x96.png">
+  <link rel="shortcut icon" href="/static/favicon/favicon.ico">
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/favicon/apple-touch-icon.png">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  
+  <header class="shell-header">
+    <div class="wrap shell-header-inner">
+      
+      <a class="brand" href="/account">brolly.test</a>
+      <nav class="shell-nav" aria-label="Primary">
+        
+<a href="/account">Account</a>
+<form method="post" action="/logout" class="nav-form">
+  <button type="submit" class="button-link">Log out</button>
+</form>
+      </nav>
+    </div>
+  </header>
+  
+  <main id="main" class="shell-main">
+    
+<div class="wrap">
+  <div class="dashboard dashboard-wide">
+    <h1>Disable @bob?</h1>
+    
+<nav class="dashboard-tabs" aria-label="Admin sections">
+  <ul>
+    
+    <li>
+      <a href="/admin">Overview</a>
+    </li>
+    
+    <li>
+      <a href="/admin/users" aria-current="page">Members</a>
+    </li>
+    
+    <li>
+      <a href="/admin/invites">Invites</a>
+    </li>
+    
+    <li>
+      <a href="/admin/agents">Agents</a>
+    </li>
+    
+    <li>
+      <a href="/admin/integrations">Integrations</a>
+    </li>
+    
+  </ul>
+</nav>
+    <section class="dashboard-card dashboard-card-wide">
+      <ul>
+        
+        <li>They are signed out everywhere and can&#39;t sign in.</li>
+        
+        <li>Every app they authorised loses access — Solid, Bluesky and Mastodon apps, and agent credentials.</li>
+        
+        <li>Their pod, profile, posts and repository stop being served. Relays are told the account is taken down.</li>
+        
+        <li>Nothing is deleted. Enabling them again restores everything except app access; they sign their apps in again.</li>
+        
+      </ul>
+
+      
+
+      <form method="post" action="/admin/users/bob/disable" class="stack-form">
+        
+        <button type="submit">Disable</button>
+        <a href="/admin/users">Cancel</a>
+      </form>
+    </section>
+  </div>
+</div>
+
+  </main>
+  
+  <footer class="shell-footer">
+    <div class="wrap">
+      <p class="fine-print">
+<a href="https://www.brolly.id">Source</a>
+
+</p>
+      <p class="footer-fine">Your data lives in your pod. Take it with you whenever you like.</p>
+    </div>
+  </footer>
+  
+</body>
+</html>"##;
+
+#[tokio::test]
+async fn with_moderation_off_the_confirm_page_is_unchanged() {
+    let h = moderation_off().await;
+    let keeper = admin(&h, "keeper").await;
+    member(&h, "bob").await;
+    let page = console(
+        &h,
+        &keeper,
+        "GET",
+        "/admin/users/bob/disable?report=00000000-0000-0000-0000-000000000000",
+        None,
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(page.body, DISABLE_PAGE_TODAY);
+    // No log rows with the switch off.
+    console(
+        &h,
+        &keeper,
+        "POST",
+        "/admin/users/bob/disable",
+        Some("reason=x"),
+    )
+    .await;
+    console(&h, &keeper, "POST", "/admin/users/bob/enable", None).await;
+    console(
+        &h,
+        &keeper,
+        "POST",
+        "/admin/users/bob/delete",
+        Some("confirm=bob"),
+    )
+    .await;
+    let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM moderation_actions")
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}

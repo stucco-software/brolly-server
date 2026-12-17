@@ -12,8 +12,8 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::rejection::{FormRejection, PathRejection};
-use axum::extract::{Path, State};
+use axum::extract::rejection::{FormRejection, PathRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use brolly_domain::media::{format_size, parse_size};
@@ -974,6 +974,11 @@ struct ConfirmPage<'a> {
     /// The username to type out, for an action that cannot be undone.
     typed: Option<String>,
     error: Option<String>,
+    /// Instance moderation (spec 2026-12-18, D7): a reason field, and the
+    /// report the action answers. Both off with moderation off, so the page
+    /// is today's.
+    reason_field: bool,
+    report: Option<uuid::Uuid>,
 }
 
 fn confirm_page<'a>(
@@ -981,6 +986,7 @@ fn confirm_page<'a>(
     action: Action,
     username: &str,
     error: Option<String>,
+    report: Option<uuid::Uuid>,
 ) -> ConfirmPage<'a> {
     let (heading, consequences, button, typed) = match action {
         Action::Disable => (
@@ -1015,6 +1021,43 @@ fn confirm_page<'a>(
         button,
         typed,
         error,
+        reason_field: state.instance_moderation,
+        report: report.filter(|_| state.instance_moderation),
+    }
+}
+
+/// The optional fields a moderation form carries (spec 2026-12-18, D7):
+/// the typed confirmation for delete, a reason, and the report answered.
+/// Every field is optional, so a POST with no body still works.
+#[derive(Deserialize, Default)]
+pub struct ModerationForm {
+    #[serde(default)]
+    confirm: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    report: String,
+}
+
+impl ModerationForm {
+    fn report(&self) -> Option<uuid::Uuid> {
+        uuid::Uuid::parse_str(self.report.trim()).ok()
+    }
+}
+
+/// `?report=` on a confirmation page.
+#[derive(Deserialize, Default)]
+pub struct ReportQuery {
+    #[serde(default)]
+    report: Option<String>,
+}
+
+impl ReportQuery {
+    fn id(query: Result<Query<ReportQuery>, QueryRejection>) -> Option<uuid::Uuid> {
+        query
+            .ok()
+            .and_then(|Query(q)| q.report)
+            .and_then(|r| uuid::Uuid::parse_str(r.trim()).ok())
     }
 }
 
@@ -1066,10 +1109,16 @@ async fn guard(state: &AppState, admin: &User, target: &User) -> Result<Option<S
     Ok(None)
 }
 
-fn refused_action(state: &AppState, action: Action, username: &str, error: String) -> Response {
+fn refused_action(
+    state: &AppState,
+    action: Action,
+    username: &str,
+    error: String,
+    report: Option<uuid::Uuid>,
+) -> Response {
     (
         StatusCode::BAD_REQUEST,
-        render(&confirm_page(state, action, username, Some(error))),
+        render(&confirm_page(state, action, username, Some(error), report)),
     )
         .into_response()
 }
@@ -1080,6 +1129,7 @@ async fn confirm(
     headers: HeaderMap,
     username: Result<Path<String>, PathRejection>,
     action: Action,
+    report: Option<uuid::Uuid>,
 ) -> Response {
     let admin = match require_admin(&state, &headers, "/admin/users").await {
         Ok(admin) => admin,
@@ -1096,7 +1146,13 @@ async fn confirm(
         Ok(error) => error,
         Err(response) => return response,
     };
-    render(&confirm_page(&state, action, &target.username, error))
+    render(&confirm_page(
+        &state,
+        action,
+        &target.username,
+        error,
+        report,
+    ))
 }
 
 /// `GET /admin/users/{username}/disable`
@@ -1104,8 +1160,10 @@ pub async fn disable_confirm(
     State(state): State<AppState>,
     headers: HeaderMap,
     username: Result<Path<String>, PathRejection>,
+    query: Result<Query<ReportQuery>, QueryRejection>,
 ) -> Response {
-    confirm(state, headers, username, Action::Disable).await
+    let report = ReportQuery::id(query);
+    confirm(state, headers, username, Action::Disable, report).await
 }
 
 /// `GET /admin/users/{username}/delete`
@@ -1114,7 +1172,19 @@ pub async fn delete_confirm(
     headers: HeaderMap,
     username: Result<Path<String>, PathRejection>,
 ) -> Response {
-    confirm(state, headers, username, Action::Delete).await
+    confirm(state, headers, username, Action::Delete, None).await
+}
+
+/// The reason a moderation form gives, checked (spec M8), or the sentence
+/// to refuse with. Empty with moderation off: the form isn't read.
+fn form_reason(state: &AppState, form: &ModerationForm) -> Result<String, String> {
+    if !state.instance_moderation {
+        return Ok(String::new());
+    }
+    crate::moderation::reason(&form.reason).map_err(|e| match e {
+        crate::moderation::ActionError::Refused(why) => why,
+        _ => "That reason can't be used.".to_string(),
+    })
 }
 
 /// `POST /admin/users/{username}/disable`
@@ -1122,6 +1192,7 @@ pub async fn disable(
     State(state): State<AppState>,
     headers: HeaderMap,
     username: Result<Path<String>, PathRejection>,
+    form: Result<Form<ModerationForm>, FormRejection>,
 ) -> Response {
     let admin = match require_admin(&state, &headers, "/admin/users").await {
         Ok(admin) => admin,
@@ -1134,14 +1205,39 @@ pub async fn disable(
         Ok(target) => target,
         Err(response) => return response,
     };
+    let form = form.map(|Form(f)| f).unwrap_or_default();
     match guard(&state, &admin, &target).await {
         Ok(None) => {}
-        Ok(Some(error)) => return refused_action(&state, Action::Disable, &target.username, error),
+        Ok(Some(error)) => {
+            return refused_action(
+                &state,
+                Action::Disable,
+                &target.username,
+                error,
+                form.report(),
+            );
+        }
         Err(response) => return response,
     }
+    let why = match form_reason(&state, &form) {
+        Ok(why) => why,
+        Err(error) => {
+            return refused_action(
+                &state,
+                Action::Disable,
+                &target.username,
+                error,
+                form.report(),
+            );
+        }
+    };
     match crate::provision::disable_account(&state.pool, &state.commits, &target).await {
         Ok(()) => {
             tracing::info!(admin = %admin.username, member = %target.username, "member disabled from the console");
+            if state.instance_moderation {
+                crate::moderation::log_suspension(&state, &admin, &target, &why, form.report())
+                    .await;
+            }
             Redirect::to("/admin/users").into_response()
         }
         Err(_) => server_error(),
@@ -1153,6 +1249,7 @@ pub async fn enable(
     State(state): State<AppState>,
     headers: HeaderMap,
     username: Result<Path<String>, PathRejection>,
+    form: Result<Form<ModerationForm>, FormRejection>,
 ) -> Response {
     let admin = match require_admin(&state, &headers, "/admin/users").await {
         Ok(admin) => admin,
@@ -1168,19 +1265,23 @@ pub async fn enable(
     if target.is_active() {
         return Redirect::to("/admin/users").into_response();
     }
+    let form = form.map(|Form(f)| f).unwrap_or_default();
+    // The reason is short or dropped: enable has no page to refuse on.
+    let why = if state.instance_moderation {
+        crate::moderation::reason(&form.reason).unwrap_or_default()
+    } else {
+        String::new()
+    };
     match crate::provision::enable_account(&state.pool, &state.commits, &target).await {
         Ok(()) => {
             tracing::info!(admin = %admin.username, member = %target.username, "member enabled from the console");
+            if state.instance_moderation {
+                crate::moderation::log_unsuspension(&state, &admin, &target, &why).await;
+            }
             Redirect::to("/admin/users").into_response()
         }
         Err(_) => server_error(),
     }
-}
-
-#[derive(Deserialize)]
-pub struct DeleteForm {
-    #[serde(default)]
-    confirm: String,
 }
 
 /// `POST /admin/users/{username}/delete`
@@ -1188,7 +1289,7 @@ pub async fn delete(
     State(state): State<AppState>,
     headers: HeaderMap,
     username: Result<Path<String>, PathRejection>,
-    form: Result<Form<DeleteForm>, FormRejection>,
+    form: Result<Form<ModerationForm>, FormRejection>,
 ) -> Response {
     let admin = match require_admin(&state, &headers, "/admin/users").await {
         Ok(admin) => admin,
@@ -1203,7 +1304,9 @@ pub async fn delete(
     };
     match guard(&state, &admin, &target).await {
         Ok(None) => {}
-        Ok(Some(error)) => return refused_action(&state, Action::Delete, &target.username, error),
+        Ok(Some(error)) => {
+            return refused_action(&state, Action::Delete, &target.username, error, None);
+        }
         Err(response) => return response,
     }
     if form.confirm.trim() != target.username {
@@ -1212,11 +1315,32 @@ pub async fn delete(
             Action::Delete,
             &target.username,
             format!("Type {} to confirm.", target.username),
+            None,
         );
     }
-    match crate::provision::delete_account(&state.pool, &state.stores, &state.commits, &target)
-        .await
-    {
+    let why = match form_reason(&state, &form) {
+        Ok(why) => why,
+        Err(error) => return refused_action(&state, Action::Delete, &target.username, error, None),
+    };
+    // The log row comes first, `pending` (spec M1): a crash mid-delete
+    // leaves a trace of who started it.
+    let logged = if state.instance_moderation {
+        match crate::moderation::begin_account_deletion(&state, &admin, &target, &why).await {
+            Ok(id) => Some(id),
+            Err(e) => {
+                tracing::error!(error = %e, "logging an account deletion failed");
+                return server_error();
+            }
+        }
+    } else {
+        None
+    };
+    let deleted =
+        crate::provision::delete_account(&state.pool, &state.stores, &state.commits, &target).await;
+    if let Some(id) = logged {
+        crate::moderation::finish_account_deletion(&state, id, deleted.is_ok()).await;
+    }
+    match deleted {
         Ok(()) => {
             tracing::info!(admin = %admin.username, member = %target.username, "member deleted from the console");
             Redirect::to("/admin/users").into_response()
