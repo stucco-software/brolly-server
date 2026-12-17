@@ -460,6 +460,26 @@ every step is idempotent. For each pod it:
 
 Then start the switch-over build (on Railway, the last step above).
 
+### Instance moderation (`INSTANCE_MODERATION`)
+
+Instance moderation (spec `2026-12-18-instance-moderation`, ADR 0028) ships
+dormant, like Mastodon Tier 1, behind a const read once at startup. Its
+migration (`20261218000001_instance_moderation`) runs with the switch off and
+changes nothing. Flip in this order, each its own deploy:
+
+1. **Push with every switch off.** The migration runs; nothing else changes.
+2. **Flip `MASTODON_TIER_1`.** Reports are filed through it.
+3. **Flip `INSTANCE_MODERATION`.** The console gains Reports and the
+   moderation log; reports filed from now on carry evidence.
+4. **Check on a test instance first,** with every switch flipped: file a
+   report from a second account; remove a post, and a Bluesky record from
+   the member remove page (watch it leave bsky.app); restore it; limit,
+   suspend and unsuspend.
+
+Turning it off again loses nothing: held posts stay in members' pods, the
+log and the limits stay in Postgres, unread, and the console's new routes
+answer 404.
+
 ## Before pointing a live domain at it
 
 - **`FEDERATION_ENABLED` is `false`.** ActivityPub delivery to remote inboxes is

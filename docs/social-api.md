@@ -135,9 +135,20 @@ const notes = await api("/api/v1/notifications");
 // [{ type: "follow" | "follow_request" | "mention" | "favourite" | "reblog", account: {...}, status?, created_at }, ...]
 ```
 
+With the instance moderation switch on, two more types appear:
+
+- `moderation_warning`, when a moderator removes or restores one of your posts, limits or unlimits your account, or enables it after a suspension. It carries Mastodon's `AccountWarning` under `moderation_warning`: `action` is `delete_statuses` for a removal, `silence` for a limit and `none` otherwise; `text` is the moderator's reason; `status_ids` names a removed post. A removed post isn't destroyed: it is in your pod under `/~/moderation/held/`, readable only by you.
+- `admin.report`, for admins only, while a report is open. `account` is the reporter and `report` is Mastodon's `Report` entity.
+
+Both can be dismissed like any other, and filtered with `types[]` and `exclude_types[]`.
+
 ### Favourites, boosts and mentions
 
 With the Tier 1 switch on, `POST /api/v1/statuses/{id}/favourite` and `/reblog` (and their `un…` pairs) work from any client. A favourite is stored as a `Like` in your pod and reaches only the post's author; a boost is an `Announce` your followers see. Mentioning `@user` in a post addresses them, so they receive it whether or not they follow you; a `direct` post must mention someone. Favourites are not Bluesky likes: nothing here writes to your Bluesky repo.
+
+### Limited accounts
+
+With the instance moderation switch on, an admin can limit an account. Its Account entity says `"limited": true` to everyone but itself. Its posts stay off the public and tag timelines, the directory and search for anyone who doesn't follow it, and its mentions, favourites and boosts don't notify them; an exact `/api/v1/accounts/lookup` still finds it, and its followers see it as before.
 
 ### Blocks and mutes
 
