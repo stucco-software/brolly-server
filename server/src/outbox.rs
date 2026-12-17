@@ -732,7 +732,7 @@ fn addressed_inboxes(state: &AppState, actor: &str, activity: &Value) -> Vec<Str
     inboxes
 }
 
-/// Is this activity for the author's followers (Mastodon Tier 1, spec T6)?
+/// Is this activity for the author's followers (U6; spec T6)?
 /// Yes when it, or the object it carries, addresses the followers
 /// collection or the public, and when it carries no addressing at all (a
 /// Solid client's bare activity, delivered to followers as before). A
@@ -824,7 +824,9 @@ fn recipients(
         }
     }
 
-    let mut inboxes: Vec<String> = if !tier_1 || for_followers(actor, activity) {
+    // U6: unconditional. A direct message is not for every follower, switch
+    // or no switch; delivering it would put it in their home timelines.
+    let mut inboxes: Vec<String> = if for_followers(actor, activity) {
         follows::followers(author_pod, actor)
             .into_iter()
             .map(|follower| inbox_for(&follower))
