@@ -350,3 +350,82 @@ async fn an_action_survives_both_accounts_deletion() {
     assert_eq!(row.target_name.as_deref(), Some("bob"));
     assert_eq!(row.reason, "spam");
 }
+
+// --- Task 2.1: evidence at filing -------------------------------------------------
+
+fn sid(status: &Value) -> String {
+    status["id"].as_str().unwrap().to_string()
+}
+
+/// `by` reports `target` for `statuses` through the Mastodon API; the
+/// report's id back.
+async fn file_report(h: &Harness, by: &Member, target: &Member, statuses: &[&Value]) -> uuid::Uuid {
+    let mut form = format!(
+        "account_id={}&category=spam&comment=please+look",
+        target.account_id()
+    );
+    for status in statuses {
+        form.push_str(&format!("&status_ids[]={}", sid(status)));
+    }
+    let reply = post(h, "/api/v1/reports", &by.token, &form).await;
+    assert_eq!(reply.status, StatusCode::OK, "report: {}", reply.body);
+    reply.json()["id"].as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn filing_captures_evidence() {
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=buy+my+stuff&visibility=public").await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    let evidence = mdb::evidence(&h.db.pool, report).await.unwrap();
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0].iri, iri_of(&status));
+    assert!(
+        evidence[0].object["content"]
+            .as_str()
+            .unwrap()
+            .contains("buy my stuff")
+    );
+}
+
+#[tokio::test]
+async fn evidence_outlives_the_author_deleting_the_post() {
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=gone+soon&visibility=public").await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    let deleted = delete(
+        &h,
+        &format!("/api/v1/statuses/{}", sid(&status)),
+        &bob.token,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK);
+    assert!(record(&h, &bob, &iri_of(&status)).is_none());
+    let evidence = mdb::evidence(&h.db.pool, report).await.unwrap();
+    assert!(
+        evidence[0].object["content"]
+            .as_str()
+            .unwrap()
+            .contains("gone soon")
+    );
+}
+
+#[tokio::test]
+async fn with_moderation_off_no_evidence_is_captured() {
+    let h = moderation_off().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=hello&visibility=public").await;
+    let report = file_report(&h, &alice, &bob, &[&status]).await;
+    assert!(mdb::evidence(&h.db.pool, report).await.unwrap().is_empty());
+    let (iris,): (Vec<String>,) = sqlx::query_as("SELECT status_iris FROM reports WHERE id = $1")
+        .bind(report)
+        .fetch_one(&h.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(iris, vec![iri_of(&status)]);
+}

@@ -604,16 +604,22 @@ pub async fn report(
     // Each status must be the target's and readable by the reporter.
     let mut renderer = Renderer::new(&state, Some(&user));
     let mut iris = Vec::new();
+    // Instance moderation (spec M2): what each status was as the reporter
+    // read it, captured with the report.
+    let mut snapshots: Vec<Value> = Vec::new();
     for id in &status_ids {
         let iri = status_id::decode(id)
             .filter(|(_, owner)| *owner == target.id)
             .map(|(note, _)| status_id::note_iri(&note, &target.username, &state.base_domain));
         let readable = match &iri {
-            Some(iri) => renderer.readable(iri).await.is_some(),
-            None => false,
+            Some(iri) => renderer.readable(iri).await.map(|(_, note)| note),
+            None => None,
         };
         match (iri, readable) {
-            (Some(iri), true) => iris.push(iri),
+            (Some(iri), Some(note)) => {
+                iris.push(iri);
+                snapshots.push(note);
+            }
             _ => {
                 return error(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -624,7 +630,7 @@ pub async fn report(
     }
 
     let target_actor = webid::actor(&target.username, &state.base_domain);
-    let inserted = sqlx::query_as::<_, (uuid::Uuid, time::OffsetDateTime)>(
+    let insert = sqlx::query_as::<_, (uuid::Uuid, time::OffsetDateTime)>(
         "INSERT INTO reports (id, reporter_id, target_id, target_actor, status_iris, category, comment, forward) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, created_at",
     )
@@ -635,9 +641,13 @@ pub async fn report(
     .bind(&iris)
     .bind(&category)
     .bind(&comment)
-    .bind(forward)
-    .fetch_one(&state.pool)
-    .await;
+    .bind(forward);
+    let inserted = if state.instance_moderation {
+        // The report and its evidence in one transaction (spec M2).
+        file_with_evidence(&state, insert, &iris, &snapshots).await
+    } else {
+        insert.fetch_one(&state.pool).await
+    };
     let (id, created_at) = match inserted {
         Ok(row) => row,
         Err(e) => {
@@ -661,4 +671,32 @@ pub async fn report(
         "target_account": translate::account(&author, &state.base_domain),
     }))
     .into_response()
+}
+
+/// The report insert and each status's snapshot, in one transaction (spec
+/// M2). A snapshot that can't be stored as it is stores
+/// `{"unavailable": true}` rather than failing the report.
+async fn file_with_evidence<'q>(
+    state: &AppState,
+    insert: sqlx::query::QueryAs<
+        'q,
+        sqlx::Postgres,
+        (uuid::Uuid, time::OffsetDateTime),
+        sqlx::postgres::PgArguments,
+    >,
+    iris: &[String],
+    snapshots: &[Value],
+) -> Result<(uuid::Uuid, time::OffsetDateTime), sqlx::Error> {
+    let mut tx = state.pool.begin().await?;
+    let row = insert.fetch_one(&mut *tx).await?;
+    for (iri, note) in iris.iter().zip(snapshots) {
+        let object = if note.is_object() {
+            note.clone()
+        } else {
+            json!({"unavailable": true})
+        };
+        crate::moderation_db::insert_evidence(&mut tx, row.0, iri, &object).await?;
+    }
+    tx.commit().await?;
+    Ok(row)
 }
