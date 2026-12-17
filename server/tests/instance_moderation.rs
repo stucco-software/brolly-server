@@ -1096,3 +1096,333 @@ async fn a_long_error_is_stored_without_breaking_the_reason_check() {
         Some(retried.action_id.to_string())
     );
 }
+
+// --- Task 3.3: removing a record ----------------------------------------------------
+
+/// A member with a full identity — a DID, a signing key, a repo at genesis
+/// and the layout — as signup provisions one, plus a Mastodon token and a
+/// session cookie.
+async fn repo_member(h: &Harness, username: &str) -> (Member, String) {
+    let (user, _) = brolly_server::provision::account(
+        &h.db.pool,
+        &h.stores,
+        username,
+        None,
+        "correct-horse-battery",
+        "member",
+        BASE,
+        None,
+        h.state.media_sync,
+    )
+    .await
+    .expect("provision");
+    let app = brolly_mastodon::oauth::register_app(
+        &h.db.pool,
+        "Phanpy",
+        &["https://app.example/cb".into()],
+        "read write follow push",
+        None,
+    )
+    .await
+    .unwrap();
+    let token = brolly_mastodon::oauth::issue_token(
+        &h.db.pool,
+        &app.app.client_id,
+        user.id,
+        "read write follow push",
+    )
+    .await
+    .unwrap();
+    let session =
+        brolly_identity::db::create_session(&h.db.pool, user.id, time::Duration::hours(1), None)
+            .await
+            .unwrap();
+    (
+        Member {
+            id: user.id,
+            username: username.to_string(),
+            token,
+        },
+        format!("{}={session}", brolly_identity::extract::SESSION_COOKIE),
+    )
+}
+
+async fn xrpc_post(h: &Harness, cookie: &str, method: &str, body: &Value) -> Reply {
+    send(
+        h,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/xrpc/{method}"))
+            .header(header::HOST, BASE)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await
+}
+
+const POST_NSID: &str = "app.bsky.feed.post";
+
+fn a_post(text: &str) -> Value {
+    json!({"$type": POST_NSID, "text": text, "createdAt": "2026-12-17T12:00:00.000Z"})
+}
+
+async fn create_record(h: &Harness, cookie: &str, rkey: &str, record: Value) {
+    let reply = xrpc_post(
+        h,
+        cookie,
+        "com.atproto.repo.createRecord",
+        &json!({"collection": POST_NSID, "rkey": rkey, "record": record}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "create: {}", reply.body);
+}
+
+async fn did_of(h: &Harness, m: &Member) -> String {
+    user_of(h, m).await.did_plc.unwrap()
+}
+
+async fn get_record(h: &Harness, m: &Member, rkey: &str) -> Reply {
+    let did = did_of(h, m).await;
+    get(
+        h,
+        &format!("/xrpc/com.atproto.repo.getRecord?repo={did}&collection={POST_NSID}&rkey={rkey}"),
+        None,
+    )
+    .await
+}
+
+fn record_iri(m: &Member, rkey: &str) -> String {
+    format!("{}at/{POST_NSID}/{rkey}", root_of(m))
+}
+
+fn held_record(m: &Member, rkey: &str) -> String {
+    format!("{}moderation/held/at/{POST_NSID}/{rkey}", root_of(m))
+}
+
+const RKEY: &str = "3lbbbbbbbbbbb";
+
+async fn commit_ops(h: &Harness) -> Vec<brolly_atproto::firehose::Op> {
+    brolly_atproto::firehose::since(&h.db.pool, None, 1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            brolly_atproto::firehose::Event::Commit(commit) => Some(commit.ops),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[tokio::test]
+async fn removing_a_record_deletes_it_from_the_repo() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let (bob, cookie) = repo_member(&h, "bob").await;
+    create_record(&h, &cookie, RKEY, a_post("unique-text-to-remove")).await;
+    assert_eq!(get_record(&h, &bob, RKEY).await.status, StatusCode::OK);
+    let at_uri = format!("at://{}/{POST_NSID}/{RKEY}", did_of(&h, &bob).await);
+    remove(&h, &keeper, &bob, &at_uri).await.unwrap();
+
+    let gone = get_record(&h, &bob, RKEY).await;
+    assert_ne!(gone.status, StatusCode::OK, "{}", gone.body);
+    let did = did_of(&h, &bob).await;
+    let car = get(
+        &h,
+        &format!("/xrpc/com.atproto.sync.getRepo?did={did}"),
+        None,
+    )
+    .await;
+    assert_eq!(car.status, StatusCode::OK);
+    assert!(!car.body.contains("unique-text-to-remove"));
+    let ops = commit_ops(&h).await;
+    let last = ops.last().unwrap();
+    assert_eq!(last.action, brolly_atproto::firehose::Action::Delete);
+    assert_eq!(last.path, format!("{POST_NSID}/{RKEY}"));
+    assert!(exists_in_pod(&h, &bob, &held_record(&bob, RKEY)));
+    let pod = h.stores.pod(bob.id).unwrap();
+    assert!(brolly_atproto::ingest::read(&pod.read_store(), &record_iri(&bob, RKEY)).is_none());
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &held_record(&bob, RKEY)).unwrap()["text"],
+        "unique-text-to-remove"
+    );
+}
+
+async fn upload_blob(h: &Harness, cookie: &str) -> Value {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend(std::iter::repeat_n(7u8, 120));
+    let reply = send(
+        h,
+        Request::builder()
+            .method("POST")
+            .uri("/xrpc/com.atproto.repo.uploadBlob")
+            .header(header::HOST, BASE)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "image/png")
+            .body(Body::from(bytes))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "uploadBlob: {}", reply.body);
+    reply.json()["blob"].clone()
+}
+
+fn with_image(text: &str, blob: &Value) -> Value {
+    let mut post = a_post(text);
+    post["embed"] = json!({
+        "$type": "app.bsky.embed.images",
+        "images": [{"image": blob, "alt": ""}],
+    });
+    post
+}
+
+#[tokio::test]
+async fn with_media_sync_the_sole_blob_404s() {
+    let h = on_both().await;
+    if !h.state.media_sync {
+        return;
+    }
+    let keeper = admin(&h, "keeper").await;
+    let (bob, cookie) = repo_member(&h, "bob").await;
+    let blob = upload_blob(&h, &cookie).await;
+    create_record(&h, &cookie, RKEY, with_image("a picture", &blob)).await;
+    let did = did_of(&h, &bob).await;
+    let cid = blob["ref"]["$link"].as_str().unwrap();
+    let uri = format!("/xrpc/com.atproto.sync.getBlob?did={did}&cid={cid}");
+    assert_eq!(get(&h, &uri, None).await.status, StatusCode::OK);
+    remove(&h, &keeper, &bob, &record_iri(&bob, RKEY))
+        .await
+        .unwrap();
+    assert_eq!(get(&h, &uri, None).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn without_media_sync_removal_never_consults_the_index() {
+    let base = on_both().await;
+    let state = brolly_server::AppState {
+        media_sync: false,
+        ..base.state.clone()
+    };
+    let h = Harness {
+        router: brolly_server::app(state.clone(), "server/static"),
+        state,
+        db: brolly_test_support::TestDb {
+            url: base.db.url.clone(),
+            pool: base.db.pool.clone(),
+        },
+        dir: std::sync::Arc::clone(&base.dir),
+        stores: std::sync::Arc::clone(&base.stores),
+    };
+    let keeper = admin(&h, "keeper").await;
+    let (bob, cookie) = repo_member(&h, "bob").await;
+    // A file in /~/media/ the record names, put there by the owner.
+    let put = pod_call(
+        &h,
+        &bob,
+        Some(&bob),
+        "PUT",
+        "/~/media/picture",
+        Some(("image/png", PNG.to_vec())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.body);
+    let digest = {
+        use brolly_store::resources::PodRead;
+        let pod = h.stores.pod(bob.id).unwrap();
+        pod.read_store()
+            .meta(&format!("{}media/picture", root_of(&bob)))
+            .unwrap()
+            .unwrap()
+            .blob
+            .unwrap()
+            .digest
+    };
+    let cid = brolly_atproto::blob::cid_of(&digest).unwrap();
+    let blob =
+        json!({"$type": "blob", "ref": {"$link": cid}, "mimeType": "image/png", "size": PNG.len()});
+    create_record(&h, &cookie, RKEY, with_image("a picture", &blob)).await;
+    remove(&h, &keeper, &bob, &record_iri(&bob, RKEY))
+        .await
+        .unwrap();
+    assert_ne!(get_record(&h, &bob, RKEY).await.status, StatusCode::OK);
+    assert!(
+        exists_in_pod(&h, &bob, &format!("{}media/picture", root_of(&bob))),
+        "with media off nothing reads the index, and the original stays"
+    );
+    assert!(exists_in_pod(
+        &h,
+        &bob,
+        &format!("{}moderation/held/media/picture", root_of(&bob))
+    ));
+}
+
+#[tokio::test]
+async fn media_cleanup_never_deletes_held_media() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let media = upload(&h, &bob).await;
+    let status = post_status(
+        &h,
+        &bob,
+        &format!("status=x&visibility=public&media_ids[]={media}"),
+    )
+    .await;
+    remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    let held = format!("{}moderation/held/media/{media}", root_of(&bob));
+    // Held media carries only the held predicates: nothing the cleanup reads.
+    let pod = h.stores.pod(bob.id).unwrap();
+    assert_eq!(
+        brolly_store::media::mark(&pod.read_store(), &held).unwrap(),
+        None
+    );
+    assert!(!brolly_store::media::in_media(&root_of(&bob), &held));
+    if h.state.media_sync {
+        brolly_server::media::cleanup_step(&h.state, time::OffsetDateTime::now_utc() + days(30))
+            .await;
+    }
+    assert!(exists_in_pod(&h, &bob, &held));
+}
+
+#[tokio::test]
+async fn a_failed_record_delete_keeps_the_hold_and_the_live_media_and_retries() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let (bob, cookie) = repo_member(&h, "bob").await;
+    create_record(&h, &cookie, RKEY, a_post("still public")).await;
+    moderation::seam::refuse_delete(bob.id, "the commit was refused");
+    let failed = remove(&h, &keeper, &bob, &record_iri(&bob, RKEY)).await;
+    moderation::seam::allow_delete(bob.id);
+    assert!(matches!(failed, Err(ActionError::Failed(_))), "{failed:?}");
+    assert_eq!(
+        get_record(&h, &bob, RKEY).await.status,
+        StatusCode::OK,
+        "still public"
+    );
+    assert!(exists_in_pod(&h, &bob, &held_record(&bob, RKEY)));
+    let log = mdb::actions(&h.db.pool, Some(bob.id), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(log[0].outcome, "failed");
+    remove(&h, &keeper, &bob, &record_iri(&bob, RKEY))
+        .await
+        .unwrap();
+    assert_ne!(get_record(&h, &bob, RKEY).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_suspended_authors_record_can_be_removed() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let (bob, cookie) = repo_member(&h, "bob").await;
+    create_record(&h, &cookie, RKEY, a_post("before suspension")).await;
+    suspend(&h, &bob).await;
+    remove(&h, &keeper, &bob, &record_iri(&bob, RKEY))
+        .await
+        .unwrap();
+    let pod = h.stores.pod(bob.id).unwrap();
+    assert!(brolly_atproto::ingest::read(&pod.read_store(), &record_iri(&bob, RKEY)).is_none());
+    assert!(exists_in_pod(&h, &bob, &held_record(&bob, RKEY)));
+}
