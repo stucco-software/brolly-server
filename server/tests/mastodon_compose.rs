@@ -1313,6 +1313,298 @@ async fn a_direct_post_with_no_recipients_grants_only_the_author() {
     assert_author_grant(&h, alice, &note_iri);
 }
 
+// --- a status by id answers only who may read it (Tier 1, U1) ---------------------
+
+/// `GET /api/v1/statuses/{id}`, with or without a bearer token.
+async fn get_status(h: &Harness, id: &str, token: Option<&str>) -> Reply {
+    let mut request = Request::builder()
+        .uri(format!("/api/v1/statuses/{id}"))
+        .header(header::HOST, BASE);
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    send(h, request.body(Body::empty()).unwrap()).await
+}
+
+/// Bob follows alice, recorded on alice's side, where the compose-time
+/// snapshot reads it.
+fn bob_follows_alice(h: &Harness, alice: uuid::Uuid) {
+    h.stores
+        .pod(alice)
+        .unwrap()
+        .write(|w| {
+            brolly_activitypub::follows::put(
+                w,
+                &brolly_identity::webid::actor("alice", BASE),
+                brolly_activitypub::follows::Role::Follower,
+                &brolly_identity::webid::actor("bob", BASE),
+                "2026-01-01T00:00:00.000000000Z",
+                None,
+            )
+        })
+        .unwrap();
+}
+
+/// Post through the Mastodon composer and return the status id.
+async fn post_status(h: &Harness, token: &str, form: &str) -> String {
+    let created = post_form(h, "/api/v1/statuses", form, token).await;
+    assert_eq!(created.status, StatusCode::OK, "post: {}", created.body);
+    created.json()["id"].as_str().unwrap().to_string()
+}
+
+/// The status id of a note alice published through the Solid outbox.
+fn status_of(note_iri: &str, owner: uuid::Uuid) -> String {
+    let ulid = brolly_mastodon::status_id::note_id_from_iri(note_iri).unwrap();
+    brolly_mastodon::status_id::encode(ulid, owner).unwrap()
+}
+
+/// Make a note look as it did before ADR 0017: no ACL of its own, so it
+/// inherits the owner-only `/~/` default.
+fn strip_own_acl(h: &Harness, owner: uuid::Uuid, status_id: &str) {
+    let ulid = status_id.split_at(26).0;
+    let acl = format!("https://alice.brolly.test/~/notes/{ulid}.acl");
+    let removed = h
+        .stores
+        .pod(owner)
+        .unwrap()
+        .write(|w| w.remove(&acl))
+        .unwrap();
+    assert!(removed, "setup: {acl} was not there to remove");
+}
+
+/// A token for `user` holding only `scopes`.
+async fn a_token_with(h: &Harness, user: uuid::Uuid, scopes: &str) -> String {
+    let app = brolly_mastodon::oauth::register_app(
+        &h.db.pool,
+        "Scoped",
+        &["https://app.example/cb".into()],
+        "read write follow",
+        None,
+    )
+    .await
+    .unwrap();
+    brolly_mastodon::oauth::issue_token(&h.db.pool, &app.app.client_id, user, scopes)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_followers_only_status_is_not_found_anonymously() {
+    let h = harness().await;
+    let (alice, token) = a_member(&h, "alice").await;
+    a_member(&h, "bob").await;
+    bob_follows_alice(&h, alice);
+    let id = post_status(&h, &token, "status=hush&visibility=private").await;
+
+    let reply = get_status(&h, &id, None).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "body: {}", reply.body);
+    assert_eq!(reply.json()["error"], "Record not found");
+}
+
+#[tokio::test]
+async fn a_followers_only_status_is_not_found_for_a_non_follower() {
+    let h = harness().await;
+    let (alice, token) = a_member(&h, "alice").await;
+    a_member(&h, "bob").await;
+    let (_, carol_token) = a_member(&h, "carol").await;
+    bob_follows_alice(&h, alice);
+    let id = post_status(&h, &token, "status=hush&visibility=private").await;
+
+    let reply = get_status(&h, &id, Some(&carol_token)).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "body: {}", reply.body);
+}
+
+#[tokio::test]
+async fn a_followers_only_status_is_read_by_a_follower_granted_at_compose() {
+    let h = harness().await;
+    let (alice, token) = a_member(&h, "alice").await;
+    let (_, bob_token) = a_member(&h, "bob").await;
+    bob_follows_alice(&h, alice);
+    let id = post_status(&h, &token, "status=hush&visibility=private").await;
+
+    let reply = get_status(&h, &id, Some(&bob_token)).await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+    assert_eq!(reply.json()["id"], id);
+}
+
+#[tokio::test]
+async fn a_followers_only_status_is_read_by_its_author() {
+    let h = harness().await;
+    let (_, token) = a_member(&h, "alice").await;
+    let id = post_status(&h, &token, "status=hush&visibility=private").await;
+
+    let reply = get_status(&h, &id, Some(&token)).await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+}
+
+#[tokio::test]
+async fn a_direct_status_is_read_only_by_the_addressed_and_the_author() {
+    let h = harness().await;
+    let (alice, alice_token) = a_member(&h, "alice").await;
+    let (_, bob_token) = a_member(&h, "bob").await;
+    let (_, carol_token) = a_member(&h, "carol").await;
+    let session = a_session(&h, alice).await;
+    let (_, note_iri) = publish_outbox(
+        &h,
+        &session,
+        json!([brolly_identity::webid::actor("bob", BASE)]),
+        json!([]),
+        serde_json::Value::Null,
+    )
+    .await;
+    let id = status_of(&note_iri, alice);
+
+    for (token, expected, who) in [
+        (Some(bob_token.as_str()), StatusCode::OK, "the addressed"),
+        (Some(alice_token.as_str()), StatusCode::OK, "the author"),
+        (
+            Some(carol_token.as_str()),
+            StatusCode::NOT_FOUND,
+            "a stranger",
+        ),
+        (None, StatusCode::NOT_FOUND, "anonymous"),
+    ] {
+        let reply = get_status(&h, &id, token).await;
+        assert_eq!(reply.status, expected, "{who}: {}", reply.body);
+    }
+}
+
+#[tokio::test]
+async fn a_public_and_an_unlisted_status_are_read_anonymously() {
+    let h = harness().await;
+    let (_, token) = a_member(&h, "alice").await;
+    for visibility in ["public", "unlisted"] {
+        let id = post_status(&h, &token, &format!("status=hi&visibility={visibility}")).await;
+        let reply = get_status(&h, &id, None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{visibility}: {}", reply.body);
+    }
+}
+
+#[tokio::test]
+async fn a_public_note_without_its_own_acl_reads_anonymously() {
+    // Spec U1 step 3: ADR 0017 migrated nothing, so a post from before
+    // October has no ACL of its own. WAC alone would hide it.
+    let h = harness().await;
+    let (alice, token) = a_member(&h, "alice").await;
+    let id = post_status(&h, &token, "status=old%20news&visibility=public").await;
+    strip_own_acl(&h, alice, &id);
+
+    let reply = get_status(&h, &id, None).await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+}
+
+#[tokio::test]
+async fn a_followers_only_note_without_its_own_acl_is_refused_to_a_follower() {
+    // The safe side: a follower of a pre-October followers-only post was never
+    // granted, and its addressing names a collection, not them.
+    let h = harness().await;
+    let (alice, token) = a_member(&h, "alice").await;
+    let (_, bob_token) = a_member(&h, "bob").await;
+    bob_follows_alice(&h, alice);
+    let id = post_status(&h, &token, "status=hush&visibility=private").await;
+    strip_own_acl(&h, alice, &id);
+
+    let reply = get_status(&h, &id, Some(&bob_token)).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "body: {}", reply.body);
+    let reply = get_status(&h, &id, Some(&token)).await;
+    assert_eq!(reply.status, StatusCode::OK, "the author: {}", reply.body);
+}
+
+#[tokio::test]
+async fn a_direct_note_without_its_own_acl_reads_only_to_the_addressed() {
+    let h = harness().await;
+    let (alice, _) = a_member(&h, "alice").await;
+    let (_, bob_token) = a_member(&h, "bob").await;
+    let (_, carol_token) = a_member(&h, "carol").await;
+    let session = a_session(&h, alice).await;
+    let (_, note_iri) = publish_outbox(
+        &h,
+        &session,
+        json!([brolly_identity::webid::actor("bob", BASE)]),
+        json!([]),
+        serde_json::Value::Null,
+    )
+    .await;
+    let id = status_of(&note_iri, alice);
+    strip_own_acl(&h, alice, &id);
+
+    assert_eq!(
+        get_status(&h, &id, Some(&bob_token)).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_status(&h, &id, Some(&carol_token)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get_status(&h, &id, None).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn an_as_public_addressed_note_reads_anonymously() {
+    // A Solid client may spell the public collection `as:Public`.
+    let h = harness().await;
+    let (alice, _) = a_member(&h, "alice").await;
+    let session = a_session(&h, alice).await;
+    for public in ["as:Public", "Public"] {
+        let (_, note_iri) = publish_outbox(
+            &h,
+            &session,
+            json!([public]),
+            json!([]),
+            serde_json::Value::Null,
+        )
+        .await;
+        let reply = get_status(&h, &status_of(&note_iri, alice), None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{public}: {}", reply.body);
+        assert!(
+            acl_quads(&h, alice, &note_iri).iter().any(|q| {
+                q.predicate.to_string() == format!("<{ACL}agentClass>")
+                    && q.object.to_string() == format!("<{FOAF_AGENT}>")
+            }),
+            "{public}: the grant writer missed the public addressing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_bad_token_on_status_is_401() {
+    let h = harness().await;
+    let (_, token) = a_member(&h, "alice").await;
+    let id = post_status(&h, &token, "status=hi&visibility=public").await;
+
+    let reply = get_status(&h, &id, Some("not-a-token")).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNAUTHORIZED,
+        "body: {}",
+        reply.body
+    );
+}
+
+#[tokio::test]
+async fn a_token_without_read_scope_reads_as_anonymous() {
+    let h = harness().await;
+    let (alice, token) = a_member(&h, "alice").await;
+    let (bob, _) = a_member(&h, "bob").await;
+    bob_follows_alice(&h, alice);
+    let bob_write_only = a_token_with(&h, bob, "write").await;
+    let public = post_status(&h, &token, "status=hi&visibility=public").await;
+    let private = post_status(&h, &token, "status=hush&visibility=private").await;
+
+    assert_eq!(
+        get_status(&h, &public, Some(&bob_write_only)).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_status(&h, &private, Some(&bob_write_only)).await.status,
+        StatusCode::NOT_FOUND,
+        "a token without read:statuses reads as nobody"
+    );
+}
+
 // --- deleting a status deletes its media (spec 4, H5) --------------------------------
 
 #[tokio::test]

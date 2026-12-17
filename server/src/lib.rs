@@ -39,6 +39,7 @@ pub mod ratelimit;
 pub mod record_write;
 pub mod recovery;
 pub mod relay;
+pub mod social;
 pub mod solid_oidc;
 pub mod tls;
 pub mod xrpc;

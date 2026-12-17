@@ -45,7 +45,7 @@ pub struct Author {
 /// candidates silently stopped matching. Storage canonicalizes now, but an
 /// activity still arrives in whatever form the sender chose, and this function
 /// runs before that. Both shorthands are permitted by AS2 itself.
-fn is_public(value: &str) -> bool {
+pub fn is_public(value: &str) -> bool {
     matches!(
         value,
         "https://www.w3.org/ns/activitystreams#Public"
@@ -61,6 +61,15 @@ fn addressed_to_public(field: &Value) -> bool {
         Value::Array(items) => items.iter().any(|i| i.as_str().is_some_and(is_public)),
         _ => false,
     }
+}
+
+/// Is the note addressed publicly — any spelling of `as:Public` in `to` or
+/// `cc`? True for public and unlisted alike: unlisted is a discoverability
+/// question, not an access one (spec U1).
+pub fn addressed_publicly_any(note: &Value) -> bool {
+    ["to", "cc"]
+        .iter()
+        .any(|field| note.get(*field).is_some_and(addressed_to_public))
 }
 
 fn is_empty_audience(field: &Value) -> bool {

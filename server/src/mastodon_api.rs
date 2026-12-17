@@ -30,19 +30,19 @@ use serde_json::{Value, json};
 use crate::AppState;
 
 /// Default and maximum page sizes, matching Mastodon's.
-const DEFAULT_LIMIT: usize = 20;
-const MAX_LIMIT: usize = 40;
+pub(crate) const DEFAULT_LIMIT: usize = 20;
+pub(crate) const MAX_LIMIT: usize = 40;
 
-fn error(status: StatusCode, message: &str) -> Response {
+pub(crate) fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(instance::error(message))).into_response()
 }
 
 /// Mastodon's own 404 body, used everywhere a record is missing.
-fn not_found() -> Response {
+pub(crate) fn not_found() -> Response {
     error(StatusCode::NOT_FOUND, "Record not found")
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     error(
         StatusCode::UNAUTHORIZED,
         "The access token is invalid or expired",
@@ -57,7 +57,7 @@ fn host_of(headers: &HeaderMap) -> &str {
 }
 
 /// The Client API is apex-only, like the OAuth surface it authenticates with.
-fn wrong_host(state: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) fn wrong_host(state: &AppState, headers: &HeaderMap) -> bool {
     extract::subdomain_user(host_of(headers), &state.base_domain).is_some()
 }
 
@@ -84,7 +84,7 @@ const SOLID_CLIENT: &str = "solid-oidc";
 /// Credential parsing goes through `identity::extract` — the only place in the
 /// workspace permitted to read an `Authorization` header, enforced by
 /// `tests/architecture.rs`.
-async fn authenticated(
+pub(crate) async fn authenticated(
     state: &AppState,
     headers: &HeaderMap,
     method: &Method,
@@ -124,8 +124,26 @@ async fn authenticated(
     }
 }
 
+/// The credential, if the request carries one, for an endpoint a stranger
+/// may also call (spec U1).
+///
+/// No `Authorization` header is anonymous: `Ok(None)`. A credential that is
+/// presented and fails is refused exactly as [`authenticated`] refuses it,
+/// never quietly downgraded: a client whose token expired should learn so.
+pub(crate) async fn optional_viewer(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+) -> Result<Option<(User, Grant, Via)>, Response> {
+    if !headers.contains_key(header::AUTHORIZATION) {
+        return Ok(None);
+    }
+    authenticated(state, headers, method, uri).await.map(Some)
+}
+
 /// Build the `Author` the translation layer needs.
-async fn author_for(state: &AppState, user: &User) -> translate::Author {
+pub(crate) async fn author_for(state: &AppState, user: &User) -> translate::Author {
     // The depiction is read beside the profile's own fields (spec 4, H6): it
     // is member data the profile form does not own, so it never rides in
     // `Profile` — and the one read of the pod covers both.
@@ -160,7 +178,7 @@ async fn author_for(state: &AppState, user: &User) -> translate::Author {
 }
 
 /// The username behind an actor IRI, if it is one of ours.
-fn local_username(state: &AppState, actor: &str) -> Option<String> {
+pub(crate) fn local_username(state: &AppState, actor: &str) -> Option<String> {
     // An actor IRI is `https://<user>.<base>/actor`; the WebID helper already
     // knows how to read a username out of one of ours, and returns None for
     // anything remote.
@@ -171,7 +189,7 @@ fn local_username(state: &AppState, actor: &str) -> Option<String> {
 }
 
 /// Resolve an actor IRI to a local member, if it is one.
-async fn local_author(state: &AppState, actor: &str) -> Option<translate::Author> {
+pub(crate) async fn local_author(state: &AppState, actor: &str) -> Option<translate::Author> {
     let username = local_username(state, actor)?;
     // The public timeline is unauthenticated, and this is where each note's
     // author is resolved for it — a disabled account's posts must vanish
@@ -281,7 +299,7 @@ pub async fn account(
 /// a `Vec` through `serde_urlencoded`, which is what axum's `Query` uses — the
 /// bracket form is a *different key*, and the bare form keeps only one value.
 /// So the query is parsed directly and both spellings are accepted.
-fn repeated(query: Option<&str>, name: &str) -> Vec<String> {
+pub(crate) fn repeated(query: Option<&str>, name: &str) -> Vec<String> {
     let bracketed = format!("{name}[]");
     form_urlencoded::parse(query.unwrap_or_default().as_bytes())
         .filter(|(key, _)| key == name || *key == bracketed)
@@ -297,7 +315,7 @@ async fn account_user(state: &AppState, id: &str) -> Option<User> {
 
 /// The active member an account id names. A disabled account answers as one
 /// that isn't there, as it does everywhere else on the Client API.
-async fn member(state: &AppState, id: &str) -> Option<User> {
+pub(crate) async fn member(state: &AppState, id: &str) -> Option<User> {
     account_user(state, id).await.filter(User::is_active)
 }
 
@@ -306,7 +324,7 @@ async fn member(state: &AppState, id: &str) -> Option<User> {
 /// whom they follow, who follows them, and what is waiting either way (BR3).
 /// `other_id` is echoed as the client sent it; with no `other`, or no pod,
 /// every field is false.
-fn relationship(
+pub(crate) fn relationship(
     state: &AppState,
     viewer: &User,
     pod: Option<&Pod>,
@@ -624,7 +642,7 @@ pub struct TimelineQuery {
     max_id: Option<String>,
 }
 
-fn page_limit(requested: Option<usize>) -> usize {
+pub(crate) fn page_limit(requested: Option<usize>) -> usize {
     requested.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
@@ -726,11 +744,12 @@ pub async fn public_timeline(
 }
 
 /// Read one note out of its author's pod, given its IRI.
-async fn fetch_note(state: &AppState, iri: &str) -> Option<Value> {
-    let username = iri
-        .strip_prefix("https://")
-        .and_then(|rest| rest.split_once('.'))
-        .map(|(user, _)| user.to_string())?;
+pub(crate) async fn fetch_note(state: &AppState, iri: &str) -> Option<Value> {
+    // The host names the owner, and only a host under our base domain names
+    // one of ours (spec U1, M6): splitting off the first label would read
+    // `alice.elsewhere.example` as alice.
+    let host = iri.strip_prefix("https://")?.split('/').next()?;
+    let username = extract::subdomain_user(host, &state.base_domain)?;
     // Same reasoning as local_author: `public_note_iris` is a store-index
     // query with no notion of account status, so a disabled member's note
     // must be dropped here, at the point it is fetched by owner.
@@ -749,14 +768,29 @@ async fn fetch_note(state: &AppState, iri: &str) -> Option<Value> {
 ///
 /// The id decodes to a note identifier and an owner, so this is a decode plus a
 /// primary-key lookup — no index, no routing table (ADR 0015).
+///
+/// Answered only to who may read the note through the pod (spec U1): this
+/// read uses the server's own handle, so the check WAC would make is made
+/// here. A refusal is Mastodon's 404, never a 403 that confirms the status
+/// exists. Optionally authenticated: no credential is anonymous, a failing
+/// one is a 401, and a valid one without `read:statuses` reads as anonymous
+/// (Mastodon needs no scope to read a public status).
 pub async fn status(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     Path(id): Path<String>,
 ) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
+    let viewer = match optional_viewer(&state, &headers, &method, &uri).await {
+        Ok(viewer) => viewer
+            .filter(|(_, grant, _)| oauth::has_scope(&grant.scopes, "read:statuses"))
+            .map(|(user, _, _)| user),
+        Err(refused) => return refused,
+    };
     let Some((note_id, owner)) = status_id::decode(&id) else {
         return not_found();
     };
@@ -774,6 +808,9 @@ pub async fn status(
     let Some(note) = brolly_store::collection::read_record(&pod.read_store(), &iri) else {
         return not_found();
     };
+    if !crate::social::can_read(&state, &user, &pod, viewer.as_ref(), &iri) {
+        return not_found();
+    }
 
     let author = author_for(&state, &user).await;
     match translate::try_status(&note, &author, &state.base_domain) {
@@ -1811,7 +1848,7 @@ pub async fn notifications(
 // --- stubs and the catch-all -----------------------------------------------------
 
 /// Endpoints that exist, are empty, and say so in JSON.
-fn stub(body: &'static str) -> Response {
+pub(crate) fn stub(body: &'static str) -> Response {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],

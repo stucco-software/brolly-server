@@ -57,7 +57,10 @@ pub fn read_grants(
         .into_iter()
         .chain(addressed(note, "cc"))
     {
-        if entry == PUBLIC {
+        // Every spelling AS2 permits (spec U1): a Solid client that wrote
+        // `as:Public` meant public, and a grant matched only on the full IRI
+        // left its note owner-only.
+        if crate::translate::is_public(&entry) {
             grants.push(ReadGrant::Public);
         } else if entry == followers {
             grants.extend(snapshot.iter().cloned().map(ReadGrant::Agent));
@@ -488,6 +491,24 @@ mod tests {
             assert_eq!(
                 read_grants(&note, FOLLOWERS, &[], resolve_nothing),
                 vec![ReadGrant::Public]
+            );
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_public_grants_the_public_class() {
+        // Spec U1: a Solid client may write either shorthand AS2 permits.
+        for public in [
+            "https://www.w3.org/ns/activitystreams#Public",
+            "http://www.w3.org/ns/activitystreams#Public",
+            "as:Public",
+            "Public",
+        ] {
+            let note = json!({"to": [public]});
+            assert_eq!(
+                read_grants(&note, FOLLOWERS, &[], resolve_nothing),
+                vec![ReadGrant::Public],
+                "{public}"
             );
         }
     }
