@@ -494,6 +494,11 @@ pub fn spawn(state: AppState) {
                     profiles_unchanged = report.profiles_unchanged,
                     profiles_refused = report.profiles_refused,
                     profiles_requeued = report.profiles_requeued,
+                    backfilled = report.backfilled,
+                    indexed = report.indexed,
+                    cleaned = report.cleaned,
+                    cleanup_kept = report.cleanup_kept,
+                    cleanup_deferred = report.cleanup_deferred,
                     elapsed_ms,
                     "the recovery pass ran"
                 ),
