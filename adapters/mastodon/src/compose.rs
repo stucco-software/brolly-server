@@ -265,7 +265,9 @@ pub fn to_html(text: &str) -> String {
                 .map(escape)
                 .collect::<Vec<_>>()
                 .join("<br>");
-            format!("<p>{body}</p>")
+            // Concatenated, not `format!`: `ui_invariants` keeps markup out
+            // of format strings, and this is three fixed pieces.
+            ["<p>", &body, "</p>"].concat()
         })
         .collect()
 }

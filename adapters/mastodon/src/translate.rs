@@ -394,9 +394,10 @@ mod tests {
     #[test]
     fn content_map_is_sanitized() {
         // A note carrying only the language-keyed form renders it, sanitized.
-        let mut note = a_reply();
-        note.as_object_mut().unwrap().remove("content");
-        note["contentMap"] = json!({"en": "<p>hi</p><script>alert(1)</script>"});
+        let note = json!({
+            "id": a_reply()["id"].clone(),
+            "contentMap": {"en": "<p>hi</p><script>alert(1)</script>"},
+        });
         let status = try_status(&note, &author(Uuid::from_u128(1)), "brolly.test").unwrap();
         assert_eq!(status["content"], "<p>hi</p>");
         assert_eq!(status["language"], "en");
