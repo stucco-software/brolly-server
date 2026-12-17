@@ -209,6 +209,11 @@ pub struct PassReport {
     /// Cleanup rows left for a later tick: a busy, dirty or inexact member,
     /// or the step's budget spent.
     pub cleanup_deferred: usize,
+    /// Report evidence rows deleted past their purge time (spec 2026-12-18,
+    /// M2).
+    pub evidence_purged: u64,
+    /// Reports whose target was deleted, given a purge time this tick.
+    pub evidence_scheduled: u64,
 }
 
 /// One pass: up to [`DIRTY_PER_PASS`] dirty members, then up to
@@ -233,6 +238,13 @@ pub async fn pass(state: &AppState) -> PassReport {
         report.cleaned = cleaned.deleted;
         report.cleanup_kept = cleaned.kept;
         report.cleanup_deferred = cleaned.deferred;
+    }
+    // Instance moderation (spec M2): evidence past its retention goes.
+    if state.instance_moderation {
+        let (purged, scheduled) =
+            crate::moderation::pass_step(state, time::OffsetDateTime::now_utc()).await;
+        report.evidence_purged = purged;
+        report.evidence_scheduled = scheduled;
     }
     report
 }
@@ -499,6 +511,8 @@ pub fn spawn(state: AppState) {
                     cleaned = report.cleaned,
                     cleanup_kept = report.cleanup_kept,
                     cleanup_deferred = report.cleanup_deferred,
+                    evidence_purged = report.evidence_purged,
+                    evidence_scheduled = report.evidence_scheduled,
                     elapsed_ms,
                     "the recovery pass ran"
                 ),

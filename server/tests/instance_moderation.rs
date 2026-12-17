@@ -429,3 +429,92 @@ async fn with_moderation_off_no_evidence_is_captured() {
         .unwrap();
     assert_eq!(iris, vec![iri_of(&status)]);
 }
+
+// --- Task 2.2: resolution and the purge step ---------------------------------------
+
+#[tokio::test]
+async fn resolving_sets_the_purge_date_and_logs() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = raw_report(&h, &alice, &bob).await;
+    let keeper_user = user_of(&h, &keeper).await;
+    brolly_server::moderation::resolve_report(
+        &h.state,
+        &keeper_user,
+        id,
+        Resolution::Dismissed,
+        "not spam",
+    )
+    .await
+    .unwrap();
+    let row = mdb::report(&h.db.pool, id).await.unwrap().unwrap();
+    let purge = row.evidence_purge_after.unwrap();
+    let expected = time::OffsetDateTime::now_utc() + days(180);
+    assert!(
+        (purge - expected).abs() < time::Duration::minutes(5),
+        "{purge}"
+    );
+    let log = mdb::actions(&h.db.pool, None, None, 10).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].action, "dismiss_report");
+    assert_eq!(log[0].reason, "not spam");
+    assert_eq!(log[0].report_id, Some(id));
+    assert_eq!(log[0].target_id, Some(bob.id));
+    assert!(
+        brolly_server::moderation::resolve_report(
+            &h.state,
+            &keeper_user,
+            id,
+            Resolution::Actioned,
+            ""
+        )
+        .await
+        .is_err(),
+        "once"
+    );
+}
+
+#[tokio::test]
+async fn the_pass_purges_due_evidence() {
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = raw_report(&h, &alice, &bob).await;
+    let mut conn = h.db.pool.acquire().await.unwrap();
+    mdb::insert_evidence(
+        &mut conn,
+        id,
+        "https://bob.brolly.test/~/notes/x",
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let past = time::OffsetDateTime::now_utc() - days(1);
+    mdb::resolve(&mut conn, id, None, Resolution::Actioned, past)
+        .await
+        .unwrap();
+    drop(conn);
+    let report = brolly_server::recovery::pass(&h.state).await;
+    assert_eq!(report.evidence_purged, 1);
+    assert!(mdb::evidence(&h.db.pool, id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_pass_schedules_a_deleted_targets_evidence() {
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let id = raw_report(&h, &alice, &bob).await;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(bob.id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let report = brolly_server::recovery::pass(&h.state).await;
+    assert_eq!(report.evidence_scheduled, 1);
+    let row = mdb::report(&h.db.pool, id).await.unwrap().unwrap();
+    assert!(row.resolved_at.is_none());
+    assert!(row.evidence_purge_after.is_some());
+}
