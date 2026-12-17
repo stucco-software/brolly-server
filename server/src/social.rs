@@ -171,6 +171,11 @@ pub fn can_read(
         return false;
     }
     let read = pod.read_store();
+    // Instance moderation (spec 2026-12-18, M3): a held resource is the
+    // owner's alone. No status id points there; this guards a future one.
+    if state.instance_moderation && brolly_solid::hold::is_held(&read, &base, path) {
+        return false;
+    }
     let Ok(acl) = brolly_authz::effective_acl(&read, &base, path) else {
         return false;
     };

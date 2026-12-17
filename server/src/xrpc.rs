@@ -2247,7 +2247,11 @@ pub(crate) async fn read_current(
                     let targets = brolly_atproto::profile::media_targets(r, &id, &document)?;
                     let project = |target: Option<String>, field: &str| {
                         target.and_then(|t| {
-                            match brolly_atproto::profile::media_ref(r, &t, &storage) {
+                            let held = |target: &str| {
+                                state.instance_moderation
+                                    && brolly_solid::hold::is_held_iri(r, &storage, target)
+                            };
+                            match brolly_atproto::profile::media_ref_unless(r, &t, &storage, &held) {
                                 Ok(blob) => Some(blob.to_value()),
                                 Err(why) => {
                                     tracing::info!(user = %user.id, field, target = %t, reason = ?why, "a profile picture is not projected to Bluesky");

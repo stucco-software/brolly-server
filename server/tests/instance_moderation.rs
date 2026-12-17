@@ -518,3 +518,251 @@ async fn the_pass_schedules_a_deleted_targets_evidence() {
     assert!(row.resolved_at.is_none());
     assert!(row.evidence_purge_after.is_some());
 }
+
+// --- Task 3.1: the hold is owner-only -------------------------------------------
+
+use axum::body::Body;
+use axum::http::{Request, header};
+
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0,
+    1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89,
+];
+
+/// A request to `owner`'s pod: anonymous, or as `viewer` with a Solid token
+/// our issuer minted.
+async fn pod_call(
+    h: &Harness,
+    owner: &Member,
+    viewer: Option<&Member>,
+    method: &str,
+    path: &str,
+    body: Option<(&str, Vec<u8>)>,
+) -> Reply {
+    let host = format!("{}.{BASE}", owner.username);
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, &host);
+    if let Some(viewer) = viewer {
+        let (authorization, proof) =
+            solid_headers(h, &viewer.webid(), method, &format!("https://{host}{path}"));
+        request = request
+            .header(header::AUTHORIZATION, authorization)
+            .header("dpop", proof);
+    }
+    let body = match body {
+        Some((content_type, bytes)) => {
+            request = request.header(header::CONTENT_TYPE, content_type);
+            Body::from(bytes)
+        }
+        None => Body::empty(),
+    };
+    send(h, request.body(body).unwrap()).await
+}
+
+fn root_of(m: &Member) -> String {
+    format!("https://{}.{BASE}/~/", m.username)
+}
+
+/// Mark `path` in `owner`'s pod held, as the instance's write would.
+fn mark_held(h: &Harness, owner: &Member, path: &str) {
+    let resource = format!("https://{}.{BASE}{path}", owner.username);
+    let pod = h.stores.pod(owner.id).unwrap();
+    pod.write(|w| {
+        w.put(
+            &format!("{resource}.meta"),
+            brolly_store::resources::Content::Auxiliary(&brolly_solid::hold::mark(
+                &resource,
+                brolly_solid::hold::FOR_REMOVE_POST,
+                &[(brolly_solid::hold::HELD_BY, "test")],
+            )),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Give `path` in `owner`'s pod a public-read ACL, as the owner might.
+fn make_public(h: &Harness, owner: &Member, path: &str) {
+    let resource = format!("https://{}.{BASE}{path}", owner.username);
+    let pod = h.stores.pod(owner.id).unwrap();
+    pod.write(|w| {
+        w.put(
+            &format!("{resource}.acl"),
+            brolly_store::resources::Content::Auxiliary(&brolly_store::media::public_acl(
+                &resource,
+                &owner.webid(),
+            )),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A public Turtle document at `path` in `owner`'s pod, held or not.
+async fn a_document(h: &Harness, owner: &Member, path: &str, held: bool) {
+    let put = pod_call(
+        h,
+        owner,
+        Some(owner),
+        "PUT",
+        path,
+        Some((
+            "text/turtle",
+            b"<#it> <http://schema.org/name> \"held\" .".to_vec(),
+        )),
+    )
+    .await;
+    assert!(put.status.is_success(), "put: {} {}", put.status, put.body);
+    make_public(h, owner, path);
+    if held {
+        mark_held(h, owner, path);
+    }
+}
+
+const HELD_DOC: &str = "/~/moderation/held/notes/01J5ZP7WQC5V1TQ3M8BRFNV8HA";
+
+#[tokio::test]
+async fn held_resources_are_404_to_everyone_but_the_owner() {
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    // A public ACL the owner wrote doesn't open it.
+    a_document(&h, &alice, HELD_DOC, true).await;
+    for method in ["GET", "HEAD", "OPTIONS"] {
+        let anonymous = pod_call(&h, &alice, None, method, HELD_DOC, None).await;
+        assert_eq!(
+            anonymous.status,
+            StatusCode::NOT_FOUND,
+            "anonymous {method}"
+        );
+        let other = pod_call(&h, &alice, Some(&bob), method, HELD_DOC, None).await;
+        assert_eq!(
+            other.status,
+            StatusCode::NOT_FOUND,
+            "another member {method}"
+        );
+    }
+    for aux in [".acl", ".meta"] {
+        let anonymous = pod_call(&h, &alice, None, "GET", &format!("{HELD_DOC}{aux}"), None).await;
+        assert_eq!(anonymous.status, StatusCode::NOT_FOUND, "{aux}");
+    }
+    let delete = pod_call(&h, &alice, Some(&bob), "DELETE", HELD_DOC, None).await;
+    assert_eq!(delete.status, StatusCode::NOT_FOUND);
+    let owner = pod_call(&h, &alice, Some(&alice), "GET", HELD_DOC, None).await;
+    assert_eq!(owner.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_owners_wac_allow_on_a_held_resource_has_no_public_modes() {
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    a_document(&h, &alice, HELD_DOC, true).await;
+    let owner = pod_call(&h, &alice, Some(&alice), "GET", HELD_DOC, None).await;
+    let allow = owner
+        .headers
+        .get("wac-allow")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(allow.contains("user=\""), "{allow}");
+    assert!(!allow.contains("public=\"read"), "{allow}");
+    // The same document unheld still says public read.
+    a_document(&h, &alice, "/~/open/doc", false).await;
+    let open = pod_call(&h, &alice, Some(&alice), "GET", "/~/open/doc", None).await;
+    let allow = open.headers.get("wac-allow").unwrap().to_str().unwrap();
+    assert!(allow.contains("public=\"read"), "{allow}");
+}
+
+#[tokio::test]
+async fn the_owner_can_read_and_delete_held_posts() {
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    a_document(&h, &alice, HELD_DOC, true).await;
+    let read = pod_call(&h, &alice, Some(&alice), "GET", HELD_DOC, None).await;
+    assert_eq!(read.status, StatusCode::OK);
+    assert!(read.body.contains("held"));
+    let deleted = pod_call(&h, &alice, Some(&alice), "DELETE", HELD_DOC, None).await;
+    assert!(
+        deleted.status.is_success(),
+        "{} {}",
+        deleted.status,
+        deleted.body
+    );
+}
+
+#[tokio::test]
+async fn an_unmarked_resource_in_a_members_own_held_folder_stays_public() {
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    a_document(&h, &alice, "/~/moderation/held/mine", false).await;
+    let anonymous = pod_call(&h, &alice, None, "GET", "/~/moderation/held/mine", None).await;
+    assert_eq!(anonymous.status, StatusCode::OK);
+}
+
+async fn profile_page(h: &Harness, owner: &Member) -> Reply {
+    let request = Request::builder()
+        .uri("/profile")
+        .header(header::HOST, format!("{}.{BASE}", owner.username))
+        .header(header::ACCEPT, "text/html")
+        .body(Body::empty())
+        .unwrap();
+    send(h, request).await
+}
+
+#[tokio::test]
+async fn a_held_image_is_not_eligible_as_a_profile_image_or_avatar() {
+    let h = on_both().await;
+    let alice = member(&h, "alice").await;
+    let path = "/~/moderation/held/media/01J5ZP7WQC5V1TQ3M8BRFNV8HA";
+    let put = pod_call(
+        &h,
+        &alice,
+        Some(&alice),
+        "PUT",
+        path,
+        Some(("image/png", PNG.to_vec())),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.body);
+    make_public(&h, &alice, path);
+    let target = format!("https://alice.{BASE}{path}");
+    let pod = h.stores.pod(alice.id).unwrap();
+    pod.write(|w| {
+        w.insert(&[oxigraph::model::Quad::new(
+            oxigraph::model::NamedNode::new_unchecked(alice.webid()),
+            oxigraph::model::NamedNode::new_unchecked(brolly_domain::vocab::FOAF_DEPICTION),
+            oxigraph::model::NamedNode::new_unchecked(&target),
+            oxigraph::model::GraphName::NamedNode(oxigraph::model::NamedNode::new_unchecked(
+                format!("https://alice.{BASE}/profile"),
+            )),
+        )])
+    })
+    .unwrap();
+    // Unheld, public: the page shows it.
+    assert!(profile_page(&h, &alice).await.body.contains(&target));
+    mark_held(&h, &alice, path);
+    assert!(
+        !profile_page(&h, &alice).await.body.contains(&target),
+        "a held image is no profile image"
+    );
+    // The avatar check, as the server calls it.
+    let root = root_of(&alice);
+    let read = pod.read_store();
+    let held = |t: &str| brolly_solid::hold::is_held_iri(&read, &root, t);
+    assert_eq!(
+        brolly_atproto::profile::media_ref_unless(&read, &target, &root, &held),
+        Err(brolly_atproto::profile::Ineligible::Held)
+    );
+}
+
+#[tokio::test]
+async fn with_moderation_off_nothing_is_refused() {
+    let h = moderation_off().await;
+    let alice = member(&h, "alice").await;
+    a_document(&h, &alice, HELD_DOC, true).await;
+    let anonymous = pod_call(&h, &alice, None, "GET", HELD_DOC, None).await;
+    assert_eq!(anonymous.status, StatusCode::OK);
+}

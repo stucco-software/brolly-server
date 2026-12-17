@@ -311,7 +311,12 @@ pub async fn verify_writes(
         let profile_refs: Vec<BlobRef> = [targets.avatar, targets.banner]
             .into_iter()
             .flatten()
-            .filter_map(|t| bsky::media_ref(r, &t, &root).ok())
+            .filter_map(|t| {
+                let held = |target: &str| {
+                    state.instance_moderation && brolly_solid::hold::is_held_iri(r, &root, target)
+                };
+                bsky::media_ref_unless(r, &t, &root, &held).ok()
+            })
             .collect();
         Ok(blob::verify(
             r,

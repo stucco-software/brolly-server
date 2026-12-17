@@ -11,6 +11,7 @@
 
 pub mod client_documents;
 pub mod conditional;
+pub mod hold;
 pub mod ldp;
 pub mod negotiate;
 pub mod oidc;

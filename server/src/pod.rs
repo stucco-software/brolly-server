@@ -48,6 +48,10 @@ pub struct PodRequest {
     /// The member's WebID: `solid:owner` on the storage root (H6), and the
     /// only place in a pod response that names the person rather than the pod.
     pub webid: String,
+    /// The target is held (spec 2026-12-18, M3), so only the owner reached
+    /// this far: its `WAC-Allow` names no `public=` modes, because nobody
+    /// but them can use them.
+    pub held: bool,
 }
 
 /// Resolve the subdomain to a user, and the credential to a [`Caller`].
@@ -135,7 +139,17 @@ async fn resolve(
         Ok(caller) => caller,
         Err(refused) => return Err(unauthorized(refused, &apex)),
     };
+    // Instance moderation (spec 2026-12-18, M3, D3): a held resource is the
+    // owner's alone, whatever its ACLs say. For anyone else every method
+    // answers what a missing resource answers, before LDP runs, so neither
+    // its content nor its existence leaks. Consulted only with the switch on.
+    let held =
+        state.instance_moderation && brolly_solid::hold::is_held(&pod.read_store(), &base, path);
+    if held && !caller.subject.owns(&base) {
+        return Err((StatusCode::NOT_FOUND, "no such resource").into_response());
+    }
     Ok(PodRequest {
+        held,
         storage_root: routing::storage_root(&username, &state.base_domain),
         webid: webid::webid(&username, &state.base_domain),
         base,
@@ -1390,9 +1404,14 @@ fn headers_for(
             description.kind(),
         ),
     ));
+    let public: &[AccessMode] = if request.held {
+        &[]
+    } else {
+        &description.public
+    };
     out.push((
         header::HeaderName::from_static("wac-allow"),
-        wac_allow(&description.granted, &description.public),
+        wac_allow(&description.granted, public),
     ));
     out
 }

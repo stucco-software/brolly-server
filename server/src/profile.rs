@@ -363,8 +363,16 @@ async fn html(
             tracing::debug!(?refused, "the profile page's caller did not verify");
             crate::pod::Caller::anonymous()
         });
-    let depiction = brolly_solid::profile::depiction(&read, &id.webid, &id.document)
-        .filter(|target| reads_target(pod, &id.storage_root, target, &caller.subject));
+    let depiction =
+        brolly_solid::profile::depiction(&read, &id.webid, &id.document).filter(|target| {
+            reads_target(
+                pod,
+                &id.storage_root,
+                target,
+                &caller.subject,
+                state.instance_moderation,
+            )
+        });
 
     render(&ProfileDocument {
         chrome: state.chrome(),
@@ -386,7 +394,8 @@ async fn html(
 /// of the target can never disagree about who reads what. The target must be
 /// in this pod's storage: `foaf:depiction` points at "any pod binary", and a
 /// target elsewhere — another member's pod, a remote IRI, a protocol route on
-/// this host — is not this pod's to evaluate. Unevaluable does not render,
+/// this host — is not this pod's to evaluate. With `moderation` on, a held
+/// target (spec 2026-12-18, M3) never renders. Unevaluable does not render,
 /// which is the same answer the browser's fetch of it would get from the
 /// default-deny; a member who wants a cross-pod avatar publishes it with the
 /// target's own `.acl`, on the pod that holds it.
@@ -395,6 +404,7 @@ fn reads_target(
     storage_root: &str,
     target: &str,
     subject: &brolly_identity::Subject,
+    moderation: bool,
 ) -> bool {
     let Some(rest) = target.strip_prefix(storage_root) else {
         return false;
@@ -402,6 +412,11 @@ fn reads_target(
     let base = storage_root.strip_suffix("/~/").unwrap_or(storage_root);
     let path = format!("/~/{rest}");
     pod.read(|r| {
+        // Instance moderation (spec M3): a held image is no profile image,
+        // whatever its ACL says.
+        if moderation && brolly_solid::hold::is_held(r, base, &path) {
+            return Ok(false);
+        }
         Ok(brolly_solid::ldp::granted_modes(r, base, &path, subject).contains(&AccessMode::Read))
     })
     .unwrap_or(false)

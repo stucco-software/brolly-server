@@ -301,6 +301,8 @@ pub enum Ineligible {
     NotAnAvatarType(String),
     TooLarge(u64),
     NotPublic,
+    /// Held by a moderator (spec 2026-12-18, M3): never an avatar.
+    Held,
     Store(String),
 }
 
@@ -308,6 +310,21 @@ pub enum Ineligible {
 /// a binary in the member's own pod (`root` is their storage root), a PNG or
 /// JPEG of at most [`AVATAR_MAX_BYTES`], that an anonymous agent may read.
 pub fn media_ref(r: &impl PodRead, target: &str, root: &str) -> Result<BlobRef, Ineligible> {
+    media_ref_unless(r, target, root, &|_| false)
+}
+
+/// [`media_ref`], refusing a target `held` says is held by a moderator
+/// (spec 2026-12-18, M3). The predicate comes from the server, which knows
+/// whether instance moderation is on; this crate never reads a switch.
+pub fn media_ref_unless(
+    r: &impl PodRead,
+    target: &str,
+    root: &str,
+    held: &dyn Fn(&str) -> bool,
+) -> Result<BlobRef, Ineligible> {
+    if held(target) {
+        return Err(Ineligible::Held);
+    }
     let path = target
         .strip_prefix(root)
         .map(|rest| format!("/~/{rest}"))
