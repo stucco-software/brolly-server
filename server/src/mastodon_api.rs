@@ -1543,6 +1543,7 @@ pub async fn create_status(
         visibility: form.visibility.unwrap_or_else(|| "public".into()),
         in_reply_to: in_reply_to_iri,
         attachments,
+        ..Default::default()
     };
 
     if let Err(e) = compose::validate(&composition) {

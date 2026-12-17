@@ -131,6 +131,13 @@ pub struct Composition {
     /// The IRI of the note being replied to.
     pub in_reply_to: Option<String>,
     pub attachments: Vec<Attachment>,
+    /// Mastodon Tier 1 (spec T6): mentions, hashtags and links render, and
+    /// the mentioned are addressed. Off, the note is composed as before.
+    pub tier_1: bool,
+    /// The active local members the text mentions, resolved by the server.
+    pub mentions: Vec<crate::mention::LocalMention>,
+    /// The instance's base domain, for mention and hashtag links.
+    pub base_domain: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -146,6 +153,8 @@ pub enum ComposeError {
         actual: usize,
     },
     UnknownVisibility(String),
+    /// A direct post that mentions no local member (spec T6, Tier 1).
+    NoRecipients,
 }
 
 impl std::fmt::Display for ComposeError {
@@ -163,6 +172,10 @@ impl std::fmt::Display for ComposeError {
             ComposeError::UnknownVisibility(v) => {
                 write!(f, "Validation failed: Visibility {v} is not recognised")
             }
+            ComposeError::NoRecipients => write!(
+                f,
+                "Validation failed: Direct messages need at least one recipient"
+            ),
         }
     }
 }
@@ -197,6 +210,9 @@ pub fn validate(composition: &Composition) -> Result<(), ComposeError> {
             actual: composition.attachments.len(),
         });
     }
+    if composition.tier_1 && composition.visibility == "direct" && composition.mentions.is_empty() {
+        return Err(ComposeError::NoRecipients);
+    }
     Ok(())
 }
 
@@ -204,6 +220,24 @@ pub fn validate(composition: &Composition) -> Result<(), ComposeError> {
 ///
 /// The inverse of `translate::visibility`, and the pair has to agree or a post
 /// composes as one thing and renders as another.
+/// [`audience`] with the mentioned actors added (spec T6's table).
+fn audience_with(
+    visibility: &str,
+    followers: &str,
+    mentioned: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let (mut to, mut cc) = audience(visibility, followers);
+    match visibility {
+        "public" | "unlisted" => cc.extend(mentioned.iter().cloned()),
+        "private" => to.extend(mentioned.iter().cloned()),
+        "direct" => to = mentioned.to_vec(),
+        _ => {}
+    }
+    to.dedup();
+    cc.dedup();
+    (to, cc)
+}
+
 fn audience(visibility: &str, followers: &str) -> (Vec<String>, Vec<String>) {
     match visibility {
         "public" => (vec![PUBLIC.into()], vec![followers.into()]),
@@ -293,8 +327,23 @@ fn escape(text: &str) -> String {
 /// The `id` is left for the publisher to mint, since that is where the note's
 /// IRI is decided.
 pub fn note(composition: &Composition, actor: &str, followers: &str, published: &str) -> Value {
-    let (to, cc) = audience(&composition.visibility, followers);
-    let html = to_html(&composition.text);
+    let (to, cc, html, tags) = if composition.tier_1 {
+        let mentioned: Vec<String> = composition
+            .mentions
+            .iter()
+            .map(|m| m.actor.clone())
+            .collect();
+        let (to, cc) = audience_with(&composition.visibility, followers, &mentioned);
+        let (html, tags) = crate::mention::render(
+            &composition.text,
+            &composition.mentions,
+            &composition.base_domain,
+        );
+        (to, cc, html, tags)
+    } else {
+        let (to, cc) = audience(&composition.visibility, followers);
+        (to, cc, to_html(&composition.text), Vec::new())
+    };
 
     let mut note = json!({
         "type": "Note",
@@ -326,6 +375,10 @@ pub fn note(composition: &Composition, actor: &str, followers: &str, published: 
 
     if let Some(parent) = composition.in_reply_to.as_deref() {
         note["inReplyTo"] = json!(parent);
+    }
+
+    if !tags.is_empty() {
+        note["tag"] = Value::Array(tags);
     }
 
     if !composition.attachments.is_empty() {
@@ -670,5 +723,57 @@ mod tests {
             {"type": "Document", "url": "https://elsewhere.example/cat.png"}
         ]});
         assert!(minted_media(&note, "https://alice.brolly.test").is_empty());
+    }
+
+    fn with_mentions(visibility: &str) -> Composition {
+        Composition {
+            text: "hi @bob".into(),
+            visibility: visibility.into(),
+            tier_1: true,
+            mentions: vec![crate::mention::LocalMention {
+                username: "bob".into(),
+                actor: "https://bob.brolly.test/actor".into(),
+            }],
+            base_domain: "brolly.test".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn audience_table_for_every_visibility_with_mentions() {
+        let bob = "https://bob.brolly.test/actor";
+        let at = |v: &str| {
+            let note = note(&with_mentions(v), ACTOR, FOLLOWERS, "2026-12-17T00:00:00Z");
+            (note["to"].clone(), note["cc"].clone())
+        };
+        assert_eq!(at("public"), (json!([PUBLIC]), json!([FOLLOWERS, bob])));
+        assert_eq!(at("unlisted"), (json!([FOLLOWERS]), json!([PUBLIC, bob])));
+        assert_eq!(at("private"), (json!([FOLLOWERS, bob]), json!([])));
+        assert_eq!(at("direct"), (json!([bob]), json!([])));
+        let tagged = note(&with_mentions("public"), ACTOR, FOLLOWERS, "t");
+        assert_eq!(tagged["tag"][0]["type"], "Mention");
+    }
+
+    #[test]
+    fn direct_without_mentions_is_refused_with_tier_1() {
+        let mut composition = with_mentions("direct");
+        composition.mentions.clear();
+        assert_eq!(validate(&composition), Err(ComposeError::NoRecipients));
+        assert_eq!(
+            ComposeError::NoRecipients.to_string(),
+            "Validation failed: Direct messages need at least one recipient"
+        );
+        composition.tier_1 = false;
+        assert_eq!(validate(&composition), Ok(()));
+    }
+
+    #[test]
+    fn off_composes_as_before_even_with_mentions_resolved() {
+        let mut composition = with_mentions("direct");
+        composition.tier_1 = false;
+        let note = note(&composition, ACTOR, FOLLOWERS, "t");
+        assert_eq!(note["to"], json!([]));
+        assert!(note.get("tag").is_none());
+        assert_eq!(note["content"], "<p>hi @bob</p>");
     }
 }

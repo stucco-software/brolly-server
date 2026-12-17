@@ -259,10 +259,11 @@ pub async fn reblog(
         }
         None => {
             let form = reblog_form(&headers, &body);
-            let visibility = match form.visibility.as_deref() {
-                Some(v @ ("public" | "unlisted" | "private")) => v,
-                _ => "public",
-            };
+            let visibility = form
+                .visibility
+                .as_deref()
+                .filter(|v| matches!(*v, "public" | "unlisted" | "private"))
+                .unwrap_or("public");
             let followers = webid::followers(&user.username, &state.base_domain);
             let (to, cc) = boost_audience(visibility, &followers);
             let announce = json!({
