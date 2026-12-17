@@ -147,22 +147,38 @@ pub(crate) async fn author_for(state: &AppState, user: &User) -> translate::Auth
     // The depiction is read beside the profile's own fields (spec 4, H6): it
     // is member data the profile form does not own, so it never rides in
     // `Profile` — and the one read of the pod covers both.
-    let (profile, media) = match state.stores.pod(user.id) {
+    let (profile, media, tier_1) = match state.stores.pod(user.id) {
         Ok(pod) => {
             let read = pod.read_store();
             let webid = webid::webid(&user.username, &state.base_domain);
             let document = webid::profile_document(&user.username, &state.base_domain);
+            // Mastodon Tier 1 (spec T7): the counts, from the same pod.
+            let tier_1 = state.mastodon_tier_1.then(|| {
+                let actor = webid::actor(&user.username, &state.base_domain);
+                let outbox = webid::outbox(&user.username, &state.base_domain);
+                let (statuses, newest) =
+                    brolly_store::collection::count_in(&read, &outbox, &["Create"], true);
+                AccountFacts {
+                    listed: brolly_solid::profile::listed_in_directory(&read, &webid, &document),
+                    followers: follows::followers(&read, &actor),
+                    following: follows::following(&read, &actor),
+                    statuses,
+                    newest,
+                }
+            });
             (
                 brolly_solid::profile::read(&read, &webid, &document),
                 brolly_solid::profile::media(&read, &webid, &document),
+                tier_1,
             )
         }
         Err(_) => (
             brolly_solid::profile::Profile::blank(),
             brolly_solid::profile::Media::default(),
+            None,
         ),
     };
-    translate::Author {
+    let mut author = translate::Author {
         user_id: user.id,
         username: user.username.clone(),
         display_name: profile.display_name,
@@ -180,7 +196,68 @@ pub(crate) async fn author_for(state: &AppState, user: &User) -> translate::Auth
         // Stage 4d, P8: `as:image`, only with media on.
         header: state.media_sync.then_some(media.image).flatten(),
         ..Default::default()
+    };
+    if let Some(facts) = tier_1 {
+        author.tier_1 = true;
+        author.listed = facts.listed;
+        author.statuses_count = facts.statuses;
+        author.last_status_at = facts.newest.map(|t| t.chars().take(10).collect());
+        let mut actors = facts.followers;
+        let followers_len = actors.len();
+        actors.extend(facts.following);
+        let active = active_local(state, &actors).await;
+        author.followers_count = active[..followers_len].iter().filter(|a| **a).count() as u64;
+        author.following_count = active[followers_len..].iter().filter(|a| **a).count() as u64;
+        author.created_at = created_at(state, user).await;
     }
+    author
+}
+
+/// What an Account shows with Tier 1 on (spec T7), read with the profile.
+struct AccountFacts {
+    listed: bool,
+    followers: Vec<String>,
+    following: Vec<String>,
+    statuses: u64,
+    newest: Option<String>,
+}
+
+/// For each actor, is it a local, active member? One query for all.
+async fn active_local(state: &AppState, actors: &[String]) -> Vec<bool> {
+    let names: Vec<Option<String>> = actors.iter().map(|a| local_username(state, a)).collect();
+    let wanted: Vec<String> = names.iter().flatten().cloned().collect();
+    let active: std::collections::HashSet<String> = if wanted.is_empty() {
+        Default::default()
+    } else {
+        sqlx::query_as::<_, (String,)>(
+            "SELECT username FROM users WHERE username = ANY($1) AND status = 'active'",
+        )
+        .bind(&wanted)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(u,)| u)
+        .collect()
+    };
+    names
+        .into_iter()
+        .map(|n| n.is_some_and(|n| active.contains(&n)))
+        .collect()
+}
+
+/// The account's creation, RFC 3339 (spec T7).
+async fn created_at(state: &AppState, user: &User) -> String {
+    sqlx::query_as::<_, (time::OffsetDateTime,)>("SELECT created_at FROM users WHERE id = $1")
+        .bind(user.id)
+        .fetch_one(&state.pool)
+        .await
+        .ok()
+        .and_then(|(t,)| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_default()
 }
 
 /// The username behind an actor IRI, if it is one of ours.
@@ -307,6 +384,28 @@ pub async fn verify_credentials(
         "note": account["note"].clone(),
         "fields": [],
     });
+    // Mastodon Tier 1 (spec T7, T13): the member's posting defaults, the
+    // bio as text, pending follow requests, and no role.
+    if state.mastodon_tier_1 {
+        let (preferences, pending) = match state.stores.pod(user.id) {
+            Ok(pod) => {
+                let read = pod.read_store();
+                let root = crate::social::root_of(&state, &user);
+                let actor = webid::actor(&user.username, &state.base_domain);
+                (
+                    crate::social::mastodon_settings(&read, &root).preferences,
+                    follows::edges(&read, &actor, Role::Pending).len(),
+                )
+            }
+            Err(_) => (Default::default(), 0),
+        };
+        account["source"]["privacy"] = json!(preferences.visibility.as_deref().unwrap_or("public"));
+        account["source"]["sensitive"] = json!(preferences.sensitive.unwrap_or(false));
+        account["source"]["language"] = json!(preferences.language);
+        account["source"]["note"] = json!(author.bio);
+        account["source"]["follow_requests_count"] = json!(pending);
+        account["role"] = Value::Null;
+    }
     Json(account).into_response()
 }
 
@@ -2098,6 +2197,16 @@ pub async fn update_credentials(
             }
             if let Some(discoverable) = update.discoverable {
                 profile.discoverable = discoverable;
+                // Mastodon Tier 1 (spec T10, D10): an explicit choice is the
+                // directory opt-in, on a predicate of its own.
+                if state.mastodon_tier_1 {
+                    brolly_solid::profile::set_listed_in_directory(
+                        w,
+                        &id,
+                        &document,
+                        discoverable,
+                    )?;
+                }
             }
             brolly_solid::profile::write(w, &id, &document, &profile)?;
             Ok((
@@ -2645,6 +2754,13 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
         .route("/api/v1/accounts/relationships", get(relationships))
         .route("/api/v1/accounts/lookup", get(lookup_account))
         .route("/api/v1/accounts/{id}", get(account))
+        .route(
+            "/api/v1/accounts/{id}/statuses",
+            only(
+                get(crate::mastodon_social::account_statuses),
+                &[Method::GET],
+            ),
+        )
         .route("/api/v1/accounts/{id}/followers", get(account_followers))
         .route("/api/v1/accounts/{id}/following", get(account_following))
         .route("/api/v1/accounts/{id}/follow", post(follow_account))

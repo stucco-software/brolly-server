@@ -1039,3 +1039,243 @@ async fn context_of_an_unreadable_status_is_404() {
     .await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
 }
+
+// --- Task 4.4: account statuses and complete accounts ------------------------
+
+fn statuses_uri(member: &Member, query: &str) -> String {
+    format!("/api/v1/accounts/{}/statuses{query}", member.account_id())
+}
+
+async fn update_credentials(h: &Harness, member: &Member, form: &str) -> Reply {
+    call(
+        h,
+        "PATCH",
+        "/api/v1/accounts/update_credentials",
+        Some(&member.token),
+        Some(form),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn account_statuses_shows_public_posts_anonymously() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let public = sid(&post_status(&h, &alice, "status=open").await);
+    let unlisted = sid(&post_status(&h, &alice, "status=quiet&visibility=unlisted").await);
+    post_status(&h, &alice, "status=closed&visibility=private").await;
+    let list = get(&h, &statuses_uri(&alice, ""), None).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    assert_eq!(list.ids(), vec![unlisted, public]);
+}
+
+#[tokio::test]
+async fn account_statuses_shows_followers_only_posts_to_a_granted_follower() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &bob, &alice).await;
+    let private = sid(&post_status(&h, &alice, "status=closed&visibility=private").await);
+    let list = get(&h, &statuses_uri(&alice, ""), Some(&bob.token)).await;
+    assert_eq!(list.ids(), vec![private]);
+}
+
+#[tokio::test]
+async fn exclude_replies_keeps_self_replies() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let other = sid(&post_status(&h, &bob, "status=bob").await);
+    let root = sid(&post_status(&h, &alice, "status=root").await);
+    let own = sid(&reply_to(&h, &alice, &root, "status=more").await);
+    reply_to(&h, &alice, &other, "status=hi%20bob").await;
+    let list = get(&h, &statuses_uri(&alice, "?exclude_replies=true"), None).await;
+    assert_eq!(list.ids(), vec![own, root]);
+}
+
+#[tokio::test]
+async fn exclude_reblogs_drops_boosts() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let theirs = sid(&post_status(&h, &bob, "status=bob").await);
+    let mine = sid(&post_status(&h, &alice, "status=mine").await);
+    post(
+        &h,
+        &format!("/api/v1/statuses/{theirs}/reblog"),
+        &alice.token,
+        "",
+    )
+    .await;
+    let all = get(&h, &statuses_uri(&alice, ""), None).await.json();
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert_eq!(all[0]["reblog"]["id"], theirs);
+    let list = get(&h, &statuses_uri(&alice, "?exclude_reblogs=true"), None).await;
+    assert_eq!(list.ids(), vec![mine]);
+}
+
+#[tokio::test]
+async fn only_media_keeps_attachments() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    post_status(&h, &alice, "status=words").await;
+    publish(
+        &h,
+        &alice,
+        &json!({
+            "type": "Create",
+            "to": [public()],
+            "object": {
+                "type": "Note",
+                "content": "a picture",
+                "to": [public()],
+                "attachment": [{"type": "Document", "mediaType": "image/png", "url": "https://example.com/a.png"}],
+            },
+        }),
+    )
+    .await;
+    let list = get(&h, &statuses_uri(&alice, "?only_media=true"), None)
+        .await
+        .json();
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list[0]["media_attachments"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pinned_returns_pins_in_pin_order() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let first = sid(&post_status(&h, &alice, "status=one").await);
+    let second = sid(&post_status(&h, &alice, "status=two").await);
+    post_status(&h, &alice, "status=three").await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{second}/pin"),
+        &alice.token,
+        "",
+    )
+    .await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{first}/pin"),
+        &alice.token,
+        "",
+    )
+    .await;
+    let list = get(&h, &statuses_uri(&alice, "?pinned=true"), None).await;
+    assert_eq!(list.ids(), vec![first, second]);
+}
+
+#[tokio::test]
+async fn tagged_filters_by_hashtag() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let tagged = sid(&post_status(&h, &alice, "status=%23Rust%20rocks").await);
+    post_status(&h, &alice, "status=plain").await;
+    let list = get(&h, &statuses_uri(&alice, "?tagged=rust"), None).await;
+    assert_eq!(list.ids(), vec![tagged]);
+}
+
+#[tokio::test]
+async fn account_counts_are_real() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &alice).await;
+    follow(&h, &alice, &bob).await;
+    post_status(&h, &alice, "status=one").await;
+    post_status(&h, &alice, "status=two&visibility=private").await;
+    post_status(&h, &alice, "status=%40bob%20psst&visibility=direct").await;
+    let account = get(
+        &h,
+        &format!("/api/v1/accounts/{}", alice.account_id()),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(account["followers_count"], 1);
+    assert_eq!(account["following_count"], 1);
+    assert_eq!(account["statuses_count"], 2, "direct posts are not counted");
+    assert_eq!(account["last_status_at"].as_str().unwrap().len(), 10);
+}
+
+#[tokio::test]
+async fn discoverable_is_null_when_never_chosen() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let account = get(
+        &h,
+        &format!("/api/v1/accounts/{}", alice.account_id()),
+        None,
+    )
+    .await
+    .json();
+    assert!(account["discoverable"].is_null(), "{account}");
+    assert_eq!(account["indexable"], false);
+}
+
+#[tokio::test]
+async fn a_member_who_only_edited_their_name_is_not_listed() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let updated = update_credentials(&h, &alice, "display_name=Alice").await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert!(updated.json()["discoverable"].is_null());
+}
+
+#[tokio::test]
+async fn explicit_discoverable_true_lists_and_false_unlists() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let listed = update_credentials(&h, &alice, "discoverable=true")
+        .await
+        .json();
+    assert_eq!(listed["discoverable"], true);
+    let unlisted = update_credentials(&h, &alice, "discoverable=false")
+        .await
+        .json();
+    assert!(unlisted["discoverable"].is_null());
+}
+
+#[tokio::test]
+async fn created_at_is_the_account_creation() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let account = get(
+        &h,
+        &format!("/api/v1/accounts/{}", alice.account_id()),
+        None,
+    )
+    .await
+    .json();
+    let created = account["created_at"].as_str().unwrap();
+    assert!(
+        time::OffsetDateTime::parse(created, &time::format_description::well_known::Rfc3339)
+            .is_ok(),
+        "{created}"
+    );
+}
+
+#[tokio::test]
+async fn with_the_switch_off_accounts_are_unchanged() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &alice).await;
+    post_status(&h, &alice, "status=one").await;
+    let account = get(
+        &h,
+        &format!("/api/v1/accounts/{}", alice.account_id()),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(account["followers_count"], 0);
+    assert_eq!(account["statuses_count"], 0);
+    assert_eq!(account["discoverable"], true);
+    assert_eq!(account["created_at"], "");
+    assert!(account.get("indexable").is_none());
+    let statuses = get(&h, &statuses_uri(&alice, ""), None).await;
+    assert_eq!(statuses.status, StatusCode::NOT_FOUND);
+}

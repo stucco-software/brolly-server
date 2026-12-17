@@ -121,6 +121,44 @@ fn first_iri(store: &impl PodRead, webid: &str, document: &str, predicate: &str)
 /// The distinction matters: `discoverable` defaults true when absent, so
 /// collapsing absent into false would quietly de-list every member who has
 /// never touched their settings.
+/// Has the member explicitly opted into the directory (Mastodon Tier 1, spec
+/// T10, D10)? `brolly:listedInDirectory true` only: the legacy
+/// `toot:discoverable`, which [`write`] writes on every save, is not consent.
+pub fn listed_in_directory(store: &impl PodRead, webid: &str, document: &str) -> bool {
+    flag(store, webid, document, vocab::BROLLY_LISTED_IN_DIRECTORY) == Some(true)
+}
+
+/// Record the member's explicit directory choice. A predicate of its own,
+/// which [`write`] never touches.
+pub fn set_listed_in_directory(
+    w: &mut PodWrite<'_>,
+    webid: &str,
+    document: &str,
+    listed: bool,
+) -> Result<(), StoreError> {
+    let graph = iri(document);
+    let subject = NamedOrBlankNode::NamedNode(iri(webid));
+    let existing: Vec<Quad> = w
+        .quads_for_pattern(
+            Some((&subject).into()),
+            Some(iri(vocab::BROLLY_LISTED_IN_DIRECTORY).as_ref()),
+            None,
+            Some(GraphNameRef::NamedNode(graph.as_ref())),
+        )
+        .filter_map(Result::ok)
+        .collect();
+    w.remove_quads(&existing)?;
+    w.insert(&[Quad::new(
+        subject,
+        iri(vocab::BROLLY_LISTED_IN_DIRECTORY),
+        Term::Literal(Literal::new_typed_literal(
+            if listed { "true" } else { "false" },
+            iri(vocab::XSD_BOOLEAN),
+        )),
+        GraphName::NamedNode(graph),
+    )])
+}
+
 fn flag(store: &impl PodRead, webid: &str, document: &str, predicate: &str) -> Option<bool> {
     let raw = literal(store, webid, document, predicate);
     match raw.as_str() {

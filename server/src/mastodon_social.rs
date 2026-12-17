@@ -837,3 +837,184 @@ async fn push_replies(
     });
     stack.extend(children);
 }
+
+#[derive(Deserialize, Default)]
+pub struct AccountStatusesQuery {
+    limit: Option<usize>,
+    max_id: Option<String>,
+    since_id: Option<String>,
+    min_id: Option<String>,
+    exclude_replies: Option<String>,
+    exclude_reblogs: Option<String>,
+    only_media: Option<String>,
+    pinned: Option<String>,
+    tagged: Option<String>,
+}
+
+/// How far back a profile's paging cursor is looked up.
+const PROFILE_WINDOW: usize = 1000;
+
+/// `GET /api/v1/accounts/{id}/statuses` (spec T7): the member's posts and
+/// boosts from their outbox, newest first, each read-checked for the viewer.
+pub async fn account_statuses(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(id): Path<String>,
+    Query(query): Query<AccountStatusesQuery>,
+) -> Response {
+    if !state.mastodon_tier_1 || wrong_host(&state, &headers) {
+        return not_found();
+    }
+    let viewer = match maybe_signed_in(&state, &headers, &method, &uri, Some("read:statuses")).await
+    {
+        Ok(viewer) => viewer,
+        Err(refused) => return refused,
+    };
+    let Some(owner) = crate::mastodon_api::member(&state, &id).await else {
+        return not_found();
+    };
+    let Ok(pod) = state.stores.pod(owner.id) else {
+        return not_found();
+    };
+    let mut renderer = Renderer::new(&state, viewer.as_ref());
+
+    if truthy(query.pinned.as_deref()) {
+        let pins = {
+            let root = social::root_of(&state, &owner);
+            social::mastodon_settings(&pod.read_store(), &root).pins
+        };
+        let mut statuses = Vec::new();
+        for pin in pins {
+            if let Some((owner, note)) = renderer.readable(&pin.status).await {
+                let author = renderer.author_of_user(&owner).await;
+                if let Some(status) = renderer.status(&note, &author).await {
+                    statuses.push(status);
+                }
+            }
+        }
+        return Json(statuses).into_response();
+    }
+
+    let limit = crate::mastodon_api::page_limit(query.limit);
+    let outbox = webid::outbox(&owner.username, &state.base_domain);
+    let own_base = format!("https://{}.{}/", owner.username, state.base_domain);
+    let tagged = query
+        .tagged
+        .as_deref()
+        .map(brolly_mastodon::mention::tag_name);
+    let exclude_replies = truthy(query.exclude_replies.as_deref());
+    let exclude_reblogs = truthy(query.exclude_reblogs.as_deref());
+    let only_media = truthy(query.only_media.as_deref());
+    let rows = {
+        let read = pod.read_store();
+        let window =
+            brolly_mastodon::timeline::home_with(&read, &outbox, PROFILE_WINDOW, None, true);
+        let upper = match query.max_id.as_deref() {
+            Some(max_id) => match crate::mastodon_api::cursor_for(&window, max_id) {
+                Some(cursor) => Some(cursor),
+                None => return Json(Vec::<Value>::new()).into_response(),
+            },
+            None => None,
+        };
+        let lower = query
+            .min_id
+            .as_deref()
+            .or(query.since_id.as_deref())
+            .and_then(|id| crate::mastodon_api::cursor_for(&window, id));
+        window
+            .into_iter()
+            .filter(|row| upper.as_ref().is_none_or(|u| row.cursor < *u))
+            .filter(|row| lower.as_ref().is_none_or(|l| row.cursor > *l))
+            .filter(|row| {
+                if row.boost_of.is_some() {
+                    return !exclude_reblogs && !only_media && tagged.is_none();
+                }
+                let note = &row.note;
+                if exclude_replies
+                    && let Some(parent) = note["inReplyTo"].as_str()
+                    && !parent.starts_with(&own_base)
+                {
+                    return false;
+                }
+                if only_media && note["attachment"].as_array().is_none_or(Vec::is_empty) {
+                    return false;
+                }
+                if let Some(tag) = &tagged {
+                    let has = note["tag"].as_array().into_iter().flatten().any(|t| {
+                        t["type"] == "Hashtag"
+                            && t["name"]
+                                .as_str()
+                                .is_some_and(|n| brolly_mastodon::mention::tag_name(n) == *tag)
+                    });
+                    if !has {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect::<Vec<_>>()
+    };
+    // `min_id` pages forward: the oldest rows newer than it, taken from the
+    // old end and answered newest first.
+    let forward = query.min_id.is_some();
+    let rows: Vec<_> = if forward {
+        rows.into_iter().rev().collect()
+    } else {
+        rows
+    };
+
+    let mut statuses = Vec::new();
+    for row in rows {
+        if statuses.len() == limit {
+            break;
+        }
+        let status = if row.boost_of.is_some() {
+            let Some(activity_iri) = row.activity["id"].as_str() else {
+                continue;
+            };
+            if !social::can_read(
+                &state,
+                &owner,
+                &pod,
+                renderer.viewer(),
+                activity_iri,
+                &row.activity,
+            ) {
+                continue;
+            }
+            renderer.row(&row).await
+        } else {
+            let Some(iri) = row.note["id"].as_str() else {
+                continue;
+            };
+            match renderer.readable(iri).await {
+                Some((owner, note)) => {
+                    let author = renderer.author_of_user(&owner).await;
+                    renderer.status(&note, &author).await
+                }
+                None => None,
+            }
+        };
+        if let Some(status) = status {
+            statuses.push(status);
+        }
+    }
+    if forward {
+        statuses.reverse();
+    }
+    let base = format!(
+        "https://{}/api/v1/accounts/{id}/statuses?limit={limit}",
+        state.base_domain
+    );
+    let next = (statuses.len() == limit)
+        .then(|| statuses.last().and_then(|s| s["id"].as_str()))
+        .flatten()
+        .map(|last| format!("{base}&max_id={last}"));
+    let prev = statuses
+        .first()
+        .and_then(|s| s["id"].as_str())
+        .map(|first| format!("{base}&min_id={first}"));
+    with_links(Json(statuses).into_response(), next, prev)
+}
