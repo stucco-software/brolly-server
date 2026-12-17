@@ -119,6 +119,53 @@ struct Overview<'a> {
     /// for a member — so without this an admin has no way to discover the
     /// surface they are responsible for.
     is_admin: bool,
+    /// Instance moderation's notices to this member (spec 2026-12-18, M7);
+    /// always empty with it off.
+    notices: Vec<Notice>,
+}
+
+/// One moderation notice, as the dashboard shows it.
+struct Notice {
+    when: String,
+    what: &'static str,
+    reason: String,
+    /// A removed post: where it was, and where in the pod it is held.
+    was: Option<String>,
+    held: Option<String>,
+}
+
+/// The member's moderation notices (spec M7): the same rows the Mastodon
+/// `moderation_warning` notifications come from.
+async fn notices(state: &AppState, user: &brolly_identity::db::User) -> Vec<Notice> {
+    if !state.instance_moderation {
+        return Vec::new();
+    }
+    let rows = match crate::moderation_db::warnings_for(&state.pool, user.id, 50).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!(error = %e, "reading moderation notices failed");
+            return Vec::new();
+        }
+    };
+    rows.into_iter()
+        .map(|row| {
+            let removal = row.action == "remove_post";
+            Notice {
+                when: row.created_at.date().to_string(),
+                what: match row.action.as_str() {
+                    "remove_post" => "A moderator removed a post of yours into your hold.",
+                    "restore_post" => "A moderator restored a post of yours.",
+                    "limit" => "A moderator limited your account: people who don't follow you won't find your posts on this instance's public places.",
+                    "unlimit" => "A moderator lifted the limit on your account.",
+                    "unsuspend" => "Your account was suspended, and a moderator has enabled it again.",
+                    _ => "A moderator acted on your account.",
+                },
+                reason: row.reason,
+                was: row.subject_iri.filter(|_| removal || row.action == "restore_post"),
+                held: row.held_iri.filter(|_| removal),
+            }
+        })
+        .collect()
 }
 
 /// `GET /account`
@@ -145,6 +192,7 @@ pub async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Resp
         used: brolly_domain::media::format_size(pod_bytes),
         quota: brolly_domain::media::format_size(quota_bytes),
         is_admin: session.user.is_admin(),
+        notices: notices(&state, &session.user).await,
     })
 }
 

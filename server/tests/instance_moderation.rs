@@ -3142,3 +3142,32 @@ async fn with_moderation_off_no_new_notification_types_appear() {
         assert!(of_type(&list, "moderation_warning").is_empty());
     }
 }
+
+// --- Task 6.2: dashboard notices ---------------------------------------------------------
+
+#[tokio::test]
+async fn the_dashboard_lists_notices() {
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let page = console(&h, &bob, "GET", "/account", None).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(!page.body.contains("Moderation notices"), "none yet");
+    let status = post_status(&h, &bob, "status=bad").await;
+    remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    let page = console(&h, &bob, "GET", "/account", None).await;
+    assert!(page.body.contains("Moderation notices"), "{}", page.body);
+    assert!(page.body.contains("rule 1"));
+    assert!(page.body.contains(&iri_of(&status)));
+    assert!(page.body.contains(&held_note(&bob, &status)));
+    let h = moderation_off().await;
+    let bob = member(&h, "bob").await;
+    raw_action(&h, "limit", "done", None).await.unwrap();
+    sqlx::query("UPDATE moderation_actions SET target_id = $1")
+        .bind(bob.id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    let page = console(&h, &bob, "GET", "/account", None).await;
+    assert!(!page.body.contains("Moderation notices"));
+}

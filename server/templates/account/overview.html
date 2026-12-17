@@ -43,7 +43,21 @@
         <a class="button" href="/admin">Admin console</a>
       </p>
       {% endif %}
+    </section>{% if !notices.is_empty() %}
+    <section class="dashboard-card">
+      <h2>Moderation notices</h2>
+      <ul>
+        {% for notice in notices %}
+        <li>
+          <strong>{{ notice.when }}</strong>: {{ notice.what }}
+          {% if !notice.reason.is_empty() %}<p>Reason: {{ notice.reason }}</p>{% endif %}
+          {% if let Some(was) = notice.was %}<p class="hint">The post: <span class="mono">{{ was }}</span></p>{% endif %}
+          {% if let Some(held) = notice.held %}<p class="hint">Held at: <span class="mono">{{ held }}</span></p>{% endif %}
+        </li>
+        {% endfor %}
+      </ul>
     </section>
+    {%- endif %}
   </div>
 </div>
 {% endblock %}
