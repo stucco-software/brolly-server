@@ -1445,3 +1445,417 @@ async fn with_the_switch_off_only_follow_kinds_appear() {
     .await;
     assert_eq!(kinds(&notifications(&h, &bob, "").await), vec!["follow"]);
 }
+
+// --- Task 5.2: markers -------------------------------------------------------
+
+#[tokio::test]
+async fn markers_round_trip_and_bump_version() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let saved = post(
+        &h,
+        "/api/v1/markers",
+        &alice.token,
+        "home[last_read_id]=111",
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.json()["home"]["version"], 1);
+    post(
+        &h,
+        "/api/v1/markers",
+        &alice.token,
+        "home[last_read_id]=222",
+    )
+    .await;
+    let read = get(&h, "/api/v1/markers?timeline[]=home", Some(&alice.token))
+        .await
+        .json();
+    assert_eq!(read["home"]["last_read_id"], "222");
+    assert_eq!(read["home"]["version"], 2);
+    assert!(read["home"]["updated_at"].is_string());
+}
+
+#[tokio::test]
+async fn markers_accept_json_and_form() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let saved = post_json(
+        &h,
+        "/api/v1/markers",
+        &alice.token,
+        &json!({"notifications": {"last_read_id": "n1"}}),
+    )
+    .await;
+    assert_eq!(saved.json()["notifications"]["last_read_id"], "n1");
+    post(&h, "/api/v1/markers", &alice.token, "home[last_read_id]=h1").await;
+    let read = get(
+        &h,
+        "/api/v1/markers?timeline[]=home&timeline[]=notifications",
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert_eq!(read["home"]["last_read_id"], "h1");
+    assert_eq!(read["notifications"]["last_read_id"], "n1");
+}
+
+#[tokio::test]
+async fn unknown_timelines_are_omitted() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    post(
+        &h,
+        "/api/v1/markers",
+        &alice.token,
+        "elsewhere[last_read_id]=1",
+    )
+    .await;
+    let read = get(
+        &h,
+        "/api/v1/markers?timeline[]=elsewhere",
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert_eq!(read, json!({}));
+}
+
+#[tokio::test]
+async fn markers_off_answer_the_stub() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let read = get(&h, "/api/v1/markers", Some(&alice.token)).await;
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(read.json(), json!({}));
+    let saved = post(&h, "/api/v1/markers", &alice.token, "home[last_read_id]=1").await;
+    assert_eq!(saved.status, StatusCode::NOT_FOUND);
+}
+
+// --- Task 5.3: notification by id, dismiss, clear, unread count ---------------
+
+async fn favourited(h: &Harness, by: &Member, of: &Member) -> String {
+    let id = sid(&post_status(h, of, "status=hi").await);
+    post(
+        h,
+        &format!("/api/v1/statuses/{id}/favourite"),
+        &by.token,
+        "",
+    )
+    .await;
+    id
+}
+
+#[tokio::test]
+async fn a_notification_opens_by_id() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    favourited(&h, &alice, &bob).await;
+    let list = notifications(&h, &bob, "").await;
+    let id = list[0]["id"].as_str().unwrap();
+    let one = get(&h, &format!("/api/v1/notifications/{id}"), Some(&bob.token)).await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    assert_eq!(one.json()["id"], id);
+    let missing = get(&h, "/api/v1/notifications/nope", Some(&bob.token)).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_notification_id_works_raw_and_percent_encoded() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    favourited(&h, &alice, &bob).await;
+    let id = notifications(&h, &bob, "").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let encoded = id.replace('|', "%7C");
+    let one = get(
+        &h,
+        &format!("/api/v1/notifications/{encoded}"),
+        Some(&bob.token),
+    )
+    .await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    let raw = get(&h, &format!("/api/v1/notifications/{id}"), Some(&bob.token)).await;
+    assert_eq!(raw.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn dismiss_hides_one() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    favourited(&h, &alice, &bob).await;
+    favourited(&h, &alice, &bob).await;
+    let list = notifications(&h, &bob, "").await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let id = list[0]["id"].as_str().unwrap().replace('|', "%7C");
+    let done = post(
+        &h,
+        &format!("/api/v1/notifications/{id}/dismiss"),
+        &bob.token,
+        "",
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(
+        notifications(&h, &bob, "").await.as_array().unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn clear_hides_all_before_now_and_empties_dismissed() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    favourited(&h, &alice, &bob).await;
+    let id = notifications(&h, &bob, "").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .replace('|', "%7C");
+    post(
+        &h,
+        &format!("/api/v1/notifications/{id}/dismiss"),
+        &bob.token,
+        "",
+    )
+    .await;
+    let cleared = post(&h, "/api/v1/notifications/clear", &bob.token, "").await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert_eq!(notifications(&h, &bob, "").await, json!([]));
+    let pod = h.stores.pod(bob.id).unwrap();
+    let root = format!("https://bob.{BASE}/~/");
+    let settings = brolly_server::social::mastodon_settings(&pod.read_store(), &root);
+    assert!(settings.dismissed.is_empty());
+    assert!(settings.cleared_before.is_some());
+    // A newer one shows.
+    favourited(&h, &alice, &bob).await;
+    assert_eq!(
+        notifications(&h, &bob, "").await.as_array().unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn unread_count_counts_past_the_marker() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    favourited(&h, &alice, &bob).await;
+    let first = notifications(&h, &bob, "").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    favourited(&h, &alice, &bob).await;
+    let count = get(&h, "/api/v1/notifications/unread_count", Some(&bob.token)).await;
+    assert_eq!(count.json()["count"], 2, "{}", count.body);
+    post_json(
+        &h,
+        "/api/v1/markers",
+        &bob.token,
+        &json!({"notifications": {"last_read_id": first}}),
+    )
+    .await;
+    let count = get(&h, "/api/v1/notifications/unread_count", Some(&bob.token)).await;
+    assert_eq!(count.json()["count"], 1);
+}
+
+#[tokio::test]
+async fn off_routes_are_404() {
+    let h = off().await;
+    let bob = member(&h, "bob").await;
+    for (method, uri) in [
+        ("GET", "/api/v1/notifications/x"),
+        ("POST", "/api/v1/notifications/x/dismiss"),
+        ("POST", "/api/v1/notifications/clear"),
+        ("GET", "/api/v1/notifications/unread_count"),
+        ("GET", "/api/v1/preferences"),
+        ("POST", "/api/v1/conversations/x/read"),
+        ("DELETE", "/api/v1/conversations/x"),
+    ] {
+        let reply = call(&h, method, uri, Some(&bob.token), None).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+}
+
+// --- Task 5.4: preferences ---------------------------------------------------
+
+#[tokio::test]
+async fn source_privacy_sets_the_default_visibility() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let updated = update_credentials(&h, &alice, "source[privacy]=private").await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    let status = post_status(&h, &alice, "status=quiet").await;
+    assert_eq!(status["visibility"], "private");
+    let me = get(
+        &h,
+        "/api/v1/accounts/verify_credentials",
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert_eq!(me["source"]["privacy"], "private");
+}
+
+#[tokio::test]
+async fn preferences_reports_them() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    update_credentials(
+        &h,
+        &alice,
+        "source[privacy]=unlisted&source[sensitive]=true&source[language]=de",
+    )
+    .await;
+    let prefs = get(&h, "/api/v1/preferences", Some(&alice.token))
+        .await
+        .json();
+    assert_eq!(prefs["posting:default:visibility"], "unlisted");
+    assert_eq!(prefs["posting:default:sensitive"], true);
+    assert_eq!(prefs["posting:default:language"], "de");
+    assert_eq!(prefs["reading:expand:media"], "default");
+}
+
+#[tokio::test]
+async fn source_fields_in_json_and_form() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let reply = send(
+        &h,
+        axum::http::Request::builder()
+            .method("PATCH")
+            .uri("/api/v1/accounts/update_credentials")
+            .header(axum::http::header::HOST, BASE)
+            .header(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {}", alice.token),
+            )
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                json!({"source": {"privacy": "private", "sensitive": true}}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let prefs = get(&h, "/api/v1/preferences", Some(&alice.token))
+        .await
+        .json();
+    assert_eq!(prefs["posting:default:visibility"], "private");
+    assert_eq!(prefs["posting:default:sensitive"], true);
+    update_credentials(&h, &alice, "source[privacy]=public").await;
+    let prefs = get(&h, "/api/v1/preferences", Some(&alice.token))
+        .await
+        .json();
+    assert_eq!(prefs["posting:default:visibility"], "public");
+    assert_eq!(prefs["posting:default:sensitive"], true, "untouched");
+}
+
+#[tokio::test]
+async fn off_ignores_source_as_today() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let updated = update_credentials(&h, &alice, "source[privacy]=private").await;
+    assert_eq!(updated.status, StatusCode::OK);
+    let status = post_status(&h, &alice, "status=loud").await;
+    assert_eq!(status["visibility"], "public");
+    let me = get(
+        &h,
+        "/api/v1/accounts/verify_credentials",
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert_eq!(me["source"]["privacy"], "public");
+}
+
+// --- Task 5.5: conversations -------------------------------------------------
+
+async fn conversations(h: &Harness, member: &Member) -> Value {
+    let reply = get(h, "/api/v1/conversations", Some(&member.token)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    reply.json()
+}
+
+#[tokio::test]
+async fn a_dm_starts_a_conversation_for_both() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let dm = post_status(&h, &alice, "status=%40bob%20psst&visibility=direct").await;
+    for (viewer, other) in [(&alice, &bob), (&bob, &alice)] {
+        let list = conversations(&h, viewer).await;
+        assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(list[0]["id"], dm["id"]);
+        assert_eq!(list[0]["last_status"]["id"], dm["id"]);
+        assert_eq!(list[0]["accounts"][0]["id"], other.account_id());
+    }
+}
+
+#[tokio::test]
+async fn a_reply_joins_its_conversation() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let dm = sid(&post_status(&h, &alice, "status=%40bob%20psst&visibility=direct").await);
+    let answer = reply_to(&h, &bob, &dm, "status=%40alice%20hey&visibility=direct").await;
+    let list = conversations(&h, &alice).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], dm);
+    assert_eq!(list[0]["last_status"]["id"], answer["id"]);
+}
+
+#[tokio::test]
+async fn unread_until_read() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let dm = sid(&post_status(&h, &alice, "status=%40bob%20psst&visibility=direct").await);
+    assert_eq!(conversations(&h, &bob).await[0]["unread"], true);
+    let read = post(
+        &h,
+        &format!("/api/v1/conversations/{dm}/read"),
+        &bob.token,
+        "",
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.json()["unread"], false);
+    assert_eq!(conversations(&h, &bob).await[0]["unread"], false);
+}
+
+#[tokio::test]
+async fn own_message_is_not_unread() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    member(&h, "bob").await;
+    post_status(&h, &alice, "status=%40bob%20psst&visibility=direct").await;
+    assert_eq!(conversations(&h, &alice).await[0]["unread"], false);
+}
+
+#[tokio::test]
+async fn delete_hides_until_a_newer_message() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let dm = sid(&post_status(&h, &alice, "status=%40bob%20psst&visibility=direct").await);
+    let gone = delete(&h, &format!("/api/v1/conversations/{dm}"), &bob.token).await;
+    assert_eq!(gone.status, StatusCode::OK, "{}", gone.body);
+    assert_eq!(conversations(&h, &bob).await, json!([]));
+    reply_to(&h, &alice, &dm, "status=%40bob%20again&visibility=direct").await;
+    assert_eq!(conversations(&h, &bob).await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn conversations_off_answer_the_stub() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    member(&h, "bob").await;
+    post_status(&h, &alice, "status=%40bob%20psst&visibility=direct").await;
+    assert_eq!(conversations(&h, &alice).await, json!([]));
+}

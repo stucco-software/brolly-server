@@ -1808,6 +1808,56 @@ pub struct CredentialsUpdate {
     locked: Option<bool>,
     bot: Option<bool>,
     discoverable: Option<bool>,
+    /// Posting defaults (Mastodon Tier 1, spec T13): JSON's nested `source`,
+    /// kept loose so a shape we don't expect never fails the whole parse.
+    source: Option<Value>,
+    /// The same, as a form's bracket keys.
+    #[serde(rename = "source[privacy]")]
+    source_privacy: Option<String>,
+    #[serde(rename = "source[sensitive]")]
+    source_sensitive: Option<String>,
+    #[serde(rename = "source[language]")]
+    source_language: Option<String>,
+}
+
+/// `source` in an `update_credentials` body (spec T13).
+#[derive(Deserialize, Default, Clone)]
+pub struct SourceUpdate {
+    privacy: Option<String>,
+    sensitive: Option<serde_json::Value>,
+    language: Option<String>,
+}
+
+impl CredentialsUpdate {
+    /// The posting defaults this update sets, whichever body shape carried
+    /// them: `(privacy, sensitive, language)`.
+    fn source(&self) -> (Option<String>, Option<bool>, Option<String>) {
+        let nested: SourceUpdate = self
+            .source
+            .clone()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let privacy = self
+            .source_privacy
+            .clone()
+            .or(nested.privacy)
+            .filter(|p| matches!(p.as_str(), "public" | "unlisted" | "private"));
+        let sensitive =
+            self.source_sensitive
+                .as_deref()
+                .and_then(flag_value)
+                .or(match nested.sensitive {
+                    Some(Value::Bool(b)) => Some(b),
+                    Some(Value::String(s)) => flag_value(&s),
+                    _ => None,
+                });
+        let language = self
+            .source_language
+            .clone()
+            .or(nested.language)
+            .filter(|l| !l.trim().is_empty());
+        (privacy, sensitive, language)
+    }
 }
 
 /// axum's default body limit: today's bound on `update_credentials`' JSON
@@ -1880,7 +1930,8 @@ async fn read_credentials_multipart(
     while let Some(mut field) = multipart.next_field().await.map_err(read_failed)? {
         let name = field.name().unwrap_or_default().to_string();
         match name.as_str() {
-            "display_name" | "note" | "locked" | "bot" | "discoverable" => {
+            "display_name" | "note" | "locked" | "bot" | "discoverable" | "source[privacy]"
+            | "source[sensitive]" | "source[language]" => {
                 let mut text = Vec::new();
                 while let Some(chunk) = field.chunk().await.map_err(read_failed)? {
                     if text.len() + chunk.len() > TEXT_FIELD_LIMIT {
@@ -1897,6 +1948,9 @@ async fn read_credentials_multipart(
                     "note" => update.note = Some(text),
                     "locked" => update.locked = flag_value(&text),
                     "bot" => update.bot = flag_value(&text),
+                    "source[privacy]" => update.source_privacy = Some(text),
+                    "source[sensitive]" => update.source_sensitive = Some(text),
+                    "source[language]" => update.source_language = Some(text),
                     _ => update.discoverable = flag_value(&text),
                 }
             }
@@ -2209,6 +2263,24 @@ pub async fn update_credentials(
                 }
             }
             brolly_solid::profile::write(w, &id, &document, &profile)?;
+            // Mastodon Tier 1 (spec T13): posting defaults, in the member's
+            // settings document. Off, `source[…]` is ignored, as before.
+            let (privacy, sensitive, language) = update.source();
+            if state.mastodon_tier_1
+                && (privacy.is_some() || sensitive.is_some() || language.is_some())
+            {
+                let mut settings = crate::social::mastodon_settings(&*w, &root);
+                if privacy.is_some() {
+                    settings.preferences.visibility = privacy;
+                }
+                if sensitive.is_some() {
+                    settings.preferences.sensitive = sensitive;
+                }
+                if language.is_some() {
+                    settings.preferences.language = language;
+                }
+                crate::social::write_mastodon_settings(w, &root, &settings)?;
+            }
             Ok((
                 replaced,
                 (before, media),
@@ -2643,7 +2715,7 @@ pub(crate) async fn notifications_for(
 
     // Every wanted edge and activity, by the local member it names. Bound
     // before the awaits, so no read of the pod is held across them.
-    let mut found: Vec<(String, &'static str, String, Option<(String, String)>)> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     let settings = {
         let read = pod.read_store();
         for (kind, role) in [
@@ -2774,6 +2846,10 @@ pub(crate) async fn notifications_for(
     entries.sort_by(|a, b| b.id.cmp(&a.id));
     Ok(entries)
 }
+
+/// A notification as found: time, kind, the member's username, and for an
+/// activity kind its local id and status.
+type Found = (String, &'static str, String, Option<(String, String)>);
 
 /// How many inbox entries the activity kinds are found among (spec T9).
 const NOTIFICATION_WINDOW: usize = 2000;
@@ -2950,6 +3026,40 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
         .route(
             "/api/v1/conversations",
             only(get(crate::mastodon_state::conversations), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/conversations/{id}",
+            only(
+                axum::routing::delete(crate::mastodon_state::delete_conversation),
+                &[Method::DELETE],
+            ),
+        )
+        .route(
+            "/api/v1/conversations/{id}/read",
+            only(
+                post(crate::mastodon_state::read_conversation),
+                &[Method::POST],
+            ),
+        )
+        .route(
+            "/api/v1/preferences",
+            only(get(crate::mastodon_state::preferences), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/notifications/clear",
+            only(post(crate::mastodon_state::clear), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/notifications/unread_count",
+            only(get(crate::mastodon_state::unread_count), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/notifications/{id}",
+            only(get(crate::mastodon_state::notification), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/notifications/{id}/dismiss",
+            only(post(crate::mastodon_state::dismiss), &[Method::POST]),
         )
         .route(
             "/api/v1/markers",

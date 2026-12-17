@@ -41,11 +41,12 @@ pub struct DirectoryEntry {
 /// only, rebuilt when older than [`DIRECTORY_TTL`], one rebuild at a time.
 #[derive(Clone, Default)]
 pub struct Directory {
-    cached: std::sync::Arc<
-        tokio::sync::RwLock<Option<(std::time::Instant, std::sync::Arc<Vec<DirectoryEntry>>)>>,
-    >,
+    cached: std::sync::Arc<tokio::sync::RwLock<Option<Snapshot>>>,
     rebuilding: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
+
+/// One directory build and when it was made.
+type Snapshot = (std::time::Instant, std::sync::Arc<Vec<DirectoryEntry>>);
 
 /// How long a directory snapshot answers before it is rebuilt.
 pub const DIRECTORY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
