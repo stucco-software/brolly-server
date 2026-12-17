@@ -111,12 +111,12 @@ pub fn process_member_with(
         let carried = inbox::received_at(&*w, inbox, target).is_some();
         let stored = carried.then(|| inbox::read_activity(&*w, target)).flatten();
         match stored {
-            Some(stored)
-                if same_origin(target, actor)
-                    && stored["actor"].as_str() == Some(actor)
-                    && matches!(stored["type"].as_str(), Some("Like" | "Announce")) =>
-            {
-                inbox::remove(w, inbox, target)?;
+            // Someone else's Like or Announce is not the undoer's to take
+            // back: nothing is removed, and nothing is stored.
+            Some(stored) if matches!(stored["type"].as_str(), Some("Like" | "Announce")) => {
+                if same_origin(target, actor) && stored["actor"].as_str() == Some(actor) {
+                    inbox::remove(w, inbox, target)?;
+                }
                 return Ok(());
             }
             Some(_) => {}
