@@ -33,7 +33,7 @@ Ivory, the official app).
   but have nothing to act on yet.
 - Behaviour that changes for existing members ships dormant behind one new
   switch, `MASTODON_TIER_1` (T15). Three defect fixes ship unconditionally
-  (U1–U3), each with its reason.
+  (U1–U5), each with its reason.
 
 ## What exists today
 
@@ -114,8 +114,8 @@ and none of it touches Bluesky.
    blocks (stored), and the relationship fields that report them.
 3. Notifications for mentions, favourites and boosts, with dismiss and
    clear.
-4. The three access and rendering defects closed (U1–U3).
-5. One switch; with it off, production answers exactly as today except U1–U3.
+4. The five access, indexing and paging defects closed (U1–U5).
+5. One switch; with it off, production answers exactly as today except U1–U5.
 
 ## Non-goals
 
@@ -141,23 +141,38 @@ and none of it touches Bluesky.
 **The defect.** The handler reads the note with the server's handle and
 returns it. Mastodon answers 404 for a status the viewer may not see.
 
-**The fix.** One read check, `social::can_read(state, viewer, note_iri)`,
-used here and by every new path that renders a note it did not find in the
-viewer's own inbox:
+**The fix.** One read check, `social::can_read(state, owner, pod, viewer,
+iri) -> bool`, used here and (wrapped by T11's `social::visible`) by every
+path that renders a note it did not find in the viewer's own inbox:
 
-1. The owner is resolved from the IRI's host (as `fetch_note` does) and must
-   be active.
+1. The owner is resolved from the IRI's host with `extract::subdomain_user`
+   (which checks the base domain; `fetch_note`'s first-label split does not,
+   and is fixed to use it) and must be active.
 2. The viewer is the owner: allowed (ADR 0019).
-3. Otherwise WAC decides, exactly as the pod's GET would:
-   `brolly_authz::wac::effective_acl` for the note's path in the owner's pod,
-   then `authorize` with the viewer's WebID as the agent (or the anonymous
-   agent with no credential) and `AccessMode::Read`.
-4. With `MASTODON_TIER_1` on, a block in either direction (T11) also answers
-   no.
+3. **A note under `/~/notes/` with no ACL of its own is decided by its
+   addressing.** ADR 0017 (2026-10-05) wrote per-note ACLs from then on and
+   migrated nothing, so older notes inherit the owner-only `/~/` default:
+   WAC alone would hide every public post made before October. For such a
+   note (`effective_acl(...).direct == false`): public or unlisted (any of
+   the four `as:Public` spellings in `to` or `cc`, `translate::is_public`'s
+   set) → allowed; otherwise allowed only to a viewer whose actor or WebID is
+   addressed in `to`/`cc` (a follower of a pre-October followers-only post
+   was never granted and stays refused, the safe side).
+4. Otherwise WAC decides, exactly as the pod's GET would, mirroring
+   `ldp::check` (`adapters/solid/src/ldp.rs`): `brolly_authz::wac::effective_acl`
+   for the path, `authorize` with `Agent::Authenticated(webid)` for a viewer
+   or `Agent::Anonymous`, `AccessMode::Read`.
+5. A note with a direct ACL that grants nothing public, but whose addressing
+   is public (a Solid client wrote `as:Public` or `Public`, which
+   `compose::read_grants` matches only in its full IRI form, so no public
+   grant was written), is treated as public: the addressing is the author's
+   stated intent and the missing grant was our bug. U1 also makes
+   `read_grants` accept all four spellings, so new notes get the grant.
 
-The endpoint becomes optionally authenticated: a credential is verified when
-present (a bad one is still a 401, as Mastodon), and absent means anonymous.
-A refusal is `404 Record not found`, never 403.
+The endpoint becomes optionally authenticated: no credential is anonymous; a
+credential that fails is a 401; a valid credential lacking `read:statuses`
+is treated as anonymous (Mastodon does not require a scope to read a public
+status). A refusal is `404 Record not found`, never 403.
 
 **Why unconditional.** It is a privacy defect in production today. With the
 fix, every status a client can open by id is one WAC already lets the viewer
@@ -192,10 +207,15 @@ runs it. A Solid client can also POST a Note with any `content` to
   `source` (`{"content": text, "mediaType": "text/plain"}`), which Tier 2's
   edit will need and which costs nothing now.
 - **Render** sanitizes: `translate` passes `content` (and each `contentMap`
-  value) through `ammonia` with Mastodon's own allowlist: `p`, `br`, `span`,
-  `a`, with `href` (http, https, mailto schemes), `rel`, `class` on `a`,
-  `class` on `span`; `rel="nofollow noopener noreferrer"` and
-  `target="_blank"` forced on links. Notes composed before U3 hold plain text,
+  value) through `ammonia` with Mastodon 4.2's allowlist: tags `p br span a
+  del pre code em strong b i u ul ol li blockquote`; on `a` only `href`
+  (schemes http, https, mailto) as an allowed attribute; classes restricted
+  through `allowed_classes` to Mastodon's set (`h-card`, `u-url`, `mention`,
+  `hashtag`, `ellipsis`, `invisible` on `a` and `span`); `rel` and `target`
+  are *not* allowed attributes but are set by the builder (`link_rel`
+  `"nofollow noopener noreferrer"`, `set_tag_attribute_value("a", "target",
+  "_blank")`), since ammonia panics when an attribute is both allowed and
+  forced, or when `class` is both a tag attribute and in `allowed_classes`. Notes composed before U3 hold plain text,
   which renders unchanged except that `<` and `&` now arrive escaped; a raw
   newline stays a raw newline (no rewrite of stored notes).
 
@@ -203,6 +223,36 @@ runs it. A Solid client can also POST a Note with any `content` to
 compose half changes stored `content` from text to HTML for new posts, which
 is what every Mastodon client expects. `ammonia` is the standard Rust HTML
 sanitizer (html5ever-based); it is a new dependency (D16).
+
+### U4. Unlisted posts stay off the public index (unconditional)
+
+**The defect.** `processor::addressed_publicly` checks `to`, `cc`,
+`audience`, `bto` and `bcc`, and `index_note` records the audience as
+Public, so an unlisted post (Public in `cc`) is on the public timeline,
+which is exactly what unlisted means not to do.
+
+**The fix.** `index_note` runs only when `as:Public` is in `to` (or
+`audience`). An unlisted note is not indexed. Existing unlisted rows are
+removed once, at start, by `index::forget_unlisted` (dereferences each
+pointer's note from its owner's pod and forgets the ones whose `to` lacks
+Public; idempotent, guarded by a marker triple). Tag keys (T6) inherit the
+fix: only indexed notes carry them.
+
+### U5. Home timeline paging works (unconditional)
+
+**The defect.** `home_timeline` translates `max_id` by encoding every row's
+note with the *viewer's* uuid (`status_id::encode(note, user.id)`), so a
+status by anyone else never matches, the cursor is `None`, and the next
+page is the first page again: infinite scroll loops.
+
+**The fix.** Compare by the ULID alone: `status_id::decode(max_id)` gives
+`(ulid, _)`, and the row whose note (or, for a boost, activity) id ends in
+that ULID gives the cursor. The same helper serves T7's account statuses
+and T6's tag timeline.
+
+**All five U-fixes are independently shippable**: they touch no switch,
+need no migration, and form the plan's Chunk 1, which can go to production
+as a hotfix ahead of the rest.
 
 ### T1. One read model for social activities
 
@@ -233,8 +283,10 @@ Every social action is an AS2 activity in the actor's pod, published through
 - *Who favourited/boosted?* The same owner-inbox query, returning actors.
 
 The queries go through a new `brolly_store::collection::by_object(store,
-collection, types, object) -> Vec<Entry>` that matches the faithful-layer
-`at://as2#object` term, so a page of 20 statuses costs 20 owner-pod queries
+collection, types, object) -> Vec<Entry>`. The faithful layer stores a JSON
+string as a simple literal (`domain/src/faithful.rs`), so it matches
+`quads_for_pattern(None, at://as2#object, Literal(object), None)`, then keeps
+subjects that are members of `collection` with a type in `types`, so a page of 20 statuses costs 20 owner-pod queries
 and 20 viewer-pod queries, each one SPARQL pattern over a pod. Counts and
 flags for one page are computed once per (note) and reused for every row
 that renders it (a boost and its original on one page).
@@ -325,8 +377,9 @@ switch on:
 - **Author side** (`outbox::deliver`): an `Undo` whose `object` is one of the
   author's own `Like`/`Announce` activities (an IRI under their
   `/~/activities/`, of that type, in their outbox) removes that activity's
-  resource and its outbox entry in the same `Pod::write`, and stores nothing
-  else: unfavourite leaves no trace, as on Mastodon. The undone activity's
+  resource, its outbox entry and, for a self-favourite or self-boost, the
+  copy delivered to the author's own inbox, in the same `Pod::write`, and
+  stores nothing else: unfavourite leaves no trace, as on Mastodon. The undone activity's
   `object` (the note) is read *before* the write, so `recipients` can route
   the `Undo` to the note's owner (and, for an `Announce`, to the booster's
   followers, who hold the boost in their home timelines).
@@ -348,8 +401,10 @@ only. Context needs every local reply the viewer may read, so with the
 switch on `process_instance` also records, for every `Create` whose note has
 a local `inReplyTo`, whatever its audience, a pointer in a separate graph:
 
-- graph `https://brolly.id/index/replies`, triple
-  `<reply> brolly:inReplyTo <parent>`;
+- graph `https://brolly.id/index/replies`, triples
+  `<reply> brolly:inReplyTo <parent>` and `<reply> brolly:audience <…>` (each
+  `to`/`cc` entry, as the public graph records it), so counts can tell public
+  from private;
 - pointers only, never content (D5 of the greenfield plan holds);
 - the public timeline never reads this graph (its queries name the public
   graph), so a followers-only reply is not published by being indexed; every
@@ -381,8 +436,12 @@ mid-way reruns cleanly.
   after its parent's subtree begins);
 - mutes do not hide context (Mastodon shows muted accounts in threads).
 
-**`replies_count`** is `reply_count(note)`: every local reply, including ones
-the viewer may not read. Mastodon counts the same way.
+**`replies_count`** is `reply_count(note)`: local replies addressed publicly
+(public or unlisted), as Mastodon counts. Private replies and DMs are not
+counted, so the number leaks nothing. The storage invariants
+(`store/tests/storage_invariants.rs`, the predicate allowlist) and the
+processor's index guard extend to the replies graph; `brolly:builtAt` joins
+the allowlist for the marker triple.
 
 **Reply delivery.** A reply reaches its parent's author only when it
 addresses them, which T6's mention handling does when the text names them
@@ -487,16 +546,26 @@ read `author_for` already makes:
 - `statuses_count`: `Create` entries in their outbox;
 - `last_status_at`: the newest outbox `Create`'s date (`YYYY-MM-DD`, as
   Mastodon);
-- `discoverable`: the explicit pod flag, or `null` when the profile asserts
-  none. Mastodon's field is nullable, and null is the honest answer for a
-  member who never chose (D10). The ActivityPub actor omits `discoverable`
-  in that case;
+- `discoverable`: the directory opt-in (T10), `true` or `null`. The
+  existing `toot:discoverable` triple cannot say whether anyone chose it:
+  `profile::write` writes all three flags on every save, and both the
+  dashboard's profile edit and `update_credentials` read-then-write, so a
+  member who only ever changed their display name holds an explicit
+  `discoverable true` they never picked. Mastodon's field is nullable, and
+  null is the honest answer for a member who never opted in (D10). The
+  ActivityPub actor keeps emitting the legacy flag unchanged (federation is
+  off; nothing reads it);
 - `fields`: `[]` (Tier 2);
 - `indexable: false`, `hide_collections: false`, `noindex: false`, present
   because clients read them.
 
 `translate::Author` gains the counts and `last_status_at`; the server fills
-them. A page of statuses resolves each distinct author once.
+them. `statuses_count` and `last_status_at` exclude direct posts (Mastodon
+counts only what a profile shows) and come from one SPARQL `COUNT`/`MAX`
+over the outbox, not an entry scan. `created_at` is filled from
+`users.created_at` (today it is `""`). A page resolves each distinct author
+once: `RenderCache` memoises `Author` by actor, as it does counts and flags
+by note. The directory rebuild uses the same queries.
 
 **`verify_credentials`** (switch on) adds to `source`:
 `privacy`/`sensitive`/`language` from the member's preferences (T13),
@@ -550,6 +619,12 @@ viewer's inbox:
   someone else; `status` = the viewer's note (the original, as Mastodon).
 
 A notification whose status is gone or unreadable is dropped.
+
+**Bound.** The inbox scan covers the newest 2,000 entries (a notification
+older than that is not shown, as Mastodon trims too). A `Like`/`Announce`
+is considered only when its `object` starts with the viewer's own
+`https://{u}.{base}/~/notes/` prefix, checked on the string before any
+decode or pod read. `unread_count` uses the same bounded list.
 
 **Ids.** Today's are `"{time}|{kind}|{account id}"`, with `time` the edge's
 fixed-width stamp. Activity kinds use
@@ -607,17 +682,25 @@ max 40), `offset` (accounts and statuses), `resolve`, `following`,
 `GET /api/v1/accounts/search` (`read:accounts`): the accounts half, with
 `q`, `limit`, `offset`, `following`, `resolve`.
 
+**The opt-in signal.** A new predicate, `brolly:listedInDirectory`
+(`xsd:boolean`) on the WebID in the profile document, written **only** when a
+member explicitly sends `discoverable` through `update_credentials` with the
+switch on (`true` writes true, `false` writes false; the legacy
+`toot:discoverable` is still written as today). `profile::write` and the
+dashboard never touch it, so no save can consent for anyone. Absent means
+not listed. A member's Solid app may set it too: it is their profile.
+
 **The directory.** `GET /api/v1/directory` (public, as Mastodon): active
-members whose profile asserts `discoverable` **true** (absent is not opt-in,
-D10). `offset`, `limit` (default 40, max 80), `order` (`active`: by
+members whose profile asserts `brolly:listedInDirectory true` (D10). `offset`, `limit` (default 40, max 80), `order` (`active`: by
 `last_status_at` desc, then created; `new`: by account creation desc),
 `local` accepted (all are local).
 
 The flag lives in each member's pod, so finding the listed members means
 reading every active member's profile. A **directory cache** in `AppState`
 (`social::Directory`) holds, per active member, `(discoverable, display
-name, last_status_at, created_at)`, rebuilt when older than 60 seconds,
-in-process only, never persisted: it is a cache of pod reads, not a source of
+name, last_status_at, created_at)`, rebuilt when older than 60 seconds
+(single-flight: one rebuild at a time, the pod reads under `spawn_blocking`,
+no lock guard held across an `.await`), in-process only, never persisted: it is a cache of pod reads, not a source of
 truth (memory "Postgres is admin-only"; the architecture test's rule about
 projections that write). A member's own `update_credentials` invalidates it.
 
@@ -664,7 +747,8 @@ dropping expired mutes as it goes.
     write), with no `Undo` or `Reject` delivered;
   - removes from the blocker's inbox every activity whose actor is the
     blocked member, and from the blocked member's inbox every activity whose
-    actor is the blocker, so neither home timeline nor notifications show the
+    actor is the blocker (with the embedded note graphs `inbox::deliver`
+    stored for them, through the removal `Delete` processing uses), so neither home timeline nor notifications show the
     other (the inbox is the home timeline, D6). This writes into the blocked
     member's pod, as delivery and `Delete` processing already do.
   Answers the Relationship.
@@ -688,8 +772,12 @@ member's document, never exposed beyond the boolean), `muting`,
 `muting_notifications`, `domain_blocking` (always false: every account is
 local).
 
-**Enforcement**, one helper `social::Filter` built per request from the
-viewer's document (and, lazily, per author: "does this author block the
+**Enforcement**, one entry point `social::visible(state, filter, viewer,
+iri) -> Option<(User, Value)>`: U1's `can_read` plus the block check, used by
+every path that renders a note from someone else's pod (status by id,
+context, favourited_by, account statuses, conversations, notification
+rendering, search resolution, report validation, boosts). `social::Filter`
+is built per request from the viewer's document (and, lazily, per author: "does this author block the
 viewer?", cached for the request):
 
 | Surface | Blocked (either way) | Muted |
@@ -721,7 +809,8 @@ it, and it must survive the reporter deleting their pod. New migration
 CREATE TABLE reports (
     id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     reporter_id  uuid REFERENCES users(id) ON DELETE SET NULL,
-    target_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    target_id    uuid REFERENCES users(id) ON DELETE SET NULL,
+    target_actor text NOT NULL,
     status_iris  text[] NOT NULL DEFAULT '{}',
     category     text NOT NULL CHECK (category IN ('spam','legal','violation','other')),
     comment      text NOT NULL DEFAULT '' CHECK (char_length(comment) <= 1000),
@@ -732,6 +821,9 @@ CREATE TABLE reports (
 CREATE INDEX reports_open ON reports (created_at) WHERE resolved_at IS NULL;
 ```
 
+Members are hard-deleted (`identity::db::delete_user`), so both references
+are `SET NULL`: a report survives the reported account's deletion, and
+`target_actor` (the actor IRI at report time) says whom it was about.
 `migrations/checksums.txt` gains its line (the migrations pin test).
 
 **`POST /api/v1/reports`** (`write:reports`): `account_id` (required, an
@@ -799,9 +891,12 @@ lazily on the next pin write and skipped on read. The instance's
 
 ### T14. Routes, scopes and what the switch-off answers
 
-All new routes are registered always. Each handler starts with
+All new routes are registered always, and every method a new path doesn't
+serve is chained to `unmatched` (the `/api/v1/profile/avatar` pattern), so
+the off switch, and the wrong method, answer the wildcard's 404, never
+axum's 405. Each handler starts with
 `if !state.mastodon_tier_1 { return <off answer> }` where the off answer is
-exactly today's: the wildcard's JSON 404, or for the three paths that are
+exactly today's (`POST /api/v1/markers` off: 404; `GET` off: the stub): the wildcard's JSON 404, or for the three paths that are
 stubbed today (`/api/v1/favourites`, `/api/v1/conversations`,
 `/api/v1/markers`), the stub body. Those three leave
 `EMPTY_READS` (a path cannot be routed twice) and their handlers return the
@@ -839,8 +934,12 @@ stub when off.
 usual 401 (a client that sent a token expects to be told it is bad). The
 `follow` legacy scope already covers blocks and mutes (`oauth::has_scope`).
 `GET /api/v1/featured_tags` and `GET /api/v1/accounts/{id}/featured_tags`
-join `EMPTY_READS` as `[]` (clients call both on profile load; this is a
-stub, not a feature, and safe with the switch off).
+answer `[]` with the switch on (clients call both on profile load) and the
+wildcard 404 off. `configuration.accounts.max_pinned_statuses` (absent from
+`instance::configuration` today) is emitted only with the switch on.
+
+**Optional-auth endpoints** treat a valid token that lacks the listed scope
+as anonymous, not 403 (Mastodon reads public data without a scope).
 
 New handlers live in new server modules, keeping `mastodon_api.rs` from
 growing past its 2,500 lines: `social.rs` (the switch, `can_read`, `Filter`,
@@ -868,7 +967,7 @@ pub const MASTODON_TIER_1: bool = false;
   files gain the field (the same sweep as `media_sync`).
 - With it on, at startup before listening: `social::backfill_replies` (T5),
   once.
-- Off: every behaviour in T1–T14 is absent; U1–U3 apply.
+- Off: every behaviour in T1–T14 is absent; U1–U5 apply.
 - Turning it off after it was on loses nothing: the pod documents, the
   `Like`s, `Announce`s and reply pointers stay, unread. Turning it on again
   finds them. Reply pointers recorded while it was off are missing until the
@@ -928,7 +1027,12 @@ asserts the off answer (404 or stub) and nothing else.
   `ammonia` policy (script, `onerror`, `javascript:` stripped; mention markup
   kept); `translate` mentions/tags/counts/reblog shape; `compose::audience`
   table for all four visibilities with mentions.
-- **U1–U3** (both switch values): a followers-only status 404s
+- **U1–U5** (both switch values): a public note with no ACL of its own
+  (pre-ADR 0017) reads anonymously; a pre-0017 followers-only note does not;
+  an `as:Public`-addressed Solid note reads anonymously; an unlisted post is
+  not on the public timeline and the start-up sweep removes an old unlisted
+  row; home `max_id` paging over other authors' posts reaches page two and
+  never repeats; a followers-only status 404s
   anonymously and for a non-follower, 200s for a granted follower and the
   owner; a direct status 404s for everyone but the addressed and the author;
   a reply to bob's post renders bob's account id and a parent id that opens;
@@ -956,7 +1060,9 @@ asserts the off answer (404 or stub) and nothing else.
 - **`server/tests/mastodon_search.rs`**: username prefix, display name only
   for discoverable members, local URL resolve for status and account, a
   remote handle resolves nothing, statuses only from the viewer's pod,
-  hashtags by prefix, directory lists explicit opt-in only, `order=new`,
+  hashtags by prefix, directory lists explicit opt-in only (a member who only
+  edited their display name, through the dashboard or `update_credentials`,
+  is not listed despite holding `toot:discoverable true`), `order=new`,
   `order=active`.
 - **State**: markers round trip and version bump; preferences via
   `update_credentials` `source[…]` in form, JSON and multipart; compose uses
@@ -980,7 +1086,7 @@ asserts the off answer (404 or stub) and nothing else.
    Conversations tab, `#tag`, search, the directory after opting in, markers
    across two clients, block and mute, a report (then a row in `reports`).
 4. With the operator's go-ahead: back up the production app volume and
-   Postgres, push main (switch off: only U1–U3 and the migration change
+   Postgres, push main (switch off: only U1–U5 and the migration change
    production), then the one-line flip.
 
 ## Decisions
@@ -1011,8 +1117,10 @@ asserts the off answer (404 or stub) and nothing else.
   member.
 - **D9. A block is symmetric in effect and purges both home timelines**, as
   Mastodon; it does not rewrite past ACLs.
-- **D10. The directory is opt-in by an explicit `discoverable true`.** Absent
-  is not consent; the Account reports `null` for absent.
+- **D10. The directory is opt-in through its own predicate,
+  `brolly:listedInDirectory`**, written only by an explicit choice. The legacy
+  `toot:discoverable true` is on most pods without anyone choosing it, so it
+  is not consent. The Account reports `true` or `null`.
 - **D11. Status search covers the viewer's own pod**, never other members'
   content; the instance index stays content-free.
 - **D12. Search requires auth for every type**, simpler than Mastodon's
@@ -1020,8 +1128,8 @@ asserts the off answer (404 or stub) and nothing else.
 - **D13. Mentions and hashtags are local-only**; remote mentions stay text.
 - **D14. Mastodon state is `/~/settings/mastodon.ttl`**, mapped RDF, pure
   mapping in the adapter, writes in the server.
-- **D15. One switch, `MASTODON_TIER_1`.** U1–U3 are fixes and ship
-  unconditionally.
+- **D15. One switch, `MASTODON_TIER_1`.** U1–U5 are fixes and ship
+  unconditionally, as a separable first chunk.
 - **D16. `ammonia` for render-time sanitizing**, Mastodon's allowlist.
 - **D17. Directory and display-name search read pods through a 60-second
   in-process cache**, never persisted.
@@ -1038,13 +1146,21 @@ asserts the off answer (404 or stub) and nothing else.
 2. **Descendant ordering** follows Mastodon's visible order (depth-first by
    thread, then by time) rather than its exact algorithm.
 3. **Report evidence.** IRIs only; item 3 decides whether to snapshot.
-4. **`replies_count` includes replies the viewer can't read**, as Mastodon.
+4. **`replies_count` counts public and unlisted replies only**, as Mastodon.
 5. **Old notes keep plain-text `content`**: raw newlines in pre-U3 posts
    still render on one line in some clients. Rewriting stored notes is not
    worth the risk.
-6. **Display-name search only finds discoverable members**, a privacy
+6. **Display-name search only finds directory-listed members**, a privacy
    choice: a member who did not opt in can be found by their exact username,
    which they gave out, but not by browsing names.
+
+7. **Boosts made by Solid clients before the flip have UUIDv4 ids** and so
+   no status id; they don't render in Mastodon. Accepted: there are next to
+   none, and the original post is unaffected.
+8. **Notification ids contain `|`, `:` and `.`**; clients send them back in
+   paths, so the server accepts them raw and percent-encoded (tested).
+9. **Receipt stamps with no fraction** (`now()` emits `…:00Z`) are padded to
+   `.000000000Z` by `fixed_width`.
 
 ## What this changes in the code
 
