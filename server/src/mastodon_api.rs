@@ -1823,7 +1823,6 @@ pub(crate) struct ComposeParams {
     /// switch off.
     pub(crate) poll: Option<brolly_mastodon::poll::PollParams>,
     /// Mastodon Tier 2 (spec T8): when to publish instead of now.
-    #[allow(dead_code)]
     pub(crate) scheduled_at: Option<String>,
 }
 
@@ -1928,7 +1927,15 @@ pub async fn create_status(
     if !oauth::has_scope(&grant.scopes, "write:statuses") {
         return error(StatusCode::FORBIDDEN, "This action requires write scope");
     }
-    let params = compose_params(&headers, &body);
+    let mut params = compose_params(&headers, &body);
+    // Mastodon Tier 2 (spec T8): a post for later waits in the pod. With
+    // the switch off `scheduled_at` is ignored, as today.
+    if let Some(at) = params.scheduled_at.take().filter(|_| state.mastodon_tier_2) {
+        return match crate::mastodon_scheduled::schedule(&state, &user, params, &at).await {
+            Ok(scheduled) => Json(scheduled).into_response(),
+            Err(refused) => refused,
+        };
+    }
     match post_status(&state, &user, params, None).await {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(refused) => refused,
@@ -3930,6 +3937,19 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
             only(
                 get(crate::mastodon_tier_2::account_endorsements),
                 &[Method::GET],
+            ),
+        )
+        .route(
+            "/api/v1/scheduled_statuses",
+            only(get(crate::mastodon_scheduled::list), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/scheduled_statuses/{id}",
+            only(
+                get(crate::mastodon_scheduled::get_one)
+                    .put(crate::mastodon_scheduled::reschedule)
+                    .delete(crate::mastodon_scheduled::cancel),
+                &[Method::GET, Method::PUT, Method::DELETE],
             ),
         )
         .route(

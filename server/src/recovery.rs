@@ -214,6 +214,10 @@ pub struct PassReport {
     pub evidence_purged: u64,
     /// Reports whose target was deleted, given a purge time this tick.
     pub evidence_scheduled: u64,
+    /// Scheduled posts published this tick (spec 2026-12-18, T8).
+    pub scheduled_published: usize,
+    /// Scheduled posts whose attempt failed this tick.
+    pub scheduled_failed: usize,
 }
 
 /// One pass: up to [`DIRTY_PER_PASS`] dirty members, then up to
@@ -245,6 +249,13 @@ pub async fn pass(state: &AppState) -> PassReport {
             crate::moderation::pass_step(state, time::OffsetDateTime::now_utc()).await;
         report.evidence_purged = purged;
         report.evidence_scheduled = scheduled;
+    }
+    // Mastodon Tier 2 (spec T8, R11): scheduled posts that are due, in
+    // their own budget. Nothing runs with the switch off; they wait.
+    if state.mastodon_tier_2 {
+        let published = crate::mastodon_scheduled::publish_due(state).await;
+        report.scheduled_published = published.published;
+        report.scheduled_failed = published.failed;
     }
     report
 }
@@ -513,6 +524,8 @@ pub fn spawn(state: AppState) {
                     cleanup_deferred = report.cleanup_deferred,
                     evidence_purged = report.evidence_purged,
                     evidence_scheduled = report.evidence_scheduled,
+                    scheduled_published = report.scheduled_published,
+                    scheduled_failed = report.scheduled_failed,
                     elapsed_ms,
                     "the recovery pass ran"
                 ),

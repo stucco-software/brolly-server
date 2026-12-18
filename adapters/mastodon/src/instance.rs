@@ -38,7 +38,6 @@ pub const EMPTY_READS: &[(&str, &str)] = &[
     ("/api/v1/trends/statuses", "[]"),
     ("/api/v1/trends/links", "[]"),
     ("/api/v2/suggestions", "[]"),
-    ("/api/v1/scheduled_statuses", "[]"),
 ];
 
 /// What `/api/v1/favourites` answered as a stub, and still answers with
@@ -404,7 +403,8 @@ mod tests {
     #[test]
     fn the_stub_list_is_pinned() {
         // Favourites, conversations and markers are routed now (spec T14),
-        // and lists and filters (Tier 2, spec 2026-12-18, T5, T7), so a path
+        // and lists, filters and scheduled statuses (Tier 2, spec 2026-12-18,
+        // T5, T7, T8), so a path
         // cannot be stubbed and routed both.
         let paths: Vec<&str> = EMPTY_READS.iter().map(|(path, _)| *path).collect();
         assert_eq!(
@@ -415,7 +415,6 @@ mod tests {
                 "/api/v1/trends/statuses",
                 "/api/v1/trends/links",
                 "/api/v2/suggestions",
-                "/api/v1/scheduled_statuses",
             ]
         );
     }
