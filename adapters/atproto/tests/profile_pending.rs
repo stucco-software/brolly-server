@@ -37,10 +37,22 @@ async fn fresh() -> (brolly_test_support::TestDb, PgPool) {
 }
 
 async fn a_user(pool: &PgPool, username: &str) -> Uuid {
-    db::create_user(pool, username, None, "correct-horse-battery", "member")
-        .await
-        .unwrap()
-        .id
+    old_user(pool, username).await
+}
+
+/// A member row on an older schema: a raw insert, because `db::create_user`
+/// returns every column today's `User` has, and an older schema lacks the
+/// newer ones (`atproto_handle`, spec 2026-12-18 T15).
+async fn old_user(pool: &PgPool, username: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO users (id, username, password_hash, role) VALUES ($1, $2, 'x', 'member') \
+         RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(username)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 /// A real CID, deterministic in the seed.

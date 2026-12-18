@@ -33,6 +33,21 @@ async fn pre_change_schema() -> (brolly_test_support::TestDb, PgPool) {
     (db, pool)
 }
 
+/// A member row on an older schema: a raw insert, because `db::create_user`
+/// returns every column today's `User` has, and an older schema lacks the
+/// newer ones (`atproto_handle`, spec 2026-12-18 T15).
+async fn old_user(pool: &PgPool, username: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO users (id, username, password_hash, role) VALUES ($1, $2, 'x', 'member') \
+         RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(username)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 const R1: &str = "3kaaaaaaaaaab";
 const R2: &str = "3kaaaaaaaaaac";
 const R3: &str = "3kaaaaaaaaaad";
@@ -43,10 +58,7 @@ const ZERO: &str = "2222222222222";
 /// A member and their repo's head, as the old binary's genesis wrote them:
 /// one insert, so `created_at` and `updated_at` are one `now()`.
 async fn a_repo(pool: &PgPool, username: &str, did_plc: Option<&str>, rev: &str) -> Uuid {
-    let id = db::create_user(pool, username, None, "correct-horse-battery", "member")
-        .await
-        .unwrap()
-        .id;
+    let id = old_user(pool, username).await;
     sqlx::query("UPDATE users SET did_plc = $1 WHERE id = $2")
         .bind(did_plc)
         .bind(id)
@@ -335,10 +347,7 @@ async fn first_books_schema() -> (brolly_test_support::TestDb, PgPool) {
 /// announced_rev (its own rev), and every later write moved the head and
 /// appended to the log through firehose::record, which never touches it.
 async fn a_repo_after_the_first_books(pool: &PgPool, username: &str, rev: &str) -> Uuid {
-    let id = db::create_user(pool, username, None, "correct-horse-battery", "member")
-        .await
-        .unwrap()
-        .id;
+    let id = old_user(pool, username).await;
     sqlx::query(
         "INSERT INTO atproto_repos (user_id, root_cid, rev, announced_rev) VALUES ($1, $2, $3, $3)",
     )
