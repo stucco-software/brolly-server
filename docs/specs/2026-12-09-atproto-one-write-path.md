@@ -1080,12 +1080,18 @@ the design.
   grantee is `Author::Grantee`: their `profile/self` write changes the
   record, never the WebID (Decision K, unchanged). A projected write
   (`Author::Projection`, part e) is never read back into the WebID.
+  While one profile is on, a grantee's write to `profile/self` is refused
+  (403, "the profile is the member's"): the next projection from the WebID
+  would overwrite it, so accepting it would be a silent loss.
 - **A2. Blobs.** The sequence checks the blobs a write names on every
   attempt (4d, P7), and the blob index advances inside the announcement
   transaction. A Solid record body that names a blob gets the same check;
   H8 adds a row: a blob refusal (`BlobNotFound`, `InvalidMimeType`,
   `InvalidSize`) is a 422 on Solid, with the name in the body, and the
-  usual 400 on XRPC.
+  usual 400 on XRPC. A grantee may attach only blobs the repo already
+  references (verify's case c): the owner's own uploads, published or not,
+  are the owner's to attach, so a grantee can't publish a private upload
+  under the member's name.
 - **A3. The hold.** Moderation's hold (`/~/moderation/held/`, ADR 0028) is
   outside `/~/at/`, so the guard classifies it `Open`. Removing a record
   is an ordinary delete commit, and restoring one is a create, both through
@@ -1097,8 +1103,12 @@ the design.
   admin-only read-only page (`/admin/checks/write-path`): the dirty count,
   unannounced and unrelocated repos, each pod head against its mirror,
   pods with no storage root, and record keys under `/~/at/` that the MST
-  lacks. The last one catches the pre-`de645b5` leftovers that Rollout 6's
-  2026-12-14 note says only the pass's rebuild clears.
+  lacks, or MST keys the pod lacks, both measured by the pass's own rules.
+  The last one catches the pre-`de645b5` leftovers that Rollout 6's
+  2026-12-14 note says only the pass's rebuild clears. Since the pass never
+  clears drift while the pod head equals the mirror, the page offers a
+  remedy: an admin POST that marks the member dirty and drops the pod head,
+  so the pass rebuilds. A scan that stops short is never Ready.
 - **A5. When to flip.** `ONE_WRITE_PATH` flips in a deploy of its own,
   after the deploy that turns on media, Mastodon Tier 1 and moderation.
   Its preconditions are read on the build that's running, it opens a new

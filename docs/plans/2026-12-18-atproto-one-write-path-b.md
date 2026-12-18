@@ -89,7 +89,7 @@
 **Files:** `server/src/record_write.rs`.
 
 - [ ] Add `Author::Grantee`, `SolidOp`, `SolidMethod`, `SolidBody` and `Writes::Solid`. In `attempts`, resolve a `Writes::Solid` against the attempt's snapshot as follows.
-  - **Preconditions:** evaluate the op's `Preconditions` against the record resource's version and existence in the snapshot. That covers `If-Match`, `If-None-Match: *` and `If-Unmodified-Since`, using the same `conditional` module as LDP. A failure is `Refused::Precondition` (a new variant).
+  - **Preconditions:** evaluate the op's `Preconditions` against the record resource's version and existence in the snapshot. That covers `If-Match` and `If-None-Match: *`, using the same `conditional` module as LDP (`If-Unmodified-Since` is ignored there too, R11). A failure is `Refused::Precondition` (a new variant).
   - **The POST name:**
     - the `Slug` is used when it passes the gate's key check for the collection's key type and is free in both the base MST and the pod. A non-record file at that place counts as taken.
     - Otherwise mint a TID with `tid::mint_after(base.rev)`.
@@ -337,4 +337,128 @@ CI runs `cargo test --workspace` with no switch variables, so it tests every swi
 
 ---
 
-**Counts:** 6 chunks, 18 tasks (1.1–1.3, 2.1–2.4, 3.1–3.3, 4.1–4.3, 5.1–5.2, 6.1–6.3).
+**Counts:** 6 chunks, 19 tasks (1.0–1.3, 2.1–2.4, 3.1–3.3, 4.1–4.3, 5.1–5.2, 6.1–6.3). Read "Review revisions" below first; where it differs from a task above, it wins.
+
+---
+
+## Review revisions (2026-12-18, binding)
+
+An independent review checked this plan against the code. Every item below was verified against the source before being accepted. Where one differs from a task above, it wins.
+
+### Task 1.0 (new, first): the moderation removal deletes the record it held
+
+**Files:** `server/src/moderation.rs` (≈387–409); test in `server/tests/instance_moderation.rs`.
+
+- [ ] Between the hold write and `delete_record`, the member lock is released. An XRPC `putRecord` or, once this plan lands, a Solid PATCH can change the record in that gap, and then the version deleted isn't the version held.
+- [ ] Send `delete_record`'s delete with `swapRecord` set to the held record's CID. On `InvalidSwap`, redo the hold from the current record and retry, up to `WRITE_ATTEMPTS` times. If it still fails, the action is `failed`, with the error recorded.
+- [ ] Test: use `moderation::seam` to land an update between the hold and the delete. The held copy must equal the record that was deleted.
+- [ ] Commit `fix(server): a moderator's removal deletes the version it held (item 3, 4c-b)`.
+
+### R1. Quota (Task 2.3)
+
+`run` has no quota check; only `xrpc::commit_write` calls `within_quota` (`xrpc.rs` ≈2034).
+
+- Before `record_write::solid`, call `pod::within_quota(state, &user, body.len())` for PUT, POST and PATCH (never DELETE), and answer `quota_exceeded()` (507).
+- Test: a member at quota gets 507 for a Solid PUT, and a DELETE still lands.
+
+### R2. Routing order (Task 2.3)
+
+`streams()` (`pod.rs:1946`) sends a JSON PUT or POST to `stream_upload` before any buffered code runs.
+
+- The record branch goes right after `declared_over_limit` and before the streams split.
+- It buffers up to the ATProto record limit, so an oversized body is a 413.
+- A missing `Content-Type` is a 415.
+
+### R3. PATCH (Tasks 1.2, 1.3, 2.1)
+
+`solve_scoped` returns quads in the resource's named graph, and the method is `Prepared::solve(self, …)`, which consumes `self`.
+
+- Split admission into `admit_bytes(content_type, body, resource, collection)` and `admit_graph(quads, resource, collection)`. The PATCH arm re-homes the solved quads to the default graph, then calls `admit_graph`.
+- Task 1.3 adds `Prepared::solve_on(&self, graph: &[Quad], resource)`, which borrows `self`, so the same patch can be re-applied on every attempt.
+
+### R4. The no-commit DELETE (Tasks 2.1, 2.2)
+
+- It runs inside `attempts`, before step 5, as a `Pod::write` that compares `PodSeen::key()` with `base.pod_head`. If they differ (`HeadMoved`), it continues to the next attempt.
+- It never takes the member lock again: `MemberLocks` isn't re-entrant. That replaces Task 2.2's "under the member lock as one `Pod::write`".
+- Add `Outcome::RemovedUncommitted`, and handle it in `write()` and `projected()`, whose matches are exhaustive. For both, it's unreachable and an internal error.
+- A DELETE of a key that is in neither the MST nor the pod is a 404.
+
+### R5. A grantee's `profile/self` (Task 3.1; amendment A1)
+
+With `PROFILE_SYNC` on, a grantee's `profile/self` would be overwritten by the next WebID projection.
+
+- Decision (coordinator): while `profile_sync` is on, refuse a grantee's write to `app.bsky.actor.profile/self` with 403, "the profile is the member's".
+- With `profile_sync` off, Task 3.1's behaviour stands: the record changes and the WebID doesn't.
+- Test both, setting `profile_sync` explicitly in the harness rather than reading the environment.
+
+### R6. A grantee's blobs (Task 3.3; amendment A2)
+
+`blob::verify` cases (a) and (b) would let a grantee publish the owner's private `/~/media` uploads under the owner's name.
+
+- Decision (coordinator): `verify_writes` gains an `author` argument. For `Author::Grantee` it accepts case (c) only: blobs already referenced by the repo.
+- Test: a grantee's record naming the owner's unreferenced upload is 422 `BlobNotFound`. The owner's own record naming the same upload lands.
+
+### R7. The readiness page (Task 4.2)
+
+- **a.** A truncated scan is never Ready. Show "N not checked".
+- **b.** Scan every `atproto_repos` row, inactive members included, in batches. No 500-row cap on what counts.
+- **c.** Check `stores.pod_exists(user)` before `stores.pod()`, which would otherwise create a pod. A missing pod is a not-ok row.
+- **d.** Measure drift by the pass's own rules. Ignore keys whose place isn't `Reserved` (`record_write.rs` ≈1022–1026) and files that aren't records (`resync::is_record_resource`). Count only:
+  - record resources the MST lacks;
+  - MST keys with a `Reserved` place that the pod lacks.
+- **e.** Unannounced means `announced_rev IS NULL OR announced_rev < rev`.
+- **f.** Drift gets a remedy. A "Rebuild" POST, behind CSRF and `require_admin`, marks the member dirty and drops the pod head, so the pass rebuilds the pod from the repo. The pass never clears drift while the head equals the mirror (`recovery.rs` ≈598–650). The remedy writes, so the page is no longer read-only; the GET still is.
+- **Hardening:**
+  - `Cache-Control: no-store`;
+  - one scan at a time, so a second request waits or sees "a check is running";
+  - test that an anonymous request redirects to `/login`;
+  - flag records with no `$type`.
+
+### R8. Task 3.3's media-off test
+
+`verify_writes` runs only when `media_sync` is on (`record_write.rs:376`).
+
+- With media off, a record naming a missing blob **lands**, as it does on XRPC today.
+- With media on and no upload, it's 422 `BlobNotFound`.
+
+### R9. Task 6.2's lists
+
+**Keep:**
+- `record_write::catch_up`, because a headless pod or a restore skew still needs it;
+- `open_handle` and `HeadSource`, which the readers use (`xrpc.rs` ≈866–1359);
+- `books`, the recovery pass and relocation.
+
+**Change:**
+- `commit_built` (`xrpc.rs:2315`) calls `projected` unconditionally;
+- `commit_write` calls `write` unconditionally;
+- the `RESERVED` 409 text no longer says records are written over XRPC for now.
+
+### R10. Strict decode (Task 1.1)
+
+- A field predicate is a leftover unless `nsid::predicate(collection, &key) == iri`. `nsid::split` unescapes, so `#a` and `#%61` would otherwise both decode to field `a`.
+- An `xsd:integer` that doesn't fit in `i64` is a leftover, with the reason "out of range".
+
+### R11. Minor items, each accepted
+
+- **Preconditions:**
+  - `If-Unmodified-Since` is dropped; `conditional` ignores it for every resource.
+  - POST's preconditions apply to the collection container.
+  - When the pod is behind its mirror, `If-None-Match: *` asks the base MST whether the record exists.
+- **ETag:** `land_in_pod` reads `w.meta(resource).version` inside the transaction and returns it with `PodOutcome::Written`, so the response's `ETag` is the one the write produced.
+- **Mapping table (Task 2.2):**
+  - `Refused::NotARecord` is a 422;
+  - `Refused::SwapCommit` is unreachable from Solid, an internal error;
+  - XRPC's `answer` maps `Refused::Precondition` the same way (unreachable, internal).
+- **WAC timing:** Task 2.3's check runs before the sequence. A grant revoked between that check and the commit can let one write through. This is documented as accepted, as for any LDP write today, rather than re-checked under the lock.
+- **Bodies:**
+  - a JSON body with duplicate keys is a 422;
+  - Turtle is parsed with the record's IRI as base, so `<>` is the record.
+- **Developers page (Task 6.3):** says that a Solid app attaches only uploads the member has marked for it, and that a grantee attaches only blobs already published.
+- **More tests (Task 2.4, 3.1):**
+  - Solid GET round-trips: a JSON PUT reads back with `$type` added, and a Turtle PUT reads back isomorphic, plus the marker and typing;
+  - a grantee DELETE;
+  - the owner's `profile/self` with `profile_sync` off.
+
+### CI leg
+
+Unchanged: Task 5.2's recommendation stands, one leg at production's switch values. The coordinator has asked the operator.
