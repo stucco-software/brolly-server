@@ -88,6 +88,52 @@ pub fn events() -> tokio::sync::broadcast::Sender<Event> {
     tokio::sync::broadcast::channel(EVENTS_CAPACITY).0
 }
 
+/// Announce `event` on the bus, only with streaming or push on (spec S2):
+/// off, nothing is sent. A send with no receiver is a no-op.
+pub fn emit(state: &AppState, event: Event) {
+    emit_to(
+        &state.events,
+        state.mastodon_streaming || state.mastodon_push,
+        event,
+    );
+}
+
+/// [`emit`]'s body: send when `on`, ignoring "no receiver".
+fn emit_to(events: &tokio::sync::broadcast::Sender<Event>, on: bool, event: Event) {
+    if on {
+        let _ = events.send(event);
+    }
+}
+
+#[cfg(test)]
+mod bus_tests {
+    use super::*;
+
+    fn notice() -> Event {
+        Event::Notice {
+            recipient: uuid::Uuid::nil(),
+            notification_id: "n".into(),
+        }
+    }
+
+    #[test]
+    fn emit_with_both_switches_off_sends_nothing() {
+        let bus = events();
+        let mut rx = bus.subscribe();
+        emit_to(&bus, false, notice());
+        assert!(rx.try_recv().is_err());
+        emit_to(&bus, true, notice());
+        assert_eq!(rx.try_recv().unwrap(), notice());
+    }
+
+    #[test]
+    fn emit_with_no_receiver_is_fine() {
+        let bus = events();
+        emit_to(&bus, true, notice());
+        assert_eq!(bus.receiver_count(), 0);
+    }
+}
+
 /// One active member as the directory sees them (spec T10): what the
 /// listing, its two orders and display-name search read, from their pod.
 #[derive(Debug, Clone)]
