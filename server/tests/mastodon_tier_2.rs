@@ -144,3 +144,312 @@ async fn the_featured_document_is_publicly_readable_and_the_others_are_not() {
         );
     }
 }
+
+// --- Task 2.1: bookmarks ----------------------------------------------------------
+
+fn id_of(status: &Value) -> String {
+    status["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn bookmark_and_list() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = post_status(&h, &bob, "status=hello").await;
+    let reply = post(
+        &h,
+        &format!("/api/v1/statuses/{}/bookmark", id_of(&st)),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["bookmarked"], true);
+    let list = get(&h, "/api/v1/bookmarks", Some(&alice.token)).await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert_eq!(list.ids(), vec![id_of(&st)]);
+}
+
+#[tokio::test]
+async fn bookmark_is_idempotent() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=mine").await;
+    for _ in 0..2 {
+        let reply = post(
+            &h,
+            &format!("/api/v1/statuses/{}/bookmark", id_of(&st)),
+            &alice.token,
+            "",
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+    assert_eq!(
+        get(&h, "/api/v1/bookmarks", Some(&alice.token))
+            .await
+            .ids()
+            .len(),
+        1
+    );
+    let pod = h.stores.pod(alice.id).unwrap();
+    let container = format!("https://alice.{BASE}/~/bookmarks/");
+    assert_eq!(
+        brolly_store::resources::PodRead::members(&pod.read_store(), &container)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn unbookmark_removes() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=mine").await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{}/bookmark", id_of(&st)),
+        &alice.token,
+        "",
+    )
+    .await;
+    let reply = post(
+        &h,
+        &format!("/api/v1/statuses/{}/unbookmark", id_of(&st)),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.json()["bookmarked"], false);
+    assert!(
+        get(&h, "/api/v1/bookmarks", Some(&alice.token))
+            .await
+            .ids()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn bookmarks_page_with_link_headers() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let mut ids = Vec::new();
+    for n in 0..3 {
+        let st = post_status(&h, &alice, &format!("status=post{n}")).await;
+        post(
+            &h,
+            &format!("/api/v1/statuses/{}/bookmark", id_of(&st)),
+            &alice.token,
+            "",
+        )
+        .await;
+        ids.push(id_of(&st));
+    }
+    let page = get(&h, "/api/v1/bookmarks?limit=2", Some(&alice.token)).await;
+    assert_eq!(page.ids(), vec![ids[2].clone(), ids[1].clone()]);
+    let link = page.link().expect("a Link header");
+    let next = link
+        .split(", ")
+        .find(|p| p.ends_with("rel=\"next\""))
+        .unwrap()
+        .trim_start_matches('<')
+        .split('>')
+        .next()
+        .unwrap()
+        .replace(&format!("https://{BASE}"), "");
+    assert!(link.contains("rel=\"prev\""));
+    let second = get(&h, &next, Some(&alice.token)).await;
+    assert_eq!(second.ids(), vec![ids[0].clone()]);
+}
+
+#[tokio::test]
+async fn bookmark_names_sort_by_time() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let first = post_status(&h, &alice, "status=one").await;
+    let second = post_status(&h, &alice, "status=two").await;
+    // Bookmarked in the opposite order to posting: the list follows the
+    // bookmarking.
+    post(
+        &h,
+        &format!("/api/v1/statuses/{}/bookmark", id_of(&second)),
+        &alice.token,
+        "",
+    )
+    .await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{}/bookmark", id_of(&first)),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(
+        get(&h, "/api/v1/bookmarks", Some(&alice.token)).await.ids(),
+        vec![id_of(&first), id_of(&second)]
+    );
+    let pod = h.stores.pod(alice.id).unwrap();
+    let container = format!("https://alice.{BASE}/~/bookmarks/");
+    let mut names =
+        brolly_store::resources::PodRead::members(&pod.read_store(), &container).unwrap();
+    names.sort();
+    assert!(names[1].ends_with(&id_of(&first)), "{names:?}");
+}
+
+#[tokio::test]
+async fn a_bookmark_of_an_unreadable_status_is_404() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let private = post_status(&h, &bob, "status=secret&visibility=private").await;
+    let reply = post(
+        &h,
+        &format!("/api/v1/statuses/{}/bookmark", id_of(&private)),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert!(
+        get(&h, "/api/v1/bookmarks", Some(&alice.token))
+            .await
+            .ids()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_bookmarked_status_says_so() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=mine").await;
+    let before = get(
+        &h,
+        &format!("/api/v1/statuses/{}", id_of(&st)),
+        Some(&alice.token),
+    )
+    .await;
+    assert_eq!(before.json()["bookmarked"], false);
+    post(
+        &h,
+        &format!("/api/v1/statuses/{}/bookmark", id_of(&st)),
+        &alice.token,
+        "",
+    )
+    .await;
+    let after = get(
+        &h,
+        &format!("/api/v1/statuses/{}", id_of(&st)),
+        Some(&alice.token),
+    )
+    .await;
+    assert_eq!(after.json()["bookmarked"], true);
+    let home = get(&h, "/api/v1/timelines/home", Some(&alice.token))
+        .await
+        .json();
+    assert!(
+        home.as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["bookmarked"] == true)
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_status_drops_out_of_bookmarks() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = post_status(&h, &bob, "status=soon+gone").await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{}/bookmark", id_of(&st)),
+        &alice.token,
+        "",
+    )
+    .await;
+    let deleted = delete(&h, &format!("/api/v1/statuses/{}", id_of(&st)), &bob.token).await;
+    assert_eq!(deleted.status, StatusCode::OK);
+    assert!(
+        get(&h, "/api/v1/bookmarks", Some(&alice.token))
+            .await
+            .ids()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn bookmarks_live_in_the_pod_owner_only() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=mine").await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{}/bookmark", id_of(&st)),
+        &alice.token,
+        "",
+    )
+    .await;
+    let pod = h.stores.pod(alice.id).unwrap();
+    let container = format!("https://alice.{BASE}/~/bookmarks/");
+    let names = brolly_store::resources::PodRead::members(&pod.read_store(), &container).unwrap();
+    assert_eq!(names.len(), 1);
+    let path = names[0].replace(&format!("https://alice.{BASE}"), "");
+    let anonymous = pod_get(&h, "alice", &path).await;
+    assert!(
+        matches!(
+            anonymous.status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "{}",
+        anonymous.status
+    );
+    let listing = pod_get(&h, "alice", "/~/bookmarks/").await;
+    assert!(matches!(
+        listing.status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ));
+}
+
+#[tokio::test]
+async fn bookmarks_off_is_the_stub() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=mine").await;
+    let list = get(&h, "/api/v1/bookmarks", Some(&alice.token)).await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert_eq!(list.body, "[]");
+    assert_eq!(
+        get(&h, "/api/v1/bookmarks", None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    for path in ["bookmark", "unbookmark"] {
+        let reply = post(
+            &h,
+            &format!("/api/v1/statuses/{}/{path}", id_of(&st)),
+            &alice.token,
+            "",
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert_eq!(reply.json(), json!({"error": "Record not found"}));
+    }
+    assert!(
+        post_status(&h, &alice, "status=x")
+            .await
+            .get("bookmarked")
+            .is_some()
+    );
+    let status = get(
+        &h,
+        &format!("/api/v1/statuses/{}", id_of(&st)),
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert_eq!(status["bookmarked"], false);
+    assert!(status.get("filtered").is_none());
+}

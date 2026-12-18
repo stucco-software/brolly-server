@@ -37,7 +37,6 @@ pub const EMPTY_READS: &[(&str, &str)] = &[
     ("/api/v1/filters", "[]"),
     ("/api/v2/filters", "[]"),
     ("/api/v1/announcements", "[]"),
-    ("/api/v1/bookmarks", "[]"),
     ("/api/v1/trends/tags", "[]"),
     ("/api/v1/trends/statuses", "[]"),
     ("/api/v1/trends/links", "[]"),
@@ -51,6 +50,9 @@ pub const EMPTY_READS: &[(&str, &str)] = &[
 pub const FAVOURITES_OFF: &str = "[]";
 /// `/api/v1/conversations` with Tier 1 off, as above.
 pub const CONVERSATIONS_OFF: &str = "[]";
+/// `GET /api/v1/bookmarks` with Tier 2 off (spec 2026-12-18, T11): the old
+/// stub, served by the routed handler.
+pub const BOOKMARKS_OFF: &str = "[]";
 /// `GET /api/v1/markers` with Tier 1 off, as above. An object, not an array:
 /// clients index into it by timeline name.
 pub const MARKERS_OFF: &str = "{}";
@@ -311,7 +313,6 @@ mod tests {
                 "/api/v1/filters",
                 "/api/v2/filters",
                 "/api/v1/announcements",
-                "/api/v1/bookmarks",
                 "/api/v1/trends/tags",
                 "/api/v1/trends/statuses",
                 "/api/v1/trends/links",

@@ -3340,6 +3340,20 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
             "/api/v1/statuses/{id}/reblogged_by",
             only(get(crate::mastodon_social::reblogged_by), &[Method::GET]),
         )
+        // Mastodon Tier 2 (spec 2026-12-18, T11): registered always; each
+        // handler answers what the path answered before with the switch off.
+        .route(
+            "/api/v1/statuses/{id}/bookmark",
+            only(post(crate::mastodon_tier_2::bookmark), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/statuses/{id}/unbookmark",
+            only(post(crate::mastodon_tier_2::unbookmark), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/bookmarks",
+            only(get(crate::mastodon_tier_2::bookmarks), &[Method::GET]),
+        )
         .route(
             "/api/v1/featured_tags",
             only(
