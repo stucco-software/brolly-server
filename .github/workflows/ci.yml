@@ -29,8 +29,20 @@ jobs:
 
       # Docker is available on GitHub runners, so testcontainers works and
       # nothing needs #[ignore]. Every test runs on every push.
+      # One leg, at production's switch values (item 4, the CI-leg decision).
+      # Update these in each flip commit so CI tests what production runs.
       - name: Test
         run: cargo test --workspace
+        env:
+          BROLLY_TEST_ONE_WRITE_PATH: "0"
+          BROLLY_TEST_PROFILE_SYNC: "1"
+          BROLLY_TEST_MEDIA_SYNC: "1"
+          BROLLY_TEST_MASTODON_TIER_1: "1"
+          BROLLY_TEST_INSTANCE_MODERATION: "1"
+          BROLLY_TEST_MASTODON_TIER_2: "1"
+          BROLLY_TEST_MASTODON_STREAMING: "1"
+          BROLLY_TEST_MASTODON_PUSH: "1"
+          BROLLY_TEST_BLUESKY_ACCOUNT: "1"
 
       - name: Doc paths resolve
         run: ./tools/check-doc-paths.sh
