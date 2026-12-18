@@ -264,9 +264,10 @@ pub async fn developers(State(state): State<AppState>, headers: HeaderMap) -> Re
             heading: "ATProto",
             details: vec![
                 Detail {
-                    label: "Handle",
-                    value: format!("{username}.{base}"),
-                    hint: "What you type to sign in to a Bluesky-compatible app.",
+                    label: "Bluesky handle",
+                    value: crate::bluesky_account::handle_for(&session.user, base),
+                    hint: "What you type to sign in to a Bluesky-compatible app. Change it \
+                           to a domain you own from the app's account settings.",
                 },
                 Detail {
                     label: "DID",

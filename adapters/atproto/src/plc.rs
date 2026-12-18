@@ -223,6 +223,25 @@ pub fn rotate_signing_key(
     sign(&next, rotation_key)
 }
 
+/// Build an operation that changes the handle (spec 2026-12-18, T15):
+/// `alsoKnownAs` becomes `["at://{handle}"]`, chained on `prev` and signed
+/// by a rotation key, as [`rotate_signing_key`] is. Keys, services and the
+/// DID are unchanged.
+pub fn update_handle(
+    previous: &Operation,
+    previous_cid: &str,
+    handle: &str,
+    rotation_key: &SigningKey,
+) -> Result<Operation, PlcError> {
+    let next = Operation {
+        prev: Some(previous_cid.to_string()),
+        also_known_as: vec![format!("at://{handle}")],
+        sig: None,
+        ..previous.clone()
+    };
+    sign(&next, rotation_key)
+}
+
 /// Build an operation that replaces the rotation keys themselves.
 ///
 /// Signed by one of the *outgoing* keys, which is the only thing that could
@@ -600,6 +619,23 @@ mod rotation_tests {
         assert_eq!(rotated.also_known_as, genesis.also_known_as);
         assert_eq!(rotated.services, genesis.services);
         assert_eq!(rotated.rotation_keys, genesis.rotation_keys);
+    }
+
+    #[test]
+    fn a_handle_update_names_the_handle_and_chains_on_prev() {
+        let (genesis, _, _, rotation) = a_genesis();
+        let cid = operation_cid(&genesis).unwrap();
+        let next = update_handle(&genesis, &cid, "alice.example.com", &rotation).unwrap();
+        assert_eq!(
+            next.also_known_as,
+            vec!["at://alice.example.com".to_string()]
+        );
+        assert_eq!(next.prev.as_deref(), Some(cid.as_str()));
+        assert_eq!(next.verification_methods, genesis.verification_methods);
+        assert_eq!(next.services, genesis.services);
+        assert_eq!(next.rotation_keys, genesis.rotation_keys);
+        assert!(next.sig.is_some());
+        assert_eq!(next.handle(), Some("alice.example.com"));
     }
 }
 

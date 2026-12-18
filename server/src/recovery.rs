@@ -216,6 +216,8 @@ pub struct PassReport {
     pub evidence_scheduled: u64,
     /// Scheduled posts published this tick (spec 2026-12-18, T8).
     pub scheduled_published: usize,
+    /// Custom handle columns set from the PLC log (spec T15, R12).
+    pub handles_repaired: usize,
     /// Scheduled posts whose attempt failed this tick.
     pub scheduled_failed: usize,
 }
@@ -256,6 +258,10 @@ pub async fn pass(state: &AppState) -> PassReport {
         let published = crate::mastodon_scheduled::publish_due(state).await;
         report.scheduled_published = published.published;
         report.scheduled_failed = published.failed;
+    }
+    // Custom handles (spec T15, R12): the column follows the PLC log.
+    if state.bluesky_account {
+        report.handles_repaired = crate::bluesky_account::repair_handles(state).await;
     }
     report
 }
@@ -526,6 +532,7 @@ pub fn spawn(state: AppState) {
                     evidence_scheduled = report.evidence_scheduled,
                     scheduled_published = report.scheduled_published,
                     scheduled_failed = report.scheduled_failed,
+                    handles_repaired = report.handles_repaired,
                     elapsed_ms,
                     "the recovery pass ran"
                 ),

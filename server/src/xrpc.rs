@@ -118,7 +118,7 @@ fn dpop_challenge(state: &AppState, error: &str, description: &str) -> Response 
 /// Authorization` so none that could varies it by anything but the credential
 /// that earned it — one member's authorized response must not reach another
 /// from a cache.
-fn private(mut response: Response) -> Response {
+pub(crate) fn private(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("private"),
@@ -228,7 +228,7 @@ pub(crate) fn unrecorded() -> Response {
 const UNRECORDED_RETRY_AFTER: &str = "2";
 
 /// Apex-only, matching the endpoint the PLC document publishes.
-fn wrong_host(state: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) fn wrong_host(state: &AppState, headers: &HeaderMap) -> bool {
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
@@ -239,7 +239,7 @@ fn wrong_host(state: &AppState, headers: &HeaderMap) -> bool {
 /// How a caller authenticated, narrowed to what the session surface asks
 /// (2, B): the privilege matrix reads provenance, not identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum CallerKind {
+pub(crate) enum CallerKind {
     /// The dashboard's session cookie: a primary-password login, in a browser.
     Cookie,
     /// An ATProtocol OAuth token, DPoP-bound, carrying the scopes it was
@@ -267,7 +267,7 @@ impl CallerKind {
     /// sentence about what app passwords may not do — and a browser session
     /// cookie is one. OAuth tokens never manage app passwords: the profile's
     /// `transition:generic` explicitly excludes account management.
-    fn may_manage_app_passwords(&self) -> bool {
+    pub(crate) fn may_manage_app_passwords(&self) -> bool {
         matches!(self, CallerKind::Cookie | CallerKind::PrimaryPassword)
     }
 
@@ -305,9 +305,9 @@ impl CallerKind {
 }
 
 /// Who is making this call, and how they authenticated.
-struct Caller {
-    user: User,
-    kind: CallerKind,
+pub(crate) struct Caller {
+    pub(crate) user: User,
+    pub(crate) kind: CallerKind,
 }
 
 /// Who is making this call, and how they authenticated — or the refusal that
@@ -316,7 +316,7 @@ struct Caller {
 /// `invalid_dpop_proof` challenges carry headers a generic `auth_required`
 /// cannot. Every other refusal is still `auth_required`, built where it is
 /// returned so no call site repeats it.
-async fn caller(
+pub(crate) async fn caller(
     state: &AppState,
     headers: &HeaderMap,
     method: &Method,
@@ -581,6 +581,12 @@ async fn resolve_user(state: &AppState, repo: &str, active_only: bool) -> Option
                 .ok()
                 .flatten(),
         );
+    }
+    // A custom handle (spec 2026-12-18, T15, R13).
+    if repo.contains('.')
+        && let Ok(Some(user)) = db::find_by_atproto_handle(&state.pool, repo).await
+    {
+        return found(Some(user));
     }
 
     // A bare username, which clients send more often than the spec suggests.
@@ -921,12 +927,12 @@ pub(crate) async fn member_by_handle(state: &AppState, handle: &str) -> Option<U
     if handle.contains(':') {
         return None;
     }
-    let username = extract::subdomain_user(handle, &state.base_domain)?;
-    db::find_by_username(&state.pool, &username)
-        .await
-        .ok()
-        .flatten()
-        .filter(User::is_active)
+    // A custom handle (spec 2026-12-18, T15, R13), whatever the switch says.
+    let user = match extract::subdomain_user(handle, &state.base_domain) {
+        Some(username) => db::find_by_username(&state.pool, &username).await,
+        None => db::find_by_atproto_handle(&state.pool, handle).await,
+    };
+    user.ok().flatten().filter(User::is_active)
 }
 
 /// `com.atproto.identity.resolveHandle` (stage 3, B): a member's handle to
@@ -1194,7 +1200,7 @@ pub async fn describe_repo(
         return not_found("could not resolve that repository");
     };
     let did = did_of(&user, &state);
-    let handle_name = format!("{}.{}", user.username, state.base_domain);
+    let handle_name = crate::bluesky_account::handle_for(&user, &state.base_domain);
 
     let collections = match open_repo(&state, user, HeadSource::CurrentOrMirror).await {
         Ok(handle) => match handle.blocks() {
@@ -2996,7 +3002,7 @@ fn wire_time(at: time::OffsetDateTime) -> String {
 /// fields, plus the email fields only for a session allowed to see them (2, B).
 fn session_view(state: &AppState, user: &User, email_visible: bool) -> Value {
     let mut view = json!({
-        "handle": format!("{}.{}", user.username, state.base_domain),
+        "handle": crate::bluesky_account::handle_for(user, &state.base_domain),
         "did": did_of(user, state),
         // `status` is omitted: a disabled member's credentials stop resolving
         // on their next request — the moderation stance every other surface
@@ -3051,6 +3057,15 @@ async fn login_user(state: &AppState, identifier: &str) -> Option<User> {
     // A handle: `alice.brolly.test`.
     if let Some(handle) = identifier.strip_suffix(&format!(".{}", state.base_domain))
         && let Some(user) = db::find_by_username(&state.pool, handle)
+            .await
+            .ok()
+            .flatten()
+    {
+        return Some(user);
+    }
+    // A custom handle (spec 2026-12-18, T15, R13).
+    if !identifier.contains('@')
+        && let Some(user) = db::find_by_atproto_handle(&state.pool, identifier)
             .await
             .ok()
             .flatten()
@@ -4340,6 +4355,13 @@ pub async fn unknown_method(
             &format!("{nsid} is not implemented by this server"),
         )
     };
+    // bsky.app's account settings (spec 2026-12-18, T15), when switched on.
+    if state.bluesky_account
+        && crate::bluesky_account::answers(&nsid)
+        && !wrong_host(&state, &headers)
+    {
+        return crate::bluesky_account::answer(&state, &nsid, &headers, &method, &uri, body).await;
+    }
     let Some(appview) = state.appview.clone() else {
         return not_implemented();
     };

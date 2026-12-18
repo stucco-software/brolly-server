@@ -795,6 +795,7 @@ fn hint_names(state: &AppState, user: &User, hint: &str) -> bool {
     [
         Some(user.username.clone()),
         Some(format!("{}.{}", user.username, state.base_domain)),
+        user.atproto_handle.clone(),
         user.did_plc.clone(),
         Some(format!("did:web:{}.{}", user.username, state.base_domain)),
         user.email.clone(),

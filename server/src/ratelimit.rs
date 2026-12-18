@@ -41,6 +41,9 @@ pub enum Gate {
     /// `POST /api/v1/reports` (Mastodon Tier 1, spec T12), keyed by member:
     /// ten an hour.
     Report,
+    /// `com.atproto.identity.updateHandle` (spec 2026-12-18, T15), keyed by
+    /// member: ten a day.
+    HandleChange,
 }
 
 impl Gate {
@@ -51,6 +54,7 @@ impl Gate {
             Gate::PasswordChange => 5,
             Gate::ServicePassword => 10,
             Gate::Report => 10,
+            Gate::HandleChange => 10,
         }
     }
 
@@ -63,6 +67,8 @@ impl Gate {
             Gate::ServicePassword => Duration::from_secs(90),
             // One every six minutes refills ten in an hour.
             Gate::Report => Duration::from_secs(6 * 60),
+            // One every 144 minutes refills ten in a day.
+            Gate::HandleChange => Duration::from_secs(144 * 60),
         }
     }
 }

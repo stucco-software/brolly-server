@@ -92,6 +92,11 @@ p256 = { version = "0.14.0", features = ["ecdsa", "ecdh"] }
 hkdf = "0.13.0"
 aes-gcm = "0.11.1"
 rand = "0.10.2"
+# Custom Bluesky handles (spec 2026-12-18, T15): `_atproto` TXT lookups.
+# Its default features only (system config, tokio): no TLS stack of its own.
+hickory-resolver = "0.26.4"
+# hickory-proto's atomics take a critical section; `std` provides it.
+critical-section = { version = "1", features = ["std"] }
 
 [dev-dependencies]
 brolly-solid.workspace = true

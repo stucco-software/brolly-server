@@ -456,33 +456,36 @@ async fn attempts(
                 (seen, Some(write)) => (vec![write], seen),
             },
             // 4c-b: the Solid op on this attempt's snapshot (H6).
-            Writes::Solid(op) => match resolve_solid(state, user, &pod, &places, &base, op).await? {
-                Resolution::Write {
-                    write,
-                    rkey,
-                    created,
-                } => {
-                    named = Some(Named { rkey, created });
-                    (vec![write], None)
-                }
-                // R4: before step 5, so no dirty row; under the lock this
-                // task already holds, never taking it again.
-                Resolution::Remove { rkey, resource } => {
-                    match remove_uncommitted(Arc::clone(&pod), &places, resource, &base).await? {
-                        PodOutcome::Written(_) => {
-                            return Ok(Ran {
-                                outcome: Outcome::RemovedUncommitted,
-                                seen: None,
-                                named: Some(Named {
-                                    rkey,
-                                    created: false,
-                                }),
-                            });
+            Writes::Solid(op) => {
+                match resolve_solid(state, user, &pod, &places, &base, op).await? {
+                    Resolution::Write {
+                        write,
+                        rkey,
+                        created,
+                    } => {
+                        named = Some(Named { rkey, created });
+                        (vec![write], None)
+                    }
+                    // R4: before step 5, so no dirty row; under the lock this
+                    // task already holds, never taking it again.
+                    Resolution::Remove { rkey, resource } => {
+                        match remove_uncommitted(Arc::clone(&pod), &places, resource, &base).await?
+                        {
+                            PodOutcome::Written(_) => {
+                                return Ok(Ran {
+                                    outcome: Outcome::RemovedUncommitted,
+                                    seen: None,
+                                    named: Some(Named {
+                                        rkey,
+                                        created: false,
+                                    }),
+                                });
+                            }
+                            PodOutcome::HeadMoved => continue,
                         }
-                        PodOutcome::HeadMoved => continue,
                     }
                 }
-            },
+            }
         };
         // Media (stage 4d, P7): every blob ref names a blob the pod holds
         // for it, checked under the lock, before anything is committed.
@@ -661,12 +664,10 @@ pub(crate) fn solid_answer(refused: Refused) -> Response {
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("{}: {why}", why.error()),
         ),
-        Refused::Repo(RepoError::Lexicon(_) | RepoError::Signing(_) | RepoError::Repo(_)) => {
-            plain(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "the write could not be completed".into(),
-            )
-        }
+        Refused::Repo(RepoError::Lexicon(_) | RepoError::Signing(_) | RepoError::Repo(_)) => plain(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the write could not be completed".into(),
+        ),
         Refused::Repo(e) => plain(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         Refused::NotARecord(why) => plain(StatusCode::UNPROCESSABLE_ENTITY, why),
         Refused::Body(why) if why.is_unsupported_type() => {
@@ -782,8 +783,10 @@ async fn resolve_solid(
             SolidBody::Bytes {
                 content_type,
                 bytes,
-            } => brolly_atproto::record_body::admit_bytes(content_type, bytes, &resource, collection)
-                .map_err(Refused::Body)?,
+            } => {
+                brolly_atproto::record_body::admit_bytes(content_type, bytes, &resource, collection)
+                    .map_err(Refused::Body)?
+            }
             SolidBody::Value(value) => value.clone(),
             _ => return Err(Refused::Internal("a POST with no body".into())),
         };
@@ -820,8 +823,9 @@ async fn resolve_solid(
     let created = entry.is_none();
     match (&op.method, &op.body) {
         (SolidMethod::Put, SolidBody::Value(value)) => {
-            let write = PlannedWrite::put(collection, &rkey, value, repo::RecordSwap::Any, validate)
-                .map_err(Refused::Repo)?;
+            let write =
+                PlannedWrite::put(collection, &rkey, value, repo::RecordSwap::Any, validate)
+                    .map_err(Refused::Repo)?;
             Ok(Resolution::Write {
                 write,
                 rkey,
@@ -850,8 +854,9 @@ async fn resolve_solid(
                 .collect();
             let value = brolly_atproto::record_body::admit_graph(solved, &resource, collection)
                 .map_err(Refused::Body)?;
-            let write = PlannedWrite::put(collection, &rkey, &value, repo::RecordSwap::Any, validate)
-                .map_err(Refused::Repo)?;
+            let write =
+                PlannedWrite::put(collection, &rkey, &value, repo::RecordSwap::Any, validate)
+                    .map_err(Refused::Repo)?;
             Ok(Resolution::Write {
                 write,
                 rkey,
@@ -1827,6 +1832,7 @@ mod tests {
             role: "member".into(),
             status: "active".into(),
             quota_bytes: None,
+            atproto_handle: None,
         }
     }
 
@@ -2280,30 +2286,44 @@ mod tests {
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (
-                Refused::Repo(RepoError::Blob(brolly_atproto::blob::BlobRefused::NotFound {
-                    cid: "bafkrei".into(),
-                })),
+                Refused::Repo(RepoError::Blob(
+                    brolly_atproto::blob::BlobRefused::NotFound {
+                        cid: "bafkrei".into(),
+                    },
+                )),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (
                 Refused::Repo(RepoError::TooLarge("big".into())),
                 StatusCode::PAYLOAD_TOO_LARGE,
             ),
-            (Refused::NotARecord("x".into()), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                Refused::NotARecord("x".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
             (Refused::Precondition, StatusCode::PRECONDITION_FAILED),
             (Refused::Concurrent, StatusCode::CONFLICT),
             (Refused::Relocating, StatusCode::SERVICE_UNAVAILABLE),
-            (Refused::Unreadable("x".into()), StatusCode::SERVICE_UNAVAILABLE),
+            (
+                Refused::Unreadable("x".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
             (Refused::Unrecorded, StatusCode::SERVICE_UNAVAILABLE),
             (Refused::NoStorageRoot, StatusCode::INTERNAL_SERVER_ERROR),
             (Refused::Unfinished, StatusCode::INTERNAL_SERVER_ERROR),
             (Refused::NoRepo, StatusCode::INTERNAL_SERVER_ERROR),
             (Refused::NoKey, StatusCode::INTERNAL_SERVER_ERROR),
-            (Refused::Internal("x".into()), StatusCode::INTERNAL_SERVER_ERROR),
+            (
+                Refused::Internal("x".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
             (Refused::Unrelocatable, StatusCode::INTERNAL_SERVER_ERROR),
             (Refused::SwapCommit, StatusCode::INTERNAL_SERVER_ERROR),
             (Refused::NotFound, StatusCode::NOT_FOUND),
-            (Refused::Body(BodyRefusal::JsonLd), StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (
+                Refused::Body(BodyRefusal::JsonLd),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
             (
                 Refused::Body(BodyRefusal::Unsupported("text/plain".into())),
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,

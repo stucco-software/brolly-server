@@ -68,6 +68,9 @@ pub struct User {
     /// An admin's quota override in bytes, or `None` for the instance default.
     /// Combined with the default by [`User::quota`] and nowhere else.
     pub quota_bytes: Option<i64>,
+    /// A custom Bluesky handle (spec 2026-12-18, T15), lower-cased; `None`
+    /// is the default `username.base`. The PLC directory is its truth.
+    pub atproto_handle: Option<String>,
 }
 
 impl User {
@@ -93,7 +96,7 @@ impl User {
 /// The columns a `User` is read from. One list, used by every query that
 /// produces a `User`: a fifth hand-written copy is how one gets missed, and
 /// sqlx reports a missing column at runtime, per query.
-const USER_COLUMNS: [&str; 8] = [
+const USER_COLUMNS: [&str; 9] = [
     "id",
     "username",
     "email",
@@ -102,6 +105,7 @@ const USER_COLUMNS: [&str; 8] = [
     "role",
     "status",
     "quota_bytes",
+    "atproto_handle",
 ];
 
 /// `USER_COLUMNS` joined for a `SELECT`, each prefixed (`"u."` for a join,
@@ -191,6 +195,19 @@ pub async fn find_by_username(pool: &PgPool, username: &str) -> Result<Option<Us
     let sql = format!("SELECT {} FROM users WHERE username = $1", user_columns(""));
     Ok(sqlx::query_as::<_, User>(&sql)
         .bind(username)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// Look a member up by their custom Bluesky handle (spec 2026-12-18, T15),
+/// case-insensitively.
+pub async fn find_by_atproto_handle(pool: &PgPool, handle: &str) -> Result<Option<User>, DbError> {
+    let sql = format!(
+        "SELECT {} FROM users WHERE lower(atproto_handle) = lower($1)",
+        user_columns("")
+    );
+    Ok(sqlx::query_as::<_, User>(&sql)
+        .bind(handle)
         .fetch_optional(pool)
         .await?)
 }
