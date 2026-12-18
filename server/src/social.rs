@@ -20,7 +20,7 @@ use crate::AppState;
 /// `ONE_WRITE_PATH`, `PROFILE_SYNC` and `MEDIA_SYNC`, only `main.rs` reads
 /// it, into `AppState::mastodon_tier_1`. Flip once verified on
 /// test.brolly.cc with Phanpy, Elk and Ivory.
-pub const MASTODON_TIER_1: bool = false;
+pub const MASTODON_TIER_1: bool = true;
 
 // --- the event bus (spec 2026-12-18, S2) -----------------------------------------
 
