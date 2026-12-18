@@ -67,7 +67,7 @@ pub struct PodRequest {
 /// percent-decodes anything: `htu_matches` is exact string equality
 /// (`identity/src/dpop.rs:397`), so a URL rebuilt from the decoded path fails
 /// against a proof the client signed correctly (H15).
-async fn resolve(
+pub(crate) async fn resolve(
     state: &AppState,
     headers: &HeaderMap,
     method: &Method,
@@ -282,7 +282,7 @@ pub(crate) async fn pod_bytes(state: &AppState, member: uuid::Uuid) -> std::io::
 /// 507 (RFC 4918 §11.5): the server cannot store the representation. The
 /// one status whose meaning is exactly this, and one a WebDAV-aware Solid
 /// client already knows.
-fn quota_exceeded() -> Response {
+pub(crate) fn quota_exceeded() -> Response {
     (StatusCode::INSUFFICIENT_STORAGE, "the pod is at its quota").into_response()
 }
 
@@ -1062,7 +1062,7 @@ fn refuse_post(request: &PodRequest, path: &str) -> Response {
 /// token that is `type` decides anything. Any other type target is ignored:
 /// the body's content type decides document vs binary, because that is the
 /// one creation fact a body *can* express.
-fn link_requests_container(headers: &HeaderMap) -> bool {
+pub(crate) fn link_requests_container(headers: &HeaderMap) -> bool {
     headers
         .get_all(header::LINK)
         .iter()
@@ -1317,7 +1317,7 @@ fn apply(response: &mut Response, headers: Vec<(header::HeaderName, String)>) {
 ///   governs it under H2, where `acl_iri` on the `.meta` itself would name
 ///   `x.meta.acl`, a double-suffix fiction H1 answers 404. (An `.acl`'s own
 ///   `acl` link stays itself, 5b H7.)
-fn links(
+pub(crate) fn links(
     base: &str,
     resource: &str,
     storage_root: &str,
@@ -1422,7 +1422,7 @@ fn headers_for(
 /// joined with commas (RFC 9110 §5.3). Bytes that aren't UTF-8 go in lossily.
 /// They can't match a version, which is ASCII, so an `If-Match` made only of
 /// them fails, and an `If-None-Match` made only of them holds.
-fn preconditions(headers: &HeaderMap) -> Preconditions {
+pub(crate) fn preconditions(headers: &HeaderMap) -> Preconditions {
     let field = |name: header::HeaderName| -> Option<String> {
         let lines: Vec<String> = headers
             .get_all(name)
@@ -1708,6 +1708,15 @@ pub async fn put(
     if declared_over_limit(&state, &headers) {
         return over_limit();
     }
+    // Stage 4c-b: a record goes through the sequence when the switch is
+    // on, before the streams split (R2). Off, the guard's 409 stands.
+    if state.one_write_path
+        && let Some(target) = crate::solid_records::target(&Method::PUT, &path)
+    {
+        let incoming = crate::solid_records::Incoming::Raw(raw);
+        return crate::solid_records::write(&state, &method, &uri, &headers, &path, target, incoming)
+            .await;
+    }
     if !streams(&headers) {
         // 2. RDF, RDF/XML (refused inside, as before) or no Content-Type:
         //    buffered *before* `resolve`, exactly where the extractor buffered
@@ -1890,7 +1899,7 @@ fn put_answer(
 /// the two paths apart (stage 4d, P1).
 const OVER_LIMIT: &str = "Failed to buffer the request body: length limit exceeded";
 
-fn over_limit() -> Response {
+pub(crate) fn over_limit() -> Response {
     (StatusCode::PAYLOAD_TOO_LARGE, OVER_LIMIT).into_response()
 }
 
@@ -1996,6 +2005,15 @@ pub async fn post(
     let path = format!("/~/{path}");
     if declared_over_limit(&state, &headers) {
         return over_limit();
+    }
+    // Stage 4c-b: a POST to a collection makes a record through the
+    // sequence when the switch is on (R2).
+    if state.one_write_path
+        && let Some(target) = crate::solid_records::target(&Method::POST, &path)
+    {
+        let incoming = crate::solid_records::Incoming::Raw(raw);
+        return crate::solid_records::write(&state, &method, &uri, &headers, &path, target, incoming)
+            .await;
     }
     // `storage::is_container` checks exactly the trailing slash, and the
     // base isn't known before `resolve`.
@@ -2185,6 +2203,15 @@ pub async fn patch(
     body: axum::body::Bytes,
 ) -> Response {
     let path = format!("/~/{path}");
+    // Stage 4c-b: a record's PATCH goes through the sequence when the switch
+    // is on, re-applied to each attempt's snapshot (H6).
+    if state.one_write_path
+        && let Some(target) = crate::solid_records::target(&Method::PATCH, &path)
+    {
+        let incoming = crate::solid_records::Incoming::Buffered(body);
+        return crate::solid_records::write(&state, &method, &uri, &headers, &path, target, incoming)
+            .await;
+    }
     let request = match resolve(&state, &headers, &method, &uri, &path).await {
         Ok(r) => r,
         Err(response) => return response,
@@ -2289,6 +2316,15 @@ pub async fn delete(
     Path(path): Path<String>,
 ) -> Response {
     let path = format!("/~/{path}");
+    // Stage 4c-b: a record's DELETE commits through the sequence when the
+    // switch is on, or removes a leftover the repo lacks (H6).
+    if state.one_write_path
+        && let Some(target) = crate::solid_records::target(&Method::DELETE, &path)
+    {
+        let incoming = crate::solid_records::Incoming::Empty;
+        return crate::solid_records::write(&state, &method, &uri, &headers, &path, target, incoming)
+            .await;
+    }
     let request = match resolve(&state, &headers, &method, &uri, &path).await {
         Ok(r) => r,
         Err(response) => return response,

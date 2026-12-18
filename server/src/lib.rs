@@ -49,6 +49,7 @@ pub mod recovery;
 pub mod relay;
 pub mod send_file;
 pub mod social;
+mod solid_records;
 pub mod solid_oidc;
 pub mod tls;
 pub mod upload;

@@ -69,6 +69,25 @@ impl std::fmt::Display for BodyRefusal {
 
 impl std::error::Error for BodyRefusal {}
 
+/// Whether a body of this `Content-Type` can be a record at all: the 415s
+/// of [`admit_bytes`], answered before the body is read as one (a POST's
+/// name, and so its base IRI, is chosen later, under the lock).
+pub fn accepts(content_type: &str) -> Result<(), BodyRefusal> {
+    match syntax::media_type_of(content_type) {
+        "application/json" => Ok(()),
+        "application/ld+json" => Err(BodyRefusal::JsonLd),
+        _ => match syntax::read_format(content_type) {
+            Ok(ReadFormat::JsonLd) => Err(BodyRefusal::JsonLd),
+            Ok(_) => Ok(()),
+            Err(SyntaxError::RdfXmlNotAccepted) => {
+                Err(BodyRefusal::Unsupported("application/rdf+xml".into()))
+            }
+            Err(SyntaxError::Unsupported(t)) => Err(BodyRefusal::Unsupported(t)),
+            Err(e) => Err(BodyRefusal::Malformed(e.to_string())),
+        },
+    }
+}
+
 /// Admit a body by its `Content-Type`, for the record at `resource` in
 /// `collection`.
 pub fn admit_bytes(

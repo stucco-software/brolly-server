@@ -567,7 +567,10 @@ async fn delete_record(
     }
     let root = crate::social::root_of(state, user);
     let serial = state.member_locks.lock(user.id).await;
-    let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
+    let pod = state
+        .stores
+        .pod(user.id)
+        .map_err(|e| DeleteFailed::Other(e.to_string()))?;
     let removed = crate::member_locks::finish_holding(serial, async move {
         tokio::task::spawn_blocking(move || {
             pod.write(|w| {

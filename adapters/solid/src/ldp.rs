@@ -1852,6 +1852,21 @@ fn disambiguate(
     ))
 }
 
+/// Does `subject` hold `mode` on `path`, by the one WAC evaluation every LDP
+/// operation uses (the owner first, ADR 0019)? For a caller that checks
+/// before a write of its own: stage 4c's Solid record writes, which need
+/// Write on a record for PUT, PATCH and DELETE, and Append (or Write) on the
+/// collection for POST (H7).
+pub fn may(
+    store: &impl PodRead,
+    base: &str,
+    path: &str,
+    subject: &Subject,
+    mode: AccessMode,
+) -> Result<bool, LdpError> {
+    check(store, base, path, subject, mode)
+}
+
 /// May this subject write to `path`? For callers outside a write; `patch_in`
 /// checks inside one.
 pub fn may_write(
