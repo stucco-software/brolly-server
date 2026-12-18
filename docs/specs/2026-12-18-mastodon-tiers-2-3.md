@@ -19,8 +19,7 @@ The ATProto facts come from the lexicons and the reference PDS.
 ADR 0027) and instance moderation (`docs/specs/2026-12-18-instance-moderation.md`,
 ADR 0028), both committed locally and on test.brolly.cc. Everything here
 assumes Tier 1's render path (`mastodon_api::render`, `translate::Context`),
-its settings adapter (`adapters/mastodon/src/settings.rs`), its moderation
-`Filter` (`social.rs`) and its notification ids (`{time}|{kind}|…`).
+its settings adapter (`adapters/mastodon/src/settings.rs`), its `Renderer` (`social.rs`: `readable`, `timeline_row`, `can_read`) and its notification ids (`{time}|{kind}|…`).
 
 **Standing constraints this spec obeys:**
 
@@ -270,7 +269,7 @@ pub enum Kind { Create, Like, Announce, Update, Vote, Other }
 
 ### T1. Bookmarks
 
-- `POST /api/v1/statuses/{id}/bookmark`: `social::visible` (Tier 1) or 404;
+- `POST /api/v1/statuses/{id}/bookmark`: `Renderer::readable` (Tier 1) or 404;
   write `/~/bookmarks/{status-id}` (turtle: `<#it> a brolly:Bookmark;
   brolly:status <note IRI>; dct:created "…"`); idempotent; answer the
   Status with `bookmarked: true`.
@@ -278,7 +277,7 @@ pub enum Kind { Create, Like, Announce, Update, Vote, Other }
   the Status (404 if the status is unreadable, as Mastodon does; the
   bookmark is removed either way).
 - `GET /api/v1/bookmarks`: list the container, read each, newest `dct:created`
-  first; render each through `visible` (unreadable or deleted ones are
+  first; render each through `Renderer::readable` (unreadable or deleted ones are
   skipped, not removed); paging by `max_id`/`min_id`/`since_id` over the
   created time key (`social::fixed_width(created)|status-id`), `limit`
   20/40, `Link` header as Tier 1's favourites.
@@ -405,7 +404,7 @@ search, context, account statuses gain `Question`; each gets a test).
 
 **Voting.** `POST /api/v1/polls/{id}/votes {choices[]}`:
 
-- the viewer must be able to read the status (`visible`), else 404;
+- the viewer must be able to read the status (`Renderer::readable`), else 404;
 - expired: 422 `Validation failed: The poll has already ended`;
 - already voted: 422 `Validation failed: You have already voted on this poll`;
 - a choice out of range, or more than one on a single-choice poll: 422;
@@ -440,7 +439,7 @@ comparing their stored `startedAt`.
 **Entities.** `Poll`: `id` (the status id), `expires_at`, `expired`,
 `multiple`, `votes_count`, `voters_count`, `options[{title, votes_count}]`,
 `emojis: []`, `voted`, `own_votes`. `GET /api/v1/polls/{id}` answers it
-(`visible`, else 404). The Status carries it as `poll`.
+(`Renderer::readable`, else 404). The Status carries it as `poll`.
 
 **Notifications.** `poll`, computed at read: for the author, each own
 `Question` in the outbox whose `endTime` fell inside the notification
@@ -481,7 +480,7 @@ the window (the poll is read to find `endTime`). The id is
   `POST /tags/{name}/unfollow`. An invalid tag name (Tier 1's hashtag rule):
   404.
 - Home merges public notes carrying a followed tag, from the instance
-  index's tag key (Tier 1), through `visible` and the `Filter`, deduplicated
+  index's tag key (Tier 1), through `Renderer::readable` and the `Filter`, deduplicated
   against inbox rows by note IRI, newest first, paged on the same time key.
   Merging reads at most the newest 400 tag hits per page request.
 
@@ -629,9 +628,9 @@ streaming and push agree.
 - Off: each new route answers what the wildcard answers today (JSON 404),
   except the formerly stubbed reads, which answer their stub. Each test file
   has an `off` test per route group.
-- Scopes: the existing `scope_ok` with Mastodon's granular names. The
-  `push` scope is new to the OAuth scope list (`mastodon_oauth.rs`'s
-  accepted scopes); a token without it gets 403 on push routes.
+- Scopes: the existing `scope_ok` with Mastodon's granular names. `push` is
+  already an accepted scope (`SOLID_SCOPES`, `consent.rs`; registration
+  doesn't validate scopes); a token without it gets 403 on push routes.
 
 ### T12. Status rendering under the new state
 
@@ -677,7 +676,7 @@ every 60 s). For each event:
   would list it (one id lookup), a `conversation` for a direct note.
 - `Followed { recipient = viewer }`: a `notification` (`follow` or
   `follow_request`).
-- `Public`: for public streams, `visible` + `Filter` + `public` filters;
+- `Public`: for public streams, `Renderer::readable` + `Filter` + `public` filters;
   for `hashtag` streams, tag match; for the `user` stream, a followed-tag
   match (T6).
 - `Deleted`: `delete` to every stream the viewer may have seen it on (for
@@ -721,8 +720,10 @@ server_key, policy}`.
   NOT NULL, auth bytea NOT NULL, alerts jsonb NOT NULL, policy text NOT
   NULL CHECK (policy IN ('all','followed','follower','none')), failures int
   NOT NULL DEFAULT 0, created_at, updated_at)`, index on `user_id`. A
-  revoked token (`revoked_at` set) keeps its row until the token row goes,
-  but the worker skips it (one join).
+  token is revoked by setting `revoked_at`, never deleted (`revoke_token`,
+  `revoke_all_for_user`, the suspension sweep), so the cascade alone never
+  fires: each of those also deletes the token's `push_subscriptions` rows
+  (R7).
 - **The VAPID key** (D15): one P-256 key pair, created on first start with
   the push switch on, in `instance_vapid_key (id smallint PK CHECK (id = 1),
   private_key bytea NOT NULL, public_key bytea NOT NULL, created_at)`, loaded
@@ -764,9 +765,10 @@ switch is on) subscribes to the bus:
 
 - At most 8 pushes in flight; a per-endpoint-origin limit of 20 per second.
   A member's pushes are sent in event order.
-- Crates (new): `aes-gcm`, `hkdf` (0.12, already in the lock), `p256`'s
-  `ecdh` feature (the 0.14 copy already linked). No web-push crate (they
-  pull OpenSSL).
+- Crates: `aes-gcm` 0.11 and `hkdf` 0.13 (matching `sha2` 0.11 and `p256`
+  0.14); `p256` moves from server dev-dependencies to dependencies with
+  `ecdh`. `deny.toml` is checked for duplicate versions, `hickory-resolver`'s
+  included. No web-push crate (they pull OpenSSL).
 
 ### T15. The Bluesky account items
 
@@ -893,7 +895,7 @@ bob's next notifications read finds his `Announce` older than `updated` and
 lists `update`; the push worker resolves that same notification and pushes
 "alice edited a post you boosted".
 
-**bob votes.** Ivory `POST /polls/{id}/votes {choices: [1]}` → `visible` →
+**bob votes.** Ivory `POST /polls/{id}/votes {choices: [1]}` → `Renderer::readable` →
 bob's pod: `Create` (not in the outbox), `#vote-` entry → delivered to
 alice's inbox only → alice's `GET /polls/{id}` counts it; bob's shows
 `voted: true, own_votes: [1]`; nobody's home shows the vote.
@@ -1031,3 +1033,145 @@ resource and the row → followers' streams get `update`.
   `adapters/atproto/src/plc.rs` (`update_handle`), `appview.rs` (nothing:
   the methods stay protected), `mastodon_oauth.rs` (`push` scope),
   `main.rs`, `lib.rs`, `test-support`, every `AppState` literal.
+
+## Review revisions (binding, 2026-12-18)
+
+An independent review checked this spec against the code. Every item held;
+these revisions override the sections above where they differ.
+
+- **R1 (T3, critical). An `Update` reaches only who already holds the note,
+  or a newly mentioned member.** Home rows render the inbox's embedded copy
+  with no access check (`Renderer::timeline_row`), and read ACLs are a
+  snapshot taken at compose (`outbox::grant_access`). So the processor
+  replaces the embedded copy only where a `Create` of the note by the same
+  actor is already stored. A standalone `Update` is stored only for a
+  recipient newly named in the edit's `to`/`cc`; for everyone else it's
+  dropped (Mastodon does the same). Before each `deliver_locally`, the note is
+  re-read in the author's pod and delivery stops if it's gone, so a Delete
+  racing an Update leaves no text behind. Edits run under `member_locks`.
+  Tests: `a_follower_since_compose_does_not_receive_the_edit`,
+  `an_update_after_a_delete_stores_nothing`.
+- **R2 (T3). Edits have their own delivery entry point.** `outbox::authored`
+  refuses an embedded object on anything but `Create`, and stays so: Solid's
+  `publish` (`POST /outbox`) keeps refusing `Update`. A new internal
+  `outbox::deliver_update`, called only by `PUT /statuses/{id}`, writes the
+  author's copy and delivers. The processor keeps the stored `Create`'s
+  `to`/`cc` and replaces only content fields (`content`, `summary`,
+  `sensitive`, `attachment`, `tag`, `updated`, `source`, the poll). Test:
+  `a_c2s_update_is_refused`.
+- **R3 (T3). Edits re-run the grants.** `grant_access` returns early for
+  anything but `Create`/`Announce`, so `deliver_update` calls the grant step
+  for the note, `/~/edits/{id}` and every current attachment, adding the new
+  mentions, and runs the `MEDIA_GONE` check.
+- **R4 (T3, S2). Boosters hear about edits live.** The local members whose
+  `Announce` of the note sits in the author's inbox
+  (`collection::by_object(author_inbox, ["Announce"], note)`) get a
+  `Delivered { kind: Update }` event, with no pod write.
+- **R5 (T4). Votes stay out of the outbox and the reply index.**
+  `deliver_to` with a vote skips the author-side outbox append and the
+  instance processing, and `process_instance_with` ignores anything
+  `is_vote`. Tests: `a_vote_does_not_change_replies_count`,
+  `a_vote_is_not_a_reply_pointer`.
+- **R6 (T4). Votes can't be forged or over-counted.**
+  - `publish` refuses vote-shaped `Create`s (a `Note` with `name`, no
+    `content` and an `inReplyTo`).
+  - A vote whose object's `attributedTo` isn't the activity's actor is
+    ignored.
+  - For `oneOf`, only each voter's earliest vote counts, on one option.
+  - The already-voted check and the vote's write happen in one `Pod::write`.
+  - Counting uses a quad-pattern lookup on `as:inReplyTo` = the question in
+    the author's pod, not an inbox scan.
+- **R7 (T14). Push needs a Mastodon token, and revocation deletes it.**
+  Solid DPoP callers (`Via::SolidDpop`) have no `mastodon_tokens` row: push
+  routes answer them 422 `Validation failed: Push needs a Mastodon app
+  token`. Revocation sets `revoked_at`, so `revoke_token`,
+  `revoke_all_for_user` and the suspension sweep also delete the
+  `push_subscriptions` rows. For streaming, a DPoP caller's connection is
+  re-checked against the token's expiry, not by replaying the proof.
+- **R8 (T14). The push worker never blocks its receiver.** The receive loop
+  does no network I/O. It hands each event to a bounded per-member queue
+  (keeping order), and a pool of senders drains the queues. A retry is
+  scheduled, not slept on while holding a permit. A 429's `Retry-After` is
+  honoured, and the VAPID JWT is cached per origin until shortly before it
+  expires.
+- **R9 (T13, T14). Resolving an event costs one entry, not a window.**
+  `notification_from_entry(state, viewer, activity)` builds one notification
+  from one inbox entry with the same checks (blocks, mutes, thread mutes,
+  limits, filters). The list's loop and the event path both call it. Public
+  stream payloads are rendered once, anonymously, then checked per viewer
+  for blocks, mutes and filters.
+- **R10 (T6). Featured-tag counts are cheap.** `statuses_count` and
+  `last_status_at` come from the instance index's tag keys filtered by
+  author: public notes only, unlisted not counted, which is Mastodon's own
+  count for an anonymous viewer.
+- **R11 (T8). Scheduled posts publish once.**
+  - Rows are claimed with `UPDATE … SET claimed_until = now() + 5 min …
+    FOR UPDATE SKIP LOCKED RETURNING`, the media cleanup's precedent. The
+    table gains `claimed_until timestamptz`.
+  - The note's id is derived from the scheduled ULID, so a retry after a
+    crash finds the note already posted and only cleans up.
+  - `publish_due` has its own time budget in the sequential minute pass
+    (20 s).
+  - Railway's deploy overlap (two processes for a moment) is covered by the
+    claim.
+- **R12 (T15). Handle changes are ordered so a failure leaves nothing.**
+  1. Verify DNS or HTTPS first, outside the member lock.
+  2. Reserve the column with a conditional `UPDATE users SET
+     atproto_handle_pending = $h WHERE no other row holds $h`, which needs a
+     new `atproto_handle_pending` column with its own unique index. A losing
+     race gets `HandleNotAvailable`.
+  3. Under the member lock, build and submit the PLC operation.
+     `record_operation` runs only after the PLC accepts, so a failed
+     submission never becomes the chain head (`identity::head`).
+  4. Move pending to `atproto_handle` and emit `#identity`.
+
+  The repair reads the local `atproto_plc_operations` head for every member
+  in one SQL query (not the PLC directory per member), fixes any mismatch,
+  and emits `#identity` when it changes something.
+- **R13 (T15). Only `updateHandle` is gated.** Every read path always honours
+  `users.atproto_handle`, so turning `BLUESKY_ACCOUNT` off keeps a member's
+  custom handle working. One helper, `handle_for(user, state)`, replaces
+  every place the handle is derived from the username: `getSession`,
+  `createSession`, `refreshSession`, `describeRepo`, `resolveHandle`,
+  `#identity` emission, the ATProto OAuth token response, and
+  `member_by_handle`'s reverse lookup. There is a test per surface.
+- **R14 (Testing).** The gate adds `0 1 1 1 1 1 0 0 0` (Tier 2 alone, the
+  first rollout state).
+- **Minor:**
+  - **Moderation holds:** the hold copies every history version's
+    `brolly:attachment` as well as the current note's. A `PUT` on a held note
+    is 404. Edits take the member lock.
+  - **History access:** `/~/edits/{id}` gets its grants from `read_grants`
+    over the note, refreshed on every edit, because pre-ADR-0017 notes have
+    no ACL of their own to copy. REST access to history is decided by
+    `can_read` on the note.
+  - **Streaming scopes:** checked per event. A `read:statuses`-only token
+    gets no `notification` frames, which need `read:notifications`.
+  - **Streaming host:** apex only, as `wrong_host` is for the API.
+  - **`public:remote`:** empty while federation is off.
+  - **`SettingsChanged`:** `FiltersChanged` becomes `SettingsChanged { member
+    }`, emitted by the filter, mute, block, list and follow-option writers.
+    The connection reloads its `ViewerState`, and only filter changes send
+    `filters_changed`.
+  - **Push endpoint checks:** the endpoint is parsed per WHATWG, and must be
+    a `url::Host::Domain` that is not the base domain or any subdomain of it.
+    The check runs again at send time, so a row stored before the rule is
+    refused then.
+  - **RFC 8291:** `rs` = 4096 and the final-record padding delimiter `0x02`
+    are set explicitly, and tested against the Appendix A vector.
+  - **Handle syntax:** the ATProto handle syntax, plus refusing the
+    disallowed TLDs `.local .arpa .internal .onion .alt .invalid .localhost
+    .test .example`. The HTTPS method can't work for a domain CNAMEd to this
+    server, because `member_of_host` only answers member subdomains; the
+    error message says to use the DNS record.
+  - **Names:** process flags are a struct (`processor::Flags { undo, update
+    }`) passed to `process_member_with`, which today takes `undo: bool`.
+  - **Wiring:** every new `AppState` field (`events`, `push_client`,
+    `handle_resolver`, `streaming::Connections`) goes in the one Task 1.1
+    sweep. The two seams are compiled only with the `test-hooks` feature.
+  - **The VAPID row:** `INSERT … ON CONFLICT DO NOTHING`, then `SELECT`.
+  - **Bookmarks:** the listing reads at most the newest 5000 bookmark
+    resources by name (ULID-ordered names: `{created ULID}-{status id}`).
+    Older ones are kept but not listed; that cap is recorded here.
+  - **Home deduplication:** not needed beyond R1. A note is in an inbox once
+    (`Create`), or once as a new mention's `Update`, never both.
