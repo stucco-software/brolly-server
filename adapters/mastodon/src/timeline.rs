@@ -70,7 +70,32 @@ pub fn home_with(
     before: Option<&str>,
     boosts: bool,
 ) -> Vec<Row> {
-    collection::timeline(store, inbox, &RENDERABLE, limit, before)
+    home_kinds(store, inbox, limit, before, boosts, false)
+}
+
+/// What an inbox renders with Mastodon Tier 2's edits (spec T3): an
+/// `Update` stored for a member an edit newly mentioned is a post too.
+pub const RENDERABLE_EDITED: [&str; 3] = ["Create", "Announce", "Update"];
+
+/// [`home_with`], taking `Update` entries too when `updates` (Tier 2, spec
+/// T3). One note never shows twice: rows are deduplicated by note id,
+/// keeping the newest. Only an inbox reader passes `updates`; an outbox's
+/// `Update` entries are the author's own edits, not posts.
+pub fn home_kinds(
+    store: &impl PodRead,
+    inbox: &str,
+    limit: usize,
+    before: Option<&str>,
+    boosts: bool,
+    updates: bool,
+) -> Vec<Row> {
+    let types: &[&str] = if updates {
+        &RENDERABLE_EDITED
+    } else {
+        &RENDERABLE
+    };
+    let mut seen = std::collections::HashSet::new();
+    collection::timeline(store, inbox, types, limit, before)
         .into_iter()
         .filter_map(|entry| {
             let activity = collection::read_record(store, &entry.activity)?;
@@ -88,6 +113,12 @@ pub fn home_with(
                 });
             }
             let note = embedded_object(&activity)?;
+            if updates
+                && let Some(id) = note["id"].as_str()
+                && !seen.insert(id.to_string())
+            {
+                return None;
+            }
             Some(Row {
                 author_actor,
                 note,

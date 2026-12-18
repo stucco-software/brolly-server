@@ -406,7 +406,37 @@ pub async fn deliver(
             // The note goes first, read from this transaction before the
             // removal takes it: its attachments name the media the composer
             // minted, which go with the post.
-            let media = media_of(&*w, activity, &base);
+            let mut media = media_of(&*w, activity, &base);
+            // Mastodon Tier 2 (spec T3): the edit history goes with the
+            // note, and the media only its earlier versions named.
+            if let Some(target) = activity["object"].as_str()
+                && target.starts_with(&format!("{base}/~/notes/"))
+                && let Some(edits) = edits_document(author, &state.base_domain, target)
+                && w.meta(&edits)?.is_some()
+            {
+                let versions = brolly_mastodon::edits::read_history(
+                    w.quads_for_pattern(
+                        None,
+                        None,
+                        None,
+                        Some(oxigraph_model::GraphNameRef::NamedNode(
+                            iri(&edits).as_ref(),
+                        )),
+                    )
+                    .filter_map(Result::ok),
+                    &edits,
+                );
+                let ground = format!("{base}/~/media/");
+                for version in versions {
+                    media.extend(version.attachments.into_iter().filter(|url| {
+                        url.strip_prefix(&ground)
+                            .is_some_and(brolly_mastodon::status_id::is_note_id)
+                    }));
+                }
+                media.sort();
+                media.dedup();
+                w.remove(&edits)?;
+            }
             processor::process_member(w, &author_inbox, &author_outbox, activity, &received)
                 .map_err(rollback)?;
             for medium in media {
@@ -477,6 +507,253 @@ pub async fn deliver(
         Err(e) => tracing::error!(error = %e, "indexing failed"),
     }
 
+    Ok(())
+}
+
+/// The edit history document of the note at `note_iri` (Mastodon Tier 2,
+/// spec T3): `{root}edits/{status-id}`, beside the notes. `None` for a note
+/// id that isn't a ULID.
+pub(crate) fn edits_document(author: &User, base_domain: &str, note_iri: &str) -> Option<String> {
+    let ulid = brolly_mastodon::status_id::ulid_of(note_iri)?;
+    let status = brolly_mastodon::status_id::encode(ulid, author.id)?;
+    Some(format!(
+        "{}edits/{status}",
+        brolly_identity::routing::storage_root(&author.username, base_domain)
+    ))
+}
+
+/// The read grants already on `resource`'s ACL: its `#read-*`
+/// authorizations (spec T3, R3: an edit keeps the audience the post was
+/// written for).
+fn existing_grants(
+    store: &impl PodRead,
+    resource: &str,
+) -> Vec<brolly_mastodon::compose::ReadGrant> {
+    let acl = format!("{resource}.acl");
+    let reads = format!("{acl}#read-");
+    let mut grants: Vec<brolly_mastodon::compose::ReadGrant> = store
+        .quads_for_pattern(
+            None,
+            None,
+            None,
+            Some(oxigraph_model::GraphNameRef::NamedNode(iri(&acl).as_ref())),
+        )
+        .filter_map(Result::ok)
+        .filter(|q| match &q.subject {
+            NamedOrBlankNode::NamedNode(s) => s.as_str().starts_with(&reads),
+            NamedOrBlankNode::BlankNode(_) => false,
+        })
+        .filter_map(|q| {
+            let Term::NamedNode(object) = &q.object else {
+                return None;
+            };
+            if q.predicate.as_str() == format!("{ACL}agentClass")
+                && object.as_str() == vocab::FOAF_AGENT
+            {
+                Some(brolly_mastodon::compose::ReadGrant::Public)
+            } else if q.predicate.as_str() == format!("{ACL}agent") {
+                Some(brolly_mastodon::compose::ReadGrant::Agent(
+                    object.as_str().to_string(),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    grants.sort();
+    grants.dedup();
+    grants
+}
+
+/// Publish an edit (Mastodon Tier 2, spec T3, R1–R4): the one entry point
+/// for an `Update`, called only by `PUT /api/v1/statuses/{id}`. `authored`
+/// keeps refusing an embedded object on anything but a `Create`, so Solid's
+/// `POST /outbox` can't send one.
+///
+/// One pod write: the history document (`history`, already holding the
+/// version being replaced), the note rewritten in place, every `Create` in
+/// the outbox that carries it, and the `Update` in the outbox. Read access
+/// is re-run (R3): the note's grants as written, plus `new_mentions`' WebIDs,
+/// on the note, the history, the `Update`, its carriers and its minted media,
+/// which must still be in the pod.
+///
+/// Then delivery to the note's recipients now; each recipient's processor
+/// replaces only a copy it already holds (R1). Before each, the note is
+/// re-read in the author's pod and delivery stops if it's gone, so a
+/// `Delete` racing the edit leaves no text behind. The caller holds the
+/// author's member lock.
+pub async fn deliver_update(
+    state: &AppState,
+    author: &User,
+    update: &Value,
+    history: &[Quad],
+    new_mentions: &[String],
+) -> Result<(), DeliverError> {
+    let actor = webid::actor(&author.username, &state.base_domain);
+    let base = format!("https://{}.{}", author.username, state.base_domain);
+    let id = update["id"].as_str().unwrap_or_default();
+    if update["type"] != "Update"
+        || update["actor"].as_str() != Some(actor.as_str())
+        || !minted_under(id, &format!("{base}/~/activities/"))
+    {
+        return Err(DeliverError::Refused(Refusal::ActivityId));
+    }
+    let note = &update["object"];
+    let Some(note_iri) = note["id"].as_str() else {
+        return Err(DeliverError::Refused(Refusal::ObjectId));
+    };
+    if !note_iri
+        .strip_prefix(&format!("{base}/~/notes/"))
+        .is_some_and(brolly_mastodon::status_id::is_note_id)
+    {
+        return Err(DeliverError::Refused(Refusal::ObjectId));
+    }
+    let Some(edits) = edits_document(author, &state.base_domain, note_iri) else {
+        return Err(DeliverError::Refused(Refusal::ObjectId));
+    };
+    let Ok(author_pod) = state.stores.pod(author.id) else {
+        return Err(DeliverError::Failed);
+    };
+    let outbox = webid::outbox(&author.username, &state.base_domain);
+    let received = now();
+    let author_webid = webid::webid(&author.username, &state.base_domain);
+    let check_media = state.media_sync;
+    let stored = author_pod.write(|w| {
+        if brolly_store::collection::read_record(&*w, note_iri).is_none() {
+            return Err(StoreError::Invalid("the note is gone".into()));
+        }
+        let mut grants = existing_grants(&*w, note_iri);
+        grants.extend(
+            new_mentions
+                .iter()
+                .filter_map(|m| webid_of(m, &state.base_domain))
+                .map(brolly_mastodon::compose::ReadGrant::Agent),
+        );
+        grants.sort();
+        grants.dedup();
+        w.put(&edits, Content::Rdf(history))?;
+        brolly_activitypub::inbox::write_record(w, note_iri, note).map_err(rollback)?;
+        let carriers: Vec<String> = brolly_activitypub::inbox::embedding(&*w, &outbox, note_iri)
+            .into_iter()
+            .filter(|carrier| {
+                brolly_store::collection::record_type(&*w, carrier).as_deref() == Some("Create")
+            })
+            .collect();
+        for carrier in &carriers {
+            brolly_activitypub::inbox::replace_embedded(w, carrier, note).map_err(rollback)?;
+        }
+        brolly_activitypub::inbox::deliver(w, &outbox, update, &received).map_err(rollback)?;
+        let media = brolly_mastodon::compose::minted_media(note, &base);
+        if check_media {
+            for url in &media {
+                let present = w.meta(url)?.is_some_and(|meta| {
+                    meta.kind == brolly_store::resources::Kind::NonRdfSource && meta.blob.is_some()
+                });
+                if !present {
+                    return Err(StoreError::Invalid(MEDIA_GONE.into()));
+                }
+            }
+        }
+        let mut granted: Vec<String> = vec![note_iri.to_string(), edits.clone(), id.to_string()];
+        granted.extend(carriers);
+        granted.extend(media);
+        for resource in granted {
+            write_acl(w, &resource, &author_webid, &grants)?;
+        }
+        Ok(())
+    });
+    match stored {
+        Ok(()) => {}
+        Err(StoreError::Invalid(why)) if why == MEDIA_GONE => return Err(DeliverError::MediaGone),
+        Err(StoreError::Invalid(why)) if why == "the note is gone" => {
+            return Err(DeliverError::Refused(Refusal::ObjectId));
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "storing an edit failed");
+            return Err(DeliverError::Failed);
+        }
+    }
+
+    let inboxes = recipients(
+        state,
+        &author_pod.read_store(),
+        &actor,
+        update,
+        state.mastodon_tier_1,
+        None,
+    );
+    let mut reached = Vec::new();
+    for inbox in inboxes {
+        let Ok(url) = url::Url::parse(&inbox) else {
+            continue;
+        };
+        if !brolly_activitypub::should_deliver(&url, &state.base_domain) {
+            continue;
+        }
+        // R1: a Delete that raced the edit leaves no text behind.
+        if brolly_store::collection::read_record(&author_pod.read_store(), note_iri).is_none() {
+            break;
+        }
+        if let Some(member) = deliver_locally(state, &inbox, update, &received).await {
+            reached.push(member);
+        }
+    }
+    let social = processor::Social {
+        replies: state.mastodon_tier_1,
+        tags: state.mastodon_tier_1,
+    };
+    if let Err(e) = processor::process_instance_with(state.stores.instance(), update, social) {
+        tracing::error!(error = %e, "re-indexing an edit failed");
+    }
+
+    // R4: the local members whose boost of the note sits in the author's
+    // inbox hear about the edit live; nothing is written for them.
+    let author_inbox = webid::inbox(&author.username, &state.base_domain);
+    let boosters: Vec<String> = brolly_store::collection::by_object(
+        &author_pod.read_store(),
+        &author_inbox,
+        &["Announce"],
+        note_iri,
+    )
+    .into_iter()
+    .filter_map(|entry| {
+        brolly_store::collection::read_record(&author_pod.read_store(), &entry.activity)
+            .and_then(|record| record["actor"].as_str().map(str::to_string))
+    })
+    .collect();
+    for booster in boosters {
+        let Some(username) = webid_of(&booster, &state.base_domain)
+            .and_then(|_| url::Url::parse(&booster).ok())
+            .and_then(|u| u.host_str().map(str::to_string))
+            .and_then(|host| extract::subdomain_user(&host, &state.base_domain))
+        else {
+            continue;
+        };
+        if let Ok(Some(member)) = db::find_by_username(&state.pool, &username).await
+            && member.is_active()
+        {
+            crate::social::emit(
+                state,
+                crate::social::Event::Delivered {
+                    recipient: member.id,
+                    activity: id.to_string(),
+                    kind: crate::social::Kind::Update,
+                    received: received.clone(),
+                },
+            );
+            reached.push(member.id);
+        }
+    }
+    reached.sort();
+    reached.dedup();
+    let public = brolly_mastodon::translate::visibility_of(note) == "public";
+    crate::social::emit(
+        state,
+        crate::social::Event::Edited {
+            note: note_iri.to_string(),
+            recipients: (!public).then_some(reached),
+        },
+    );
     Ok(())
 }
 
@@ -869,25 +1146,25 @@ fn inbox_of_actor_or_note(state: &AppState, target: &str) -> Option<String> {
 }
 
 /// Hand an activity to a local recipient, in process.
-async fn deliver_locally(state: &AppState, inbox: &str, activity: &Value, received: &str) {
-    let Ok(url) = url::Url::parse(inbox) else {
-        return;
-    };
-    let Some(host) = url.host_str() else { return };
-    let Some(username) = extract::subdomain_user(host, &state.base_domain) else {
-        // The instance's own inbox is handled by the Instance recipient below.
-        return;
-    };
+/// The member it reached, if it was one.
+async fn deliver_locally(
+    state: &AppState,
+    inbox: &str,
+    activity: &Value,
+    received: &str,
+) -> Option<uuid::Uuid> {
+    let url = url::Url::parse(inbox).ok()?;
+    let host = url.host_str()?;
+    // The instance's own inbox is handled by the Instance recipient below.
+    let username = extract::subdomain_user(host, &state.base_domain)?;
 
     let Ok(Some(user)) = db::find_by_username(&state.pool, &username).await else {
-        return;
+        return None;
     };
     if !user.is_active() {
-        return;
+        return None;
     }
-    let Ok(pod) = state.stores.pod(user.id) else {
-        return;
-    };
+    let pod = state.stores.pod(user.id).ok()?;
 
     // Mastodon Tier 1 (spec T11): nothing crosses a block, either way,
     // except a Delete, an Undo or a Reject, which only remove. A Follow from someone
@@ -906,7 +1183,7 @@ async fn deliver_locally(state: &AppState, inbox: &str, activity: &Value, receiv
         {
             follow_lifecycle::reject_at_once(state, &user, follow).await;
         }
-        return;
+        return None;
     }
 
     // A Follow arriving establishes the relationship in the recipient's pod,
@@ -919,13 +1196,16 @@ async fn deliver_locally(state: &AppState, inbox: &str, activity: &Value, receiv
     let outbox = webid::outbox(&user.username, &state.base_domain);
     match pod
         .write(|w| {
-            Ok(processor::process_member_with(
+            Ok(processor::process_member_flags(
                 w,
                 inbox,
                 &outbox,
                 activity,
                 received,
-                state.mastodon_tier_1,
+                processor::Flags {
+                    undo: state.mastodon_tier_1,
+                    update: state.mastodon_tier_2,
+                },
             ))
         })
         .map_err(ProcessError::from)
@@ -944,6 +1224,7 @@ async fn deliver_locally(state: &AppState, inbox: &str, activity: &Value, receiv
     }
     follow_lifecycle::on_answer(&pod, &user, &state.base_domain, activity);
     follow_lifecycle::on_undo(&pod, &user, &state.base_domain, activity);
+    Some(user.id)
 }
 
 fn server_error() -> Response {

@@ -1,0 +1,635 @@
+//! Mastodon Tier 2 (spec 2026-12-18): edits (T3) and polls (T4). Every test
+//! names its switches, so the feature tests run in every combination of the
+//! environment's and the off tests prove the off answers.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use serde_json::{Value, json};
+use support::*;
+
+async fn on() -> Harness {
+    harness_switched(Switches::tier_2()).await
+}
+
+async fn off() -> Harness {
+    harness_switched(Switches::off()).await
+}
+
+fn id_of(status: &Value) -> String {
+    status["id"].as_str().unwrap().to_string()
+}
+
+async fn put(h: &Harness, uri: &str, token: &str, form: &str) -> Reply {
+    call(h, "PUT", uri, Some(token), Some(form)).await
+}
+
+async fn edit(h: &Harness, m: &Member, status: &Value, form: &str) -> Reply {
+    put(
+        h,
+        &format!("/api/v1/statuses/{}", id_of(status)),
+        &m.token,
+        form,
+    )
+    .await
+}
+
+async fn edited(h: &Harness, m: &Member, status: &Value, form: &str) -> Value {
+    let reply = edit(h, m, status, form).await;
+    assert_eq!(reply.status, StatusCode::OK, "edit: {}", reply.body);
+    reply.json()
+}
+
+async fn home(h: &Harness, m: &Member) -> Vec<Value> {
+    get(h, "/api/v1/timelines/home", Some(&m.token))
+        .await
+        .json()
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// A Solid GET of `path` on `owner`'s pod as `reader`, or anonymously.
+async fn pod_read(h: &Harness, reader: Option<&Member>, owner: &str, path: &str) -> Reply {
+    let host = format!("{owner}.{BASE}");
+    let mut request = Request::builder()
+        .uri(path)
+        .header(header::HOST, &host)
+        .header(header::ACCEPT, "text/turtle");
+    if let Some(reader) = reader {
+        let (authorization, proof) =
+            solid_headers(h, &reader.webid(), "GET", &format!("https://{host}{path}"));
+        request = request
+            .header(header::AUTHORIZATION, authorization)
+            .header("dpop", proof);
+    }
+    send(h, request.body(Body::empty()).unwrap()).await
+}
+
+fn edits_path(status: &Value) -> String {
+    format!("/~/edits/{}", id_of(status))
+}
+
+// --- Task 3.1: the edit write -------------------------------------------------------
+
+#[tokio::test]
+async fn an_edit_rewrites_the_note_in_place() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=first").await;
+    let published = record(&h, &alice, &iri_of(&st)).unwrap()["published"].clone();
+    let after = edited(&h, &alice, &st, "status=second").await;
+    assert_eq!(after["id"], st["id"]);
+    assert_eq!(after["uri"], st["uri"]);
+    assert!(after["content"].as_str().unwrap().contains("second"));
+    let note = record(&h, &alice, &iri_of(&st)).unwrap();
+    assert!(note["content"].as_str().unwrap().contains("second"));
+    assert_eq!(note["source"]["content"], "second");
+    assert_eq!(note["published"], published);
+    let shown = get(
+        &h,
+        &format!("/api/v1/statuses/{}", id_of(&st)),
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert!(shown["content"].as_str().unwrap().contains("second"));
+}
+
+#[tokio::test]
+async fn the_history_holds_every_version_oldest_first() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=one").await;
+    edited(&h, &alice, &st, "status=two").await;
+    edited(&h, &alice, &st, "status=three&spoiler_text=cw").await;
+    let history = get(
+        &h,
+        &format!("/api/v1/statuses/{}/history", id_of(&st)),
+        Some(&alice.token),
+    )
+    .await;
+    assert_eq!(history.status, StatusCode::OK, "{}", history.body);
+    let versions = history.json();
+    let contents: Vec<&str> = versions
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(contents.len(), 3);
+    assert!(contents[0].contains("one"));
+    assert!(contents[1].contains("two"));
+    assert!(contents[2].contains("three"));
+    assert_eq!(versions[2]["spoiler_text"], "cw");
+    assert_eq!(versions[0]["account"]["id"], alice.account_id());
+    assert_eq!(versions[0]["emojis"], json!([]));
+}
+
+#[tokio::test]
+async fn history_is_readable_by_exactly_the_notes_audience() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &bob, &alice).await;
+    let st = post_status(&h, &alice, "status=quiet&visibility=private").await;
+    edited(&h, &alice, &st, "status=quieter").await;
+    let uri = format!("/api/v1/statuses/{}/history", id_of(&st));
+    assert_eq!(get(&h, &uri, Some(&bob.token)).await.status, StatusCode::OK);
+    assert_eq!(
+        get(&h, &uri, Some(&carol.token)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(get(&h, &uri, None).await.status, StatusCode::NOT_FOUND);
+    // The pod document has the note's audience too.
+    let path = edits_path(&st);
+    assert_eq!(
+        pod_read(&h, Some(&bob), "alice", &path).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        pod_read(&h, Some(&alice), "alice", &path).await.status,
+        StatusCode::OK
+    );
+    assert!(
+        pod_read(&h, Some(&carol), "alice", &path)
+            .await
+            .status
+            .is_client_error()
+    );
+    assert!(
+        pod_read(&h, None, "alice", &path)
+            .await
+            .status
+            .is_client_error()
+    );
+    // A public post's history is public.
+    let open = post_status(&h, &alice, "status=open").await;
+    edited(&h, &alice, &open, "status=opener").await;
+    assert_eq!(
+        pod_read(&h, None, "alice", &edits_path(&open)).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn source_is_the_authors_only() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = post_status(&h, &alice, "status=hello+%23world&spoiler_text=cw").await;
+    let uri = format!("/api/v1/statuses/{}/source", id_of(&st));
+    let source = get(&h, &uri, Some(&alice.token)).await;
+    assert_eq!(source.status, StatusCode::OK, "{}", source.body);
+    assert_eq!(
+        source.json(),
+        json!({"id": id_of(&st), "text": "hello #world", "spoiler_text": "cw"})
+    );
+    assert_eq!(
+        get(&h, &uri, Some(&bob.token)).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn an_edit_of_someone_elses_status_is_404() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = post_status(&h, &alice, "status=mine").await;
+    assert_eq!(
+        edit(&h, &bob, &st, "status=yours").await.status,
+        StatusCode::NOT_FOUND
+    );
+    // A boost is not editable.
+    let boost = post(
+        &h,
+        &format!("/api/v1/statuses/{}/reblog", id_of(&st)),
+        &bob.token,
+        "",
+    )
+    .await
+    .json();
+    assert_eq!(
+        edit(&h, &bob, &boost, "status=x").await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+#[tokio::test]
+async fn an_edit_cannot_change_visibility() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=quiet&visibility=unlisted").await;
+    let after = edited(&h, &alice, &st, "status=loud&visibility=public").await;
+    assert_eq!(after["visibility"], "unlisted");
+    let note = record(&h, &alice, &iri_of(&st)).unwrap();
+    assert_eq!(
+        note["to"],
+        json!([format!("https://alice.{BASE}/followers")])
+    );
+}
+
+#[tokio::test]
+async fn edited_at_is_set() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=one").await;
+    assert_eq!(st["edited_at"], Value::Null);
+    let after = edited(&h, &alice, &st, "status=two").await;
+    assert!(after["edited_at"].is_string(), "{after}");
+}
+
+#[tokio::test]
+async fn the_51st_version_is_422() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=v1").await;
+    for n in 2..=50 {
+        edited(&h, &alice, &st, &format!("status=v{n}")).await;
+    }
+    let reply = edit(&h, &alice, &st, "status=v51").await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.body
+    );
+}
+
+/// Upload a small PNG; its media id and pod IRI.
+async fn upload(h: &Harness, m: &Member) -> (String, String) {
+    let boundary = "----brollytest";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\
+         Content-Type: image/png\r\n\r\nPNG-BYTES\r\n--{boundary}--\r\n"
+    );
+    let reply = send(
+        h,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/media")
+            .header(header::HOST, BASE)
+            .header(header::AUTHORIZATION, format!("Bearer {}", m.token))
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "upload: {}", reply.body);
+    let json = reply.json();
+    (
+        json["id"].as_str().unwrap().to_string(),
+        json["url"].as_str().unwrap().to_string(),
+    )
+}
+
+fn exists(h: &Harness, m: &Member, iri: &str) -> bool {
+    use brolly_store::resources::PodRead;
+    let pod = h.stores.pod(m.id).unwrap();
+    pod.read_store().meta(iri).unwrap().is_some()
+}
+
+async fn sweep(h: &Harness, m: &Member, iri: &str) {
+    use brolly_store::resources::PodRead;
+    if !h.state.media_sync {
+        return;
+    }
+    let digest = {
+        let pod = h.stores.pod(m.id).unwrap();
+        pod.read_store()
+            .meta(iri)
+            .unwrap()
+            .and_then(|meta| meta.blob)
+            .map(|blob| blob.digest)
+    };
+    let Some(digest) = digest else { return };
+    let later = time::OffsetDateTime::now_utc() + time::Duration::days(30);
+    brolly_server::media::queue(&h.db.pool, m.id, &[digest], later, false)
+        .await
+        .unwrap();
+    brolly_server::media::cleanup_step(&h.state, later).await;
+}
+
+#[tokio::test]
+async fn media_dropped_by_an_edit_survives_cleanup_while_history_names_it() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let (media, url) = upload(&h, &alice).await;
+    let st = post_status(&h, &alice, &format!("status=pic&media_ids[]={media}")).await;
+    let after = edited(&h, &alice, &st, "status=no+pic").await;
+    assert_eq!(after["media_attachments"], json!([]));
+    sweep(&h, &alice, &url).await;
+    assert!(exists(&h, &alice, &url), "the history still names it");
+    let history = get(
+        &h,
+        &format!("/api/v1/statuses/{}/history", id_of(&st)),
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert_eq!(history[0]["media_attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(history[1]["media_attachments"], json!([]));
+}
+
+#[tokio::test]
+async fn deleting_the_status_deletes_its_history() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let (media, url) = upload(&h, &alice).await;
+    let st = post_status(&h, &alice, &format!("status=pic&media_ids[]={media}")).await;
+    edited(&h, &alice, &st, "status=no+pic").await;
+    let doc = format!("https://alice.{BASE}{}", edits_path(&st));
+    assert!(exists(&h, &alice, &doc));
+    let gone = delete(
+        &h,
+        &format!("/api/v1/statuses/{}", id_of(&st)),
+        &alice.token,
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::OK, "{}", gone.body);
+    assert!(!exists(&h, &alice, &doc));
+    assert!(!exists(&h, &alice, &url), "the post's media go with it");
+    // And the Update in the outbox.
+    let types: Vec<String> = {
+        let pod = h.stores.pod(alice.id).unwrap();
+        let read = pod.read_store();
+        brolly_store::collection::members(&read, &alice.outbox())
+            .iter()
+            .filter_map(|a| brolly_store::collection::record_type(&read, a))
+            .collect()
+    };
+    assert!(
+        !types.iter().any(|t| t == "Update" || t == "Create"),
+        "{types:?}"
+    );
+}
+
+#[tokio::test]
+async fn edits_off_are_404() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=one").await;
+    let reply = edit(&h, &alice, &st, "status=two").await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.json()["error"], "Record not found");
+    for path in ["history", "source"] {
+        let reply = get(
+            &h,
+            &format!("/api/v1/statuses/{}/{path}", id_of(&st)),
+            Some(&alice.token),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(st["edited_at"], Value::Null);
+}
+
+// --- Task 3.2: Update delivery and processing ---------------------------------------
+
+#[tokio::test]
+async fn a_followers_home_shows_the_edited_text() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &bob, &alice).await;
+    let st = post_status(&h, &alice, "status=before").await;
+    edited(&h, &alice, &st, "status=after").await;
+    let rows = home(&h, &bob).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["content"].as_str().unwrap().contains("after"));
+    assert!(rows[0]["edited_at"].is_string());
+}
+
+#[tokio::test]
+async fn a_newly_mentioned_member_receives_the_edit_once() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let carol = member(&h, "carol").await;
+    let st = post_status(&h, &alice, "status=hello").await;
+    edited(&h, &alice, &st, "status=hello+%40carol").await;
+    edited(&h, &alice, &st, "status=hello+again+%40carol").await;
+    let rows = home(&h, &carol).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0]["content"].as_str().unwrap().contains("again"));
+    let mentions: Vec<Value> = get(
+        &h,
+        "/api/v1/notifications?types[]=mention",
+        Some(&carol.token),
+    )
+    .await
+    .json()
+    .as_array()
+    .unwrap()
+    .clone();
+    assert_eq!(mentions.len(), 1, "{mentions:?}");
+    // She can read it, history included.
+    let uri = format!("/api/v1/statuses/{}/history", id_of(&st));
+    assert_eq!(
+        get(&h, &uri, Some(&carol.token)).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn an_update_from_a_non_owner_is_refused() {
+    use brolly_activitypub::processor::{self, Flags, ProcessError};
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &bob, &alice).await;
+    let st = post_status(&h, &alice, "status=real").await;
+    let note = iri_of(&st);
+    let forged = json!({
+        "type": "Update",
+        "id": format!("https://mallory.{BASE}/~/activities/x"),
+        "actor": format!("https://mallory.{BASE}/actor"),
+        "object": {"id": note, "type": "Note", "content": "forged"},
+    });
+    let pod = h.stores.pod(bob.id).unwrap();
+    let outcome = pod
+        .write(|w| {
+            Ok(processor::process_member_flags(
+                w,
+                &bob.inbox(),
+                &bob.outbox(),
+                &forged,
+                "2026-12-18T00:00:00Z",
+                Flags {
+                    undo: true,
+                    update: true,
+                },
+            ))
+        })
+        .unwrap();
+    assert!(matches!(outcome, Err(ProcessError::ForeignObject)));
+    let rows = home(&h, &bob).await;
+    assert!(rows[0]["content"].as_str().unwrap().contains("real"));
+}
+
+#[tokio::test]
+async fn the_edited_note_shows_once_in_home() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &bob, &alice).await;
+    let st = post_status(&h, &alice, "status=hi+%40bob").await;
+    edited(&h, &alice, &st, "status=hey+%40bob").await;
+    let ids: Vec<String> = home(&h, &bob).await.iter().map(id_of).collect();
+    assert_eq!(ids, vec![id_of(&st)]);
+}
+
+#[tokio::test]
+async fn account_statuses_ignore_update_entries() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=one").await;
+    edited(&h, &alice, &st, "status=two").await;
+    let ids = get(
+        &h,
+        &format!("/api/v1/accounts/{}/statuses", alice.account_id()),
+        Some(&alice.token),
+    )
+    .await
+    .ids();
+    assert_eq!(ids, vec![id_of(&st)]);
+}
+
+#[tokio::test]
+async fn a_public_edit_updates_the_tag_timeline() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = post_status(&h, &alice, "status=about+%23rust").await;
+    edited(&h, &alice, &st, "status=about+%23go").await;
+    assert!(
+        get(&h, "/api/v1/timelines/tag/rust", None)
+            .await
+            .ids()
+            .is_empty()
+    );
+    assert_eq!(
+        get(&h, "/api/v1/timelines/tag/go", None).await.ids(),
+        vec![id_of(&st)]
+    );
+}
+
+#[tokio::test]
+async fn with_tier_2_off_an_update_is_not_processed() {
+    use brolly_activitypub::processor::{self, Flags};
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &bob, &alice).await;
+    let st = post_status(&h, &alice, "status=kept").await;
+    let update = json!({
+        "type": "Update",
+        "id": format!("https://alice.{BASE}/~/activities/01JZZZZZZZZZZZZZZZZZZZZZZZ"),
+        "actor": alice.actor(),
+        "object": {"id": iri_of(&st), "type": "Note", "content": "changed",
+                   "attributedTo": alice.actor()},
+    });
+    let pod = h.stores.pod(bob.id).unwrap();
+    pod.write(|w| {
+        Ok(processor::process_member_flags(
+            w,
+            &bob.inbox(),
+            &bob.outbox(),
+            &update,
+            "2026-12-18T00:00:00Z",
+            Flags {
+                undo: true,
+                update: false,
+            },
+        ))
+    })
+    .unwrap()
+    .unwrap();
+    let h_off = h.reswitched(Switches::off());
+    let rows = home(&h_off, &bob).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["content"].as_str().unwrap().contains("kept"));
+}
+
+#[tokio::test]
+async fn a_follower_since_compose_does_not_receive_the_edit() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = post_status(&h, &alice, "status=before").await;
+    follow(&h, &bob, &alice).await;
+    edited(&h, &alice, &st, "status=after").await;
+    assert!(home(&h, &bob).await.is_empty());
+    assert!(!inbox_types(&h, &bob).iter().any(|t| t == "Update"));
+}
+
+#[tokio::test]
+async fn an_update_after_a_delete_stores_nothing() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &bob, &alice).await;
+    let st = post_status(&h, &alice, "status=soon+gone").await;
+    let gone = delete(
+        &h,
+        &format!("/api/v1/statuses/{}", id_of(&st)),
+        &alice.token,
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::OK);
+    assert_eq!(
+        edit(&h, &alice, &st, "status=too+late").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(home(&h, &bob).await.is_empty());
+    assert!(record(&h, &bob, &iri_of(&st)).is_none());
+}
+
+/// R2: Solid's `POST /outbox` can't carry an edit. Its `Update` names the
+/// note by id (the outbox strips any embedded object), and nothing holding
+/// the note changes.
+#[tokio::test]
+async fn a_c2s_update_is_refused() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &bob, &alice).await;
+    let st = post_status(&h, &alice, "status=one").await;
+    let cookie = session(&h, &alice).await;
+    let body = json!({
+        "type": "Update",
+        "actor": alice.actor(),
+        "object": {"id": iri_of(&st), "type": "Note", "content": "sneaky"},
+    });
+    let reply = send(
+        &h,
+        Request::builder()
+            .method("POST")
+            .uri("/outbox")
+            .header(header::HOST, format!("alice.{BASE}"))
+            .header(
+                header::COOKIE,
+                format!("{}={cookie}", brolly_identity::extract::SESSION_COOKIE),
+            )
+            .header(header::CONTENT_TYPE, "application/activity+json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_ne!(
+        reply.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        reply.body
+    );
+    let note = record(&h, &alice, &iri_of(&st)).unwrap();
+    assert!(note["content"].as_str().unwrap().contains("one"));
+    let rows = home(&h, &bob).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["content"].as_str().unwrap().contains("one"));
+}

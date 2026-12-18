@@ -194,7 +194,8 @@ fn media_attachment(attachment: &Value) -> Value {
     })
 }
 
-fn media_attachments(note: &Value) -> Value {
+/// A note's `attachment` as Mastodon media attachments.
+pub fn media_attachments(note: &Value) -> Value {
     match note.get("attachment") {
         Some(Value::Array(items)) => Value::Array(items.iter().map(media_attachment).collect()),
         Some(single @ Value::Object(_)) => json!([media_attachment(single)]),

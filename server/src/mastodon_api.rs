@@ -960,8 +960,9 @@ pub async fn home_timeline(
     let rows = {
         let read = pod.read_store();
         let boosts = state.mastodon_tier_1;
+        let updates = state.mastodon_tier_2;
         let window = |before: Option<&str>| {
-            timeline::home_with(&read, &inbox, MAX_LIMIT * 4, before, boosts)
+            timeline::home_kinds(&read, &inbox, MAX_LIMIT * 4, before, boosts, updates)
         };
         let upper = match query.max_id.as_deref() {
             Some(max_id) => match cursor_for(&window(None), max_id) {
@@ -996,7 +997,7 @@ pub async fn home_timeline(
                 }
                 newer
             }
-            None => timeline::home_with(&read, &inbox, limit, upper.as_deref(), boosts),
+            None => timeline::home_kinds(&read, &inbox, limit, upper.as_deref(), boosts, updates),
         };
         // Tier 2 (spec T6): public notes carrying a followed tag, from the
         // index, not already in the viewer's pod (delivered or their own),
@@ -1797,12 +1798,12 @@ pub async fn get_media(
 
 #[derive(Deserialize, Default)]
 pub struct StatusForm {
-    status: Option<String>,
-    spoiler_text: Option<String>,
-    sensitive: Option<bool>,
-    language: Option<String>,
-    visibility: Option<String>,
-    in_reply_to_id: Option<String>,
+    pub(crate) status: Option<String>,
+    pub(crate) spoiler_text: Option<String>,
+    pub(crate) sensitive: Option<bool>,
+    pub(crate) language: Option<String>,
+    pub(crate) visibility: Option<String>,
+    pub(crate) in_reply_to_id: Option<String>,
 }
 
 /// `POST /api/v1/statuses`
@@ -1843,35 +1844,10 @@ pub async fn create_status(
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
     };
 
-    // Resolve each media id, and refuse any that is not this member's. An
-    // attachment silently dropped here is the exact defect being closed.
-    let mut attachments = Vec::new();
-    for media_id in &media_ids {
-        let Some((local_id, owner)) = status_id::decode(media_id) else {
-            return error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Validation failed: Media attachment not found",
-            );
-        };
-        if owner != user.id {
-            return error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Validation failed: Media attachment not found",
-            );
-        }
-        let iri = media_iri(&user.username, &state.base_domain, &local_id);
-        let Ok(Some(upload)) = media(&pod, &iri) else {
-            return error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Validation failed: Media attachment not found",
-            );
-        };
-        attachments.push(compose::Attachment {
-            media_type: upload.media_type,
-            description: upload.description,
-            url: iri,
-        });
-    }
+    let attachments = match resolve_attachments(&state, &user, &pod, &media_ids) {
+        Ok(attachments) => attachments,
+        Err(refused) => return refused,
+    };
 
     let in_reply_to = form.in_reply_to_id.as_deref().and_then(|id| {
         let (note, owner) = status_id::decode(id)?;
@@ -1971,6 +1947,54 @@ pub async fn create_status(
         Some(status) => (StatusCode::OK, Json(status)).into_response(),
         None => error(StatusCode::INTERNAL_SERVER_ERROR, "Could not render status"),
     }
+}
+
+/// Resolve each media id, and refuse any that is not this member's. An
+/// attachment silently dropped here is the exact defect being closed.
+#[allow(clippy::result_large_err)]
+pub(crate) fn resolve_attachments(
+    state: &AppState,
+    user: &User,
+    pod: &Pod,
+    media_ids: &[String],
+) -> Result<Vec<compose::Attachment>, Response> {
+    let not_found = || {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Validation failed: Media attachment not found",
+        )
+    };
+    let mut attachments = Vec::new();
+    for media_id in media_ids {
+        let Some((local_id, owner)) = status_id::decode(media_id) else {
+            return Err(not_found());
+        };
+        if owner != user.id {
+            return Err(not_found());
+        }
+        let iri = media_iri(&user.username, &state.base_domain, &local_id);
+        let Ok(Some(upload)) = media(pod, &iri) else {
+            return Err(not_found());
+        };
+        attachments.push(compose::Attachment {
+            media_type: upload.media_type,
+            description: upload.description,
+            url: iri,
+        });
+    }
+    Ok(attachments)
+}
+
+/// An attachment as AS2 for a medium at `iri`, from its pod metadata (an
+/// edit history version names media by pointer, spec T3).
+pub(crate) fn attachment_at(pod: &Pod, iri: &str) -> Option<Value> {
+    let upload = media(pod, iri).ok().flatten()?;
+    Some(json!({
+        "type": "Document",
+        "mediaType": upload.media_type,
+        "url": iri,
+        "name": upload.description,
+    }))
 }
 
 /// Why [`delete_note`] deleted nothing.
@@ -3050,16 +3074,19 @@ pub(crate) async fn notifications_for(
                 };
             let inbox = webid::inbox(&user.username, &state.base_domain);
             let own_notes = format!("https://{}.{}/~/notes/", user.username, state.base_domain);
-            let entries = brolly_store::collection::timeline(
-                &read,
-                &inbox,
-                &["Create", "Like", "Announce"],
-                NOTIFICATION_WINDOW,
-                None,
-            );
+            // Tier 2 (spec T3): an `Update` stored for a member the edit
+            // newly mentioned is their mention.
+            let kinds: &[&str] = if state.mastodon_tier_2 {
+                &["Create", "Like", "Announce", "Update"]
+            } else {
+                &["Create", "Like", "Announce"]
+            };
+            let entries =
+                brolly_store::collection::timeline(&read, &inbox, kinds, NOTIFICATION_WINDOW, None);
             for entry in entries {
+                let edited = entry.activity_type == "Update";
                 let mut kind = match entry.activity_type.as_str() {
-                    "Create" => "mention",
+                    "Create" | "Update" => "mention",
                     "Like" => "favourite",
                     "Announce" => "reblog",
                     _ => continue,
@@ -3092,7 +3119,8 @@ pub(crate) async fn notifications_for(
                     if !names_me || !wanted("mention") {
                         // Tier 2 (spec T2): a post by someone followed with
                         // notifications on, not a reply, is a `status`.
-                        if notify.contains(actor)
+                        if !edited
+                            && notify.contains(actor)
                             && note.get("inReplyTo").is_none_or(Value::is_null)
                         {
                             kind = "status";
@@ -3422,7 +3450,20 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
             "/api/v1/timelines/tag/{hashtag}",
             only(get(crate::mastodon_social::tag_timeline), &[Method::GET]),
         )
-        .route("/api/v1/statuses/{id}", get(status).delete(delete_status))
+        .route(
+            "/api/v1/statuses/{id}",
+            get(status)
+                .delete(delete_status)
+                .put(crate::mastodon_edits::edit_status),
+        )
+        .route(
+            "/api/v1/statuses/{id}/history",
+            only(get(crate::mastodon_edits::status_history), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/statuses/{id}/source",
+            only(get(crate::mastodon_edits::status_source), &[Method::GET]),
+        )
         .route("/api/v1/statuses", post(create_status))
         .route("/api/v1/media", upload.clone())
         .route("/api/v2/media", upload)

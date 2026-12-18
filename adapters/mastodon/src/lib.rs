@@ -8,6 +8,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod compose;
+pub mod edits;
 pub mod instance;
 pub mod mention;
 pub mod oauth;

@@ -217,6 +217,45 @@ pub fn timeline(
 /// The faithful layer stores a JSON string as a simple literal, so one
 /// pattern finds every activity naming `object`; membership, type and
 /// receipt time are then read per hit, never per collection member.
+/// The members of `collection` that carry `note` as their *embedded*
+/// object (Mastodon Tier 2, spec T3), whatever their type: the graphs in
+/// which a nested object's faithful `id` is `note`, other than the note's
+/// own graph, that are listed in the collection. One pattern, then
+/// membership per hit.
+pub fn embedding(store: &impl PodRead, collection: &str, note: &str) -> Vec<String> {
+    let predicate = iri(&brolly_domain::nsid::predicate(AS2, "id"));
+    let literal = oxigraph::model::Literal::new_simple_literal(note);
+    let collection_node = iri(collection);
+    let mut seen = std::collections::HashSet::new();
+    store
+        .quads_for_pattern(
+            None,
+            Some(predicate.as_ref()),
+            Some(oxigraph::model::TermRef::Literal(literal.as_ref())),
+            None,
+        )
+        .filter_map(Result::ok)
+        .filter_map(|q| match q.graph_name {
+            oxigraph::model::GraphName::NamedNode(g) if g.as_str() != note => {
+                Some(g.as_str().to_string())
+            }
+            _ => None,
+        })
+        .filter(|activity| seen.insert(activity.clone()))
+        .filter(|activity| {
+            store
+                .quads_for_pattern(
+                    Some((&NamedOrBlankNode::NamedNode(collection_node.clone())).into()),
+                    Some(iri(LDP_CONTAINS).as_ref()),
+                    Some(oxigraph::model::TermRef::NamedNode(iri(activity).as_ref())),
+                    Some(GraphNameRef::NamedNode(collection_node.as_ref())),
+                )
+                .next()
+                .is_some()
+        })
+        .collect()
+}
+
 pub fn by_object(
     store: &impl PodRead,
     collection: &str,

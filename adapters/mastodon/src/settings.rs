@@ -201,9 +201,9 @@ fn iri(s: &str) -> NamedNode {
 }
 
 /// Each entry node's predicates and values, grouped by its fragment.
-type Nodes = BTreeMap<String, Vec<(String, Term)>>;
+pub(crate) type Nodes = BTreeMap<String, Vec<(String, Term)>>;
 
-fn nodes(quads: impl Iterator<Item = Quad>, doc: &str) -> Nodes {
+pub(crate) fn nodes(quads: impl Iterator<Item = Quad>, doc: &str) -> Nodes {
     let prefix = format!("{doc}#");
     let mut nodes = Nodes::new();
     for quad in quads {
@@ -229,14 +229,14 @@ fn value(term: &Term) -> Option<String> {
     }
 }
 
-fn one(entry: &[(String, Term)], predicate: &str) -> Option<String> {
+pub(crate) fn one(entry: &[(String, Term)], predicate: &str) -> Option<String> {
     entry
         .iter()
         .find(|(p, _)| p == predicate)
         .and_then(|(_, o)| value(o))
 }
 
-fn all(entry: &[(String, Term)], predicate: &str) -> Vec<String> {
+pub(crate) fn all(entry: &[(String, Term)], predicate: &str) -> Vec<String> {
     entry
         .iter()
         .filter(|(p, _)| p == predicate)
@@ -250,7 +250,7 @@ fn has_type(entry: &[(String, Term)], class: &str) -> bool {
         .any(|(p, o)| p == vocab::RDF_TYPE && value(o).as_deref() == Some(class))
 }
 
-fn flag(entry: &[(String, Term)], predicate: &str) -> Option<bool> {
+pub(crate) fn flag(entry: &[(String, Term)], predicate: &str) -> Option<bool> {
     one(entry, predicate).and_then(|v| match v.as_str() {
         "true" | "1" => Some(true),
         "false" | "0" => Some(false),
@@ -311,17 +311,17 @@ pub fn read_moderation(quads: impl Iterator<Item = Quad>, doc: &str, now: &str) 
     moderation
 }
 
-struct Encoder<'a> {
-    doc: &'a str,
-    quads: Vec<Quad>,
+pub(crate) struct Encoder<'a> {
+    pub(crate) doc: &'a str,
+    pub(crate) quads: Vec<Quad>,
 }
 
 impl Encoder<'_> {
-    fn node(&self, fragment: &str) -> NamedOrBlankNode {
+    pub(crate) fn node(&self, fragment: &str) -> NamedOrBlankNode {
         NamedOrBlankNode::NamedNode(iri(&format!("{}#{fragment}", self.doc)))
     }
 
-    fn push(&mut self, fragment: &str, predicate: &str, object: Term) {
+    pub(crate) fn push(&mut self, fragment: &str, predicate: &str, object: Term) {
         let quad = Quad::new(
             self.node(fragment),
             iri(predicate),
@@ -331,7 +331,7 @@ impl Encoder<'_> {
         self.quads.push(quad);
     }
 
-    fn text(&mut self, fragment: &str, predicate: &str, value: &str) {
+    pub(crate) fn text(&mut self, fragment: &str, predicate: &str, value: &str) {
         self.push(
             fragment,
             predicate,
@@ -339,7 +339,7 @@ impl Encoder<'_> {
         );
     }
 
-    fn typed(&mut self, fragment: &str, predicate: &str, value: &str, datatype: &str) {
+    pub(crate) fn typed(&mut self, fragment: &str, predicate: &str, value: &str, datatype: &str) {
         self.push(
             fragment,
             predicate,
@@ -347,20 +347,20 @@ impl Encoder<'_> {
         );
     }
 
-    fn link(&mut self, fragment: &str, predicate: &str, target: &str) {
+    pub(crate) fn link(&mut self, fragment: &str, predicate: &str, target: &str) {
         match NamedNode::new(target) {
             Ok(node) => self.push(fragment, predicate, Term::NamedNode(node)),
             Err(_) => self.text(fragment, predicate, target),
         }
     }
 
-    fn unknown(&mut self, entries: &[Unknown]) {
+    pub(crate) fn unknown(&mut self, entries: &[Unknown]) {
         for (fragment, predicate, object) in entries {
             self.push(fragment, predicate, object.clone());
         }
     }
 
-    fn boolean(&mut self, fragment: &str, predicate: &str, value: bool) {
+    pub(crate) fn boolean(&mut self, fragment: &str, predicate: &str, value: bool) {
         self.typed(
             fragment,
             predicate,

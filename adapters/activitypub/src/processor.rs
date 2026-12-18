@@ -103,7 +103,81 @@ pub fn process_member_with(
     received_at: &str,
     undo: bool,
 ) -> Result<(), ProcessError> {
+    process_member_flags(
+        w,
+        inbox,
+        outbox,
+        activity,
+        received_at,
+        Flags {
+            undo,
+            update: false,
+        },
+    )
+}
+
+/// What the member processor does beyond storing (Mastodon Tiers 1 and 2),
+/// each off by default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Flags {
+    /// Tier 1 (spec T4): an `Undo` of a carried `Like` or `Announce`
+    /// removes it.
+    pub undo: bool,
+    /// Tier 2 (spec T3): an `Update` replaces the note this inbox holds.
+    pub update: bool,
+}
+
+/// The fields an edit changes (spec 2026-12-18, R2). Everything else on a
+/// stored copy, its `to` and `cc` first, is kept.
+pub const CONTENT_FIELDS: [&str; 13] = [
+    "content",
+    "contentMap",
+    "summary",
+    "sensitive",
+    "attachment",
+    "tag",
+    "updated",
+    "source",
+    "oneOf",
+    "anyOf",
+    "endTime",
+    "closed",
+    "votersCount",
+];
+
+/// `stored` with `edited`'s content fields (R2): a field the edit dropped
+/// is dropped.
+pub fn with_content_of(stored: &Value, edited: &Value) -> Value {
+    let mut merged = stored.clone();
+    if let Some(map) = merged.as_object_mut() {
+        for field in CONTENT_FIELDS {
+            match edited.get(field) {
+                Some(value) => {
+                    map.insert(field.to_string(), value.clone());
+                }
+                None => {
+                    map.remove(field);
+                }
+            }
+        }
+    }
+    merged
+}
+
+/// [`process_member`], with the [`Flags`] set.
+pub fn process_member_flags(
+    w: &mut PodWrite<'_>,
+    inbox: &str,
+    outbox: &str,
+    activity: &Value,
+    received_at: &str,
+    flags: Flags,
+) -> Result<(), ProcessError> {
+    let undo = flags.undo;
     let actor = owning_actor(activity)?;
+    if flags.update && activity["type"] == "Update" {
+        return process_update(w, inbox, actor, activity, received_at);
+    }
     if undo && activity["type"] == "Undo" {
         let Some(target) = activity["object"].as_str() else {
             return Ok(());
@@ -157,6 +231,62 @@ pub fn process_member_with(
     }
 
     inbox::deliver(w, inbox, activity, received_at)?;
+    Ok(())
+}
+
+/// An `Update` of a note (spec T3, R1, R2). Where this inbox holds the
+/// note, carried in by a `Create` (or an earlier `Update`) of the same
+/// actor, the carried copy's content fields are replaced and its `to`/`cc`
+/// kept. Where it doesn't, the `Update` is stored only for a recipient the
+/// edit names individually (a new mention); for anyone else it is dropped:
+/// a follower who followed after the post was written never had it.
+fn process_update(
+    w: &mut PodWrite<'_>,
+    inbox: &str,
+    actor: &str,
+    activity: &Value,
+    received_at: &str,
+) -> Result<(), ProcessError> {
+    let Some(note) = activity.get("object").filter(|o| o.is_object()) else {
+        return Ok(());
+    };
+    let Some(note_id) = note["id"].as_str() else {
+        return Ok(());
+    };
+    // `owning_actor` checked the note is on the actor's origin; a note it
+    // attributes to someone else is refused too.
+    if note["attributedTo"]
+        .as_str()
+        .is_some_and(|author| author != actor)
+    {
+        return Err(ProcessError::ForeignObject);
+    }
+    let carriers: Vec<(String, Value)> = inbox::embedding(&*w, inbox, note_id)
+        .into_iter()
+        .filter(|carrier| same_origin(carrier, actor))
+        .filter_map(|carrier| {
+            let stored = inbox::read_activity(&*w, &carrier)?;
+            (matches!(stored["type"].as_str(), Some("Create" | "Update"))
+                && stored["actor"].as_str() == Some(actor))
+            .then_some((carrier, stored))
+        })
+        .collect();
+    if !carriers.is_empty() {
+        for (carrier, stored) in carriers {
+            let merged = with_content_of(&stored["object"], note);
+            inbox::replace_embedded(w, &carrier, &merged)?;
+        }
+        return Ok(());
+    }
+    let me = format!("{}/actor", inbox.trim_end_matches("/inbox"));
+    let named = ["to", "cc"].iter().any(|field| match note.get(*field) {
+        Some(Value::String(s)) => *s == me,
+        Some(Value::Array(items)) => items.iter().any(|v| v.as_str() == Some(me.as_str())),
+        _ => false,
+    });
+    if named {
+        inbox::deliver(w, inbox, activity, received_at)?;
+    }
     Ok(())
 }
 
@@ -296,6 +426,20 @@ fn process_for_instance(
             }
             Ok(())
         }
+        // An edit (Mastodon Tier 2, spec T3) changes a listed note's tags;
+        // the pointer is otherwise the Create's. `tags` is only on with
+        // Tier 1, and an Update only reaches here with Tier 2.
+        Some("Update") => match object_id(activity) {
+            Some(note) if same_origin(note, actor) && tags => {
+                index::retag_note(
+                    instance,
+                    &NamedNode::new_unchecked(note),
+                    &hashtags(activity),
+                )?;
+                Ok(())
+            }
+            _ => Ok(()),
+        },
         Some("Delete") => {
             // A delete for something we never saw is normal, not an error: the
             // sender fans out to every follower's instance regardless of what

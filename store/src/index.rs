@@ -222,6 +222,41 @@ pub fn is_indexed(store: &InstanceStore, note: &NamedNode) -> Result<bool, Store
 }
 
 /// Drop a row — used when a dereference 404s, i.e. the pod no longer has it.
+/// Replace an indexed note's tag keys (Mastodon Tier 2, spec T3: an edit).
+/// A note that isn't indexed stays unindexed: an edit can't list a post.
+pub fn retag_note(
+    store: &InstanceStore,
+    note: &NamedNode,
+    tags: &[String],
+) -> Result<(), StoreError> {
+    if !is_indexed(store, note)? {
+        return Ok(());
+    }
+    let subject = NamedOrBlankNode::NamedNode(note.clone());
+    let stale: Vec<Quad> = store
+        .store
+        .quads_for_pattern(
+            Some((&subject).into()),
+            Some(iri(P_TAG).as_ref()),
+            None,
+            Some(GraphNameRef::NamedNode(iri(PUBLIC_TIMELINE).as_ref())),
+        )
+        .filter_map(Result::ok)
+        .collect();
+    for quad in &stale {
+        store.store.remove(quad)?;
+    }
+    for tag in tags {
+        store.store.insert(&Quad::new(
+            subject.clone(),
+            iri(P_TAG),
+            Term::Literal(Literal::new_simple_literal(tag)),
+            graph(),
+        ))?;
+    }
+    Ok(())
+}
+
 pub fn forget_note(store: &InstanceStore, note: &NamedNode) -> Result<(), StoreError> {
     let subject = NamedOrBlankNode::NamedNode(note.clone());
     let stale: Vec<Quad> = store

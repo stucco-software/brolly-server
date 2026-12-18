@@ -23,8 +23,8 @@ use serde_json::Value;
 /// point of view, and a caller should not have to know which crate holds which
 /// half.
 pub use brolly_store::collection::{
-    Entry, LDP_CONTAINS, RECEIVED_AT, members, read_record as read_activity, received_at,
-    record_type, timeline,
+    Entry, LDP_CONTAINS, RECEIVED_AT, embedding, members, read_record as read_activity,
+    received_at, record_type, timeline,
 };
 
 /// The lexicon marker naming AS2's term space in the faithful layer.
@@ -144,7 +144,7 @@ pub fn deliver(
 /// someone else's post: protocol state, with no metadata. So an author's post
 /// is always a pod resource, and a recipient's copy, under another origin,
 /// never is.
-fn write_record(w: &mut PodWrite<'_>, id: &str, record: &Value) -> Result<(), InboxError> {
+pub fn write_record(w: &mut PodWrite<'_>, id: &str, record: &Value) -> Result<(), InboxError> {
     let node = iri(id);
     let quads = faithful::encode(record, &node, &node, AS2).map_err(InboxError::Encode)?;
     // Replace rather than merge: a redelivered activity that lost a field
@@ -154,6 +154,27 @@ fn write_record(w: &mut PodWrite<'_>, id: &str, record: &Value) -> Result<(), In
     } else {
         w.replace_graph(id, &quads)?;
     }
+    Ok(())
+}
+
+/// Replace the embedded object `activity` carries with `object`, and the
+/// object's own graph with it, inside the caller's write (Mastodon Tier 2,
+/// spec T3: an edit). The collection entry and its receipt time stay, so an
+/// edited post keeps its place in a timeline.
+pub fn replace_embedded(
+    w: &mut PodWrite<'_>,
+    activity: &str,
+    object: &Value,
+) -> Result<(), InboxError> {
+    let Some(mut record) = read_activity(&*w, activity) else {
+        return Ok(());
+    };
+    let Some(object_id) = object["id"].as_str() else {
+        return Ok(());
+    };
+    record["object"] = object.clone();
+    write_record(w, activity, &record)?;
+    write_record(w, object_id, object)?;
     Ok(())
 }
 
