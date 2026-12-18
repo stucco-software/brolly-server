@@ -122,7 +122,6 @@ fn tabs(current: &str) -> Vec<Tab> {
         ("/admin/invites", "Invites"),
         ("/admin/agents", "Agents"),
         ("/admin/integrations", "Integrations"),
-        ("/admin/checks/write-path", "Write path"),
     ]
     .into_iter()
     .map(|(href, label)| Tab {
