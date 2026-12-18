@@ -31,7 +31,7 @@ use brolly_identity::Via;
 
 /// Mastodon streaming (spec 2026-12-18, T13). Only main.rs reads it, into
 /// AppState::mastodon_streaming, and only together with MASTODON_TIER_1.
-pub const MASTODON_STREAMING: bool = false;
+pub const MASTODON_STREAMING: bool = true;
 
 /// Connections one member may hold (spec T13).
 pub const MAX_PER_MEMBER: usize = 16;
