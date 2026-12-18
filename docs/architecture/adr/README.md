@@ -59,6 +59,7 @@ Keep them to a screen or two.
 | [0026](0026-protocol-uploads-are-cleaned.md) | Protocol uploads are cleaned, member files never | Accepted |
 | [0027](0027-mastodon-social-state-in-the-pod.md) | Mastodon social state lives in the pod | Accepted |
 | [0028](0028-a-removal-moves-into-the-members-hold.md) | A removal moves into the member's hold | Accepted |
+| [0030](0030-mastodon-live-events-and-device-state.md) | Live events, push and scheduled posts: pointers in process, device state in Postgres | Accepted |
 
 ## When to write one
 

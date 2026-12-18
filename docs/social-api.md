@@ -166,6 +166,16 @@ const home = await api("/api/v1/timelines/home");
 await api(`/api/v1/statuses/${status.id}`, { method: "DELETE" });
 ```
 
+### With the Tier 2, streaming and push switches on
+
+These answer only once the instance turns on `MASTODON_TIER_2`, `MASTODON_STREAMING` or `MASTODON_PUSH` (each alongside Tier 1); until then they answer 404 as before.
+
+- **Tier 2:** bookmarks; editing a post (`PUT /api/v1/statuses/{id}`) with its history and source; polls, voting and results; lists and list timelines; filters (v2 and v1) that warn or hide in every context; followed hashtags in the home timeline; featured hashtags and endorsed accounts on a profile; private notes on accounts; muting a thread; following with boosts off or notifications on; and scheduled posts (`scheduled_at`), which wait in your pod under `/~/scheduled/` until the minute pass publishes them.
+- **Streaming:** `wss://{instance}/api/v1/streaming` with the token in the `Authorization` header, the `Sec-WebSocket-Protocol` header or `access_token`. Every stream stock clients open (`user`, `user:notification`, `public`, `public:local`, `hashtag`, `list`, `direct`) is rendered for you as the REST API would render it. `public:remote` is empty.
+- **Push:** `POST /api/v1/push/subscription` with a Mastodon app token holding `push`; the instance's key is `vapid_key` on the app and `configuration.vapid.public_key` on the instance. Endpoints must be `https` host names off this instance.
+
+With `BLUESKY_ACCOUNT` on, bsky.app can switch your handle to a domain you control (by a `_atproto` TXT record or `/.well-known/atproto-did`) and back; your username, pod, WebID and Mastodon address never change.
+
 ## 4. Your app's own data
 
 For anything the Mastodon API doesn't cover, use the pod directly with the same `session.authFetch`: read and write Turtle or JSON-LD under the member's storage root, and set ACLs. Social actions and your app's data share one login, one owner and one export.
