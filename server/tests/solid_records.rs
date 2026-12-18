@@ -1312,3 +1312,107 @@ async fn a_seeded_walk_of_mixed_writes_keeps_repo_pod_and_model_equal() {
     head_is_mirror(&h, &alice).await;
     assert!(!dirty(&h, &alice).await);
 }
+
+// --- Task 4.2: the readiness page ----------------------------------------------------
+
+async fn page(h: &Harness, cookie: Option<&str>) -> Reply {
+    let mut request = Request::builder()
+        .uri("/admin/checks/write-path")
+        .header(header::HOST, BASE);
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    send(h, request.body(Body::empty()).unwrap()).await
+}
+
+async fn an_admin(h: &Harness) -> M {
+    let keeper = member(h, "keeper").await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(keeper.id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    keeper
+}
+
+#[tokio::test]
+async fn the_readiness_page_is_an_admins_and_says_ready_when_nothing_drifted() {
+    let h = harness(brolly_test_support::one_write_path(), |_| {}).await;
+    let keeper = an_admin(&h).await;
+    let alice = member(&h, "alice").await;
+    put_record(&h, &alice, POST, &tid(1), post("fine")).await;
+
+    let r = page(&h, Some(&alice.cookie)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "a member sees nothing");
+    let r = page(&h, None).await;
+    assert!(r.status.is_redirection());
+    assert!(
+        r.headers
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("/login")
+    );
+
+    let r = page(&h, Some(&keeper.cookie)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.headers.get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+        "no-store"
+    );
+    assert!(r.body.contains("Ready"), "{}", r.body);
+    assert!(!r.body.contains("Not ready"), "{}", r.body);
+}
+
+#[tokio::test]
+async fn drift_shows_and_the_rebuild_mends_it_through_the_pass() {
+    let h = harness(brolly_test_support::one_write_path(), |_| {}).await;
+    let keeper = an_admin(&h).await;
+    let alice = member(&h, "alice").await;
+    put_record(&h, &alice, POST, &tid(1), post("lost and found")).await;
+    // A lost pod copy.
+    let pod = h.stores.pod(alice.id).unwrap();
+    assert!(
+        brolly_atproto::ingest::in_one_write(&pod, |w| {
+            brolly_atproto::ingest::remove_resource(w, &alice.root(), &alice.iri(POST, &tid(1)))
+        })
+        .unwrap()
+    );
+    let r = page(&h, Some(&keeper.cookie)).await;
+    assert!(r.body.contains("Not ready"), "{}", r.body);
+    assert!(r.body.contains("1 record(s) the pod does not hold"), "{}", r.body);
+
+    // A member may not ask for a rebuild.
+    let rebuild = |cookie: String| {
+        Request::builder()
+            .method("POST")
+            .uri("/admin/checks/write-path/rebuild/alice")
+            .header(header::HOST, BASE)
+            .header(header::ORIGIN, format!("https://{BASE}"))
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let r = send(&h, rebuild(alice.cookie.clone())).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(!dirty(&h, &alice).await);
+    // Nor a cross-origin post.
+    let mut foreign = rebuild(keeper.cookie.clone());
+    foreign
+        .headers_mut()
+        .insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+    assert_eq!(send(&h, foreign).await.status, StatusCode::FORBIDDEN);
+
+    let r = send(&h, rebuild(keeper.cookie.clone())).await;
+    assert!(r.status.is_redirection(), "{} {}", r.status, r.body);
+    assert!(dirty(&h, &alice).await);
+    assert!(pod.read(|r| brolly_atproto::head::read(r)).unwrap().is_none());
+
+    brolly_server::recovery::pass(&h.state).await;
+    assert_eq!(in_pod(&h, &alice, POST, &tid(1)).unwrap()["text"], "lost and found");
+    assert!(!dirty(&h, &alice).await);
+    head_is_mirror(&h, &alice).await;
+    let r = page(&h, Some(&keeper.cookie)).await;
+    assert!(!r.body.contains("Not ready"), "{}", r.body);
+}

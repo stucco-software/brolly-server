@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+
+{% block title %}Write path — {{ chrome.instance_name }}{% endblock %}
+
+{% block nav %}{% include "admin/_nav.html" %}{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <div class="dashboard dashboard-wide">
+    <h1>Write path</h1>
+    {% include "admin/_tabs.html" %}
+    <section class="dashboard-card dashboard-card-wide" aria-labelledby="readiness">
+      <h2 id="readiness">Ready for one write path?</h2>
+      {% if ready %}
+      <p class="lede"><mark class="chip">Ready</mark> Every repo checked; no drift, nothing waiting.</p>
+      {% else %}
+      <p class="lede"><mark class="chip chip-disabled">Not ready</mark> See below.</p>
+      {% endif %}
+      <dl class="facts">
+        <dt>Switch</dt>
+        <dd>{% if switch_on %}On{% else %}Off{% endif %}</dd>
+        <dt>Dirty members</dt>
+        <dd>{{ dirty }}{% if let Some(oldest) = oldest_dirty %} <span class="hint">oldest since {{ oldest }}</span>{% endif %}</dd>
+        <dt>Unannounced commits</dt>
+        <dd>{{ unannounced }}</dd>
+        <dt>Not relocated to /~/at/</dt>
+        <dd>{{ unrelocated }}</dd>
+        <dt>Repos checked</dt>
+        <dd>{{ checked }}{% if not_checked > 0 %} <span class="hint">{{ not_checked }} not checked</span>{% endif %}</dd>
+      </dl>
+    </section>
+
+    {% if !findings.is_empty() %}
+    <section class="dashboard-card dashboard-card-wide" aria-labelledby="findings">
+      <h2 id="findings">Members to look at</h2>
+      <table class="table">
+        <thead>
+          <tr>
+            <th scope="col">Member</th>
+            <th scope="col">What is wrong</th>
+            <th scope="col">Remedy</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for finding in findings %}
+          <tr>
+            <th scope="row">{{ finding.username }}</th>
+            <td>
+              <ul>
+                {% for problem in finding.problems %}
+                <li>{{ problem }}</li>
+                {% endfor %}
+              </ul>
+            </td>
+            <td>
+              <form method="post" action="/admin/checks/write-path/rebuild/{{ finding.username }}">
+                <button type="submit" class="button-link">Rebuild from the repo</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      <p class="hint">A rebuild marks the member dirty and drops their pod head; the recovery pass then
+        rewrites their records from the repo and removes record resources the repo does not hold.</p>
+    </section>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

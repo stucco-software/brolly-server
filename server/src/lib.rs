@@ -19,6 +19,7 @@ use tower_http::services::ServeDir;
 pub mod account;
 pub mod activitypub;
 pub mod admin;
+pub mod admin_checks;
 pub mod admin_moderation;
 pub mod appview;
 pub mod atproto_identity;
@@ -568,6 +569,8 @@ pub const SAME_ORIGIN_FORMS: &[&str] = &[
     // 404, and a cross-origin post sees 403 first (the accepted exception).
     "/admin/reports/",
     "/admin/moderation/",
+    // The write-path check's remedy (4c-b, Task 4.2).
+    "/admin/checks/",
 ];
 
 /// Is `path` one the same-origin rule guards? An entry ending in `/` is a
@@ -938,6 +941,12 @@ pub fn app(state: AppState, static_dir: &str) -> Router {
             post(admin::revoke_invite),
         )
         .route("/admin/integrations", get(admin::integrations))
+        // The one write path's readiness (4c-b, Task 4.2): admin-only.
+        .route(admin_checks::PATH, get(admin_checks::write_path))
+        .route(
+            "/admin/checks/write-path/rebuild/{username}",
+            post(admin_checks::rebuild),
+        )
         .route("/admin/agents", get(admin::agents))
         .route("/admin/agents/account", post(admin::agent_account))
         .route("/admin/agents/link", post(admin::agent_link))

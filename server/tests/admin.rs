@@ -196,11 +196,12 @@ async fn an_admin_and_alice(
     (keeper, alice.id)
 }
 
-const ADMIN_PAGES: [&str; 4] = [
+const ADMIN_PAGES: [&str; 5] = [
     "/admin",
     "/admin/users",
     "/admin/invites",
     "/admin/integrations",
+    "/admin/checks/write-path",
 ];
 
 // --- the guard ---------------------------------------------------------------
