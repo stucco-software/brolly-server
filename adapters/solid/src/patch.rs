@@ -326,6 +326,21 @@ impl Prepared {
         }
     }
 
+    /// Run the patch against `graph`, a snapshot of `resource`'s triples
+    /// held in memory, and return the patched triples in `resource`'s named
+    /// graph (stage 4c, H6). Borrows the patch, so the sequence re-applies
+    /// the same one on every attempt's snapshot. `graph`'s own graph names
+    /// are ignored: every quad is the resource's.
+    pub fn solve_on(&self, graph: &[Quad], resource: &str) -> Result<Vec<Quad>, PatchError> {
+        let seed = graph.iter().cloned();
+        match self {
+            Prepared::N3 { patch, update } => solve_seeded(seed, resource, update.clone(), |scratch| {
+                check_preconditions(scratch, patch)
+            }),
+            Prepared::Sparql { update } => solve_seeded(seed, resource, update.clone(), |_| Ok(())),
+        }
+    }
+
     /// Run the patch against `resource`, inside the caller's write.
     pub fn apply(self, w: &mut PodWrite<'_>, resource: &str) -> Result<(), PatchError> {
         let patched = self.solve(w, resource)?;
@@ -402,9 +417,35 @@ fn solve_scoped(
     precondition: impl Fn(&Store) -> Result<(), PatchError>,
 ) -> Result<Vec<Quad>, PatchError> {
     let graph = NamedNode::new_unchecked(resource);
+    let mut seed = Vec::new();
+    for quad in w.quads_for_pattern(
+        None,
+        None,
+        None,
+        Some(GraphNameRef::NamedNode(graph.as_ref())),
+    ) {
+        seed.push(quad.map_err(|e| PatchError::Store(e.to_string()))?);
+    }
+    if crate::storage::is_container(resource) {
+        seed.extend(
+            brolly_store::resources::container_triples(w, resource)
+                .map_err(|e| PatchError::Store(e.to_string()))?,
+        );
+    }
+    solve_seeded(seed.into_iter(), resource, update, precondition)
+}
 
+/// The solver itself: `seed` as a scratch store's default graph, the
+/// preconditions, the update, and the result as `resource`'s named graph.
+fn solve_seeded(
+    seed: impl Iterator<Item = Quad>,
+    resource: &str,
+    update: spargebra::Update,
+    precondition: impl Fn(&Store) -> Result<(), PatchError>,
+) -> Result<Vec<Quad>, PatchError> {
+    let graph = NamedNode::new_unchecked(resource);
     let scratch = Store::new().map_err(|e| PatchError::Store(e.to_string()))?;
-    let seed = |quad: oxigraph::model::Quad| -> Result<(), PatchError> {
+    for quad in seed {
         scratch
             .insert(&Quad::new(
                 quad.subject,
@@ -412,22 +453,7 @@ fn solve_scoped(
                 quad.object,
                 GraphName::DefaultGraph,
             ))
-            .map_err(|e| PatchError::Store(e.to_string()))
-    };
-    for quad in w.quads_for_pattern(
-        None,
-        None,
-        None,
-        Some(GraphNameRef::NamedNode(graph.as_ref())),
-    ) {
-        seed(quad.map_err(|e| PatchError::Store(e.to_string()))?)?;
-    }
-    if crate::storage::is_container(resource) {
-        for quad in brolly_store::resources::container_triples(w, resource)
-            .map_err(|e| PatchError::Store(e.to_string()))?
-        {
-            seed(quad)?;
-        }
+            .map_err(|e| PatchError::Store(e.to_string()))?;
     }
 
     precondition(&scratch)?;
@@ -553,6 +579,83 @@ mod tests {
         ] {
             assert!(!is_patch_form(&parse(refused)), "accepted: {refused}");
         }
+    }
+
+    /// Stage 4c, H6: a patch solved against an in-memory snapshot agrees
+    /// with the same patch solved against the pod, and a WHERE that fails on
+    /// the snapshot is the same refusal.
+    #[test]
+    fn solve_on_agrees_with_solve() {
+        use brolly_store::resources::Content;
+        let dir = tempfile::tempdir().unwrap();
+        let stores = brolly_store::StoreManager::open(dir.path(), 4, 60).unwrap();
+        let pod = stores.pod(uuid::Uuid::new_v4()).unwrap();
+        let root = "https://alice.example/~/";
+        let resource = "https://alice.example/~/doc";
+        let g = NamedNode::new_unchecked(resource);
+        let seed = vec![Quad::new(
+            NamedNode::new_unchecked(resource),
+            NamedNode::new_unchecked("https://example.com/p"),
+            oxigraph::model::Literal::new_simple_literal("old"),
+            GraphName::NamedNode(g.clone()),
+        )];
+        pod.write(|w| {
+            w.create_root(root)?;
+            w.put(resource, Content::Rdf(&seed))?;
+            Ok(())
+        })
+        .unwrap();
+        let fixtures: [(&[u8], bool); 3] = [
+            (
+                b"@prefix solid: <http://www.w3.org/ns/solid/terms#>.
+                  _:p a solid:InsertDeletePatch;
+                    solid:where { ?s <https://example.com/p> \"old\" };
+                    solid:deletes { ?s <https://example.com/p> \"old\" };
+                    solid:inserts { ?s <https://example.com/p> \"new\" }.",
+                true,
+            ),
+            (
+                b"@prefix solid: <http://www.w3.org/ns/solid/terms#>.
+                  _:p a solid:InsertDeletePatch;
+                    solid:inserts { <> <https://example.com/q> 1 }.",
+                true,
+            ),
+            (
+                b"@prefix solid: <http://www.w3.org/ns/solid/terms#>.
+                  _:p a solid:InsertDeletePatch;
+                    solid:where { ?s <https://example.com/p> \"absent\" };
+                    solid:inserts { ?s <https://example.com/p> \"new\" }.",
+                false,
+            ),
+        ];
+        let sorted = |mut quads: Vec<Quad>| {
+            quads.sort_by_key(ToString::to_string);
+            quads
+        };
+        for (body, applies) in fixtures {
+            let on = prepare(PatchBody::N3(body), resource)
+                .unwrap()
+                .solve_on(&seed, resource);
+            let mut solved = None;
+            let _ = pod.write(|w| {
+                solved = Some(prepare(PatchBody::N3(body), resource).unwrap().solve(w, resource));
+                Err::<(), _>(StoreError::Invalid("read only".into()))
+            });
+            let solved = solved.unwrap();
+            if applies {
+                assert_eq!(sorted(on.unwrap()), sorted(solved.unwrap()));
+            } else {
+                assert!(matches!(on, Err(PatchError::Precondition(_))), "{on:?}");
+                assert!(matches!(solved, Err(PatchError::Precondition(_))), "{solved:?}");
+            }
+        }
+        let sparql = prepare(
+            PatchBody::SparqlUpdate("INSERT DATA { <> <https://example.com/q> 2 }"),
+            resource,
+        )
+        .unwrap();
+        let once = sparql.solve_on(&seed, resource).unwrap();
+        assert_eq!(sorted(sparql.solve_on(&seed, resource).unwrap()), sorted(once));
     }
 
     /// H5: classification reads the parse — inserts only are Append, any
