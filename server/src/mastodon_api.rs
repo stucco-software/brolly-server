@@ -3044,6 +3044,7 @@ pub(crate) async fn notifications_for(
     // Every wanted edge and activity, by the local member it names. Bound
     // before the awaits, so no read of the pod is held across them.
     let mut found: Vec<Found> = Vec::new();
+    let mut boosted: Vec<(String, String)> = Vec::new();
     let settings = {
         let read = pod.read_store();
         for (kind, role) in [
@@ -3148,12 +3149,59 @@ pub(crate) async fn notifications_for(
                 let time = brolly_mastodon::settings::fixed_width(&entry.received_at);
                 found.push((time, kind, username, Some((local, status))));
             }
+            // Tier 2 (spec T3): the member's own boosts, to learn below
+            // whether their note was edited since.
+            if state.mastodon_tier_2 && wanted("update") {
+                let outbox = webid::outbox(&user.username, &state.base_domain);
+                for entry in brolly_store::collection::timeline(
+                    &read,
+                    &outbox,
+                    &["Announce"],
+                    NOTIFICATION_WINDOW,
+                    None,
+                ) {
+                    if let Some(note) =
+                        brolly_store::collection::read_record(&read, &entry.activity)
+                            .and_then(|a| a["object"].as_str().map(str::to_string))
+                    {
+                        boosted.push((note, entry.received_at));
+                    }
+                }
+            }
             let root = crate::social::root_of(state, user);
             Some(crate::social::mastodon_settings(&read, &root))
         } else {
             None
         }
     };
+    // Tier 2 (spec T3): a boosted note edited after the boost is an
+    // `update`, from its author, at the edit's time.
+    for (note, boosted_at) in boosted {
+        let Some(username) = url::Url::parse(&note).ok().and_then(|url| {
+            url.host_str()
+                .and_then(|host| extract::subdomain_user(host, &state.base_domain))
+        }) else {
+            continue;
+        };
+        let Ok(Some(owner)) = db::find_by_username(&state.pool, &username).await else {
+            continue;
+        };
+        if owner.id == user.id {
+            continue;
+        }
+        let Some(updated) = state.stores.pod(owner.id).ok().and_then(|pod| {
+            brolly_store::collection::read_record(&pod.read_store(), &note)
+                .and_then(|n| n["updated"].as_str().map(str::to_string))
+        }) else {
+            continue;
+        };
+        let updated = brolly_mastodon::settings::fixed_width(&updated);
+        if updated <= brolly_mastodon::settings::fixed_width(&boosted_at) {
+            continue;
+        }
+        let local = note.rsplit('/').next().unwrap_or_default().to_string();
+        found.push((updated, "update", username, Some((local, note))));
+    }
     // The ids need account ids, so the members are read in one query,
     // active only: a disabled member is no notification.
     let usernames: Vec<&str> = found.iter().map(|(_, _, name, _)| name.as_str()).collect();

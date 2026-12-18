@@ -599,6 +599,7 @@ async fn delete_record(
 
 /// What one hold write needs: where, as whom, for which action, when.
 struct HoldPlan {
+    owner: Uuid,
     root: String,
     webid: String,
     outbox: String,
@@ -618,6 +619,7 @@ struct Held {
 impl HoldPlan {
     fn new(state: &AppState, user: &User, action_id: Uuid) -> Self {
         HoldPlan {
+            owner: user.id,
             root: crate::social::root_of(state, user),
             webid: webid::webid(&user.username, &state.base_domain),
             outbox: webid::outbox(&user.username, &state.base_domain),
@@ -709,11 +711,31 @@ impl HoldPlan {
                     )?;
                 }
                 let ground = format!("{}media/", self.root);
-                for url in note["attachment"]
+                let mut media: Vec<String> = note["attachment"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(|a| a["url"].as_str())
+                    .map(str::to_string)
+                    .collect();
+                // Mastodon Tier 2 (spec T3): the edit history is held with
+                // the note, and the media only its earlier versions name.
+                if let Some(status) = brolly_mastodon::status_id::encode(note_id, self.owner) {
+                    let edits = format!("{}edits/{status}", self.root);
+                    if w.meta(&edits)?.is_some() {
+                        self.ensure(w, &["edits/"])?;
+                        let held_edits = self.held(&format!("edits/{status}"));
+                        self.copy(w, &edits, &held_edits, &self.marks(&edits, &[]))?;
+                        let quads: Vec<Quad> = graph_as(&*w, &edits, &edits);
+                        for version in brolly_mastodon::edits::read_history(quads.into_iter(), &edits) {
+                            media.extend(version.attachments);
+                        }
+                    }
+                }
+                media.sort();
+                media.dedup();
+                for url in media
+                    .iter()
                     .filter(|u| brolly_store::media::in_media(&self.root, u))
                 {
                     let name = url.strip_prefix(&ground).unwrap_or_default();
@@ -907,7 +929,9 @@ fn carriers(r: &impl PodRead, outbox: &str, note: &str) -> Vec<String> {
         .into_iter()
         .filter(|member| {
             brolly_store::collection::read_record(r, member).is_some_and(|stored| {
-                stored["type"] == "Create"
+                // An edit's `Update` carries the note too (Tier 2, spec T3):
+                // held and restored as the `Create` is.
+                matches!(stored["type"].as_str(), Some("Create" | "Update"))
                     && stored["object"].is_object()
                     && stored["object"]["id"].as_str() == Some(note)
             })
@@ -1371,7 +1395,17 @@ fn put_note_back(
             brolly_activitypub::inbox::deliver(w, outbox, &activity, &received)
                 .map_err(|e| StoreError::Backend(e.to_string()))?;
             acl_back(w, h, from)?;
-            create = Some(activity);
+            if activity["type"] == "Create" {
+                create = Some(activity);
+            }
+        }
+    }
+    // Tier 2 (spec T3): the edit history back beside the note.
+    for (h, from) in &held {
+        if in_hold("edits", h) {
+            let quads = graph_as(&*w, h, from);
+            w.put(from, Content::Rdf(&quads))?;
+            acl_back(w, h, from)?;
         }
     }
     let mut found = false;

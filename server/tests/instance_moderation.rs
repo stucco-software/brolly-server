@@ -3227,3 +3227,81 @@ async fn the_dashboard_lists_notices() {
     let page = console(&h, &bob, "GET", "/account", None).await;
     assert!(!page.body.contains("Moderation notices"));
 }
+
+// --- Mastodon Tier 2 (spec 2026-12-18, T3): an edited post's history ------------------
+
+async fn tier_2_and_moderation() -> Harness {
+    let mut switches = Switches::tier_2();
+    switches.moderation = true;
+    harness_switched(switches).await
+}
+
+async fn edit_status(h: &Harness, m: &Member, status: &Value, text: &str) {
+    let reply = call(
+        h,
+        "PUT",
+        &format!("/api/v1/statuses/{}", status["id"].as_str().unwrap()),
+        Some(&m.token),
+        Some(&format!("status={text}")),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "edit: {}", reply.body);
+}
+
+#[tokio::test]
+async fn removing_an_edited_post_holds_its_history() {
+    let h = tier_2_and_moderation().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=first").await;
+    edit_status(&h, &bob, &status, "second").await;
+    let id = status["id"].as_str().unwrap();
+    let edits = format!("{}edits/{id}", root_of(&bob));
+    assert!(exists_in_pod(&h, &bob, &edits));
+    remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    assert!(
+        !exists_in_pod(&h, &bob, &edits),
+        "its audience can't read it"
+    );
+    assert!(exists_in_pod(
+        &h,
+        &bob,
+        &format!("{}moderation/held/edits/{id}", root_of(&bob))
+    ));
+}
+
+#[tokio::test]
+async fn restoring_it_restores_the_history() {
+    let h = tier_2_and_moderation().await;
+    let keeper = admin(&h, "keeper").await;
+    let bob = member(&h, "bob").await;
+    let status = post_status(&h, &bob, "status=first").await;
+    edit_status(&h, &bob, &status, "second").await;
+    let id = status["id"].as_str().unwrap();
+    let removed = remove(&h, &keeper, &bob, &iri_of(&status)).await.unwrap();
+    restore(&h, &keeper, removed.action_id).await.unwrap();
+    assert!(exists_in_pod(
+        &h,
+        &bob,
+        &format!("{}edits/{id}", root_of(&bob))
+    ));
+    let history = get(
+        &h,
+        &format!("/api/v1/statuses/{id}/history"),
+        Some(&bob.token),
+    )
+    .await
+    .json();
+    assert_eq!(history.as_array().unwrap().len(), 2, "{history}");
+    assert!(history[0]["content"].as_str().unwrap().contains("first"));
+    assert!(history[1]["content"].as_str().unwrap().contains("second"));
+    // The Update is back in the outbox beside the Create.
+    let pod = h.stores.pod(bob.id).unwrap();
+    let read = pod.read_store();
+    let types: Vec<String> = brolly_store::collection::members(&read, &bob.outbox())
+        .iter()
+        .filter_map(|a| brolly_store::collection::record_type(&read, a))
+        .collect();
+    assert!(types.iter().any(|t| t == "Create"), "{types:?}");
+    assert!(types.iter().any(|t| t == "Update"), "{types:?}");
+}

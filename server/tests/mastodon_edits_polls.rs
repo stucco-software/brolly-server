@@ -633,3 +633,60 @@ async fn a_c2s_update_is_refused() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0]["content"].as_str().unwrap().contains("one"));
 }
+
+// --- Task 3.3: update notifications --------------------------------------------------
+
+async fn update_notifications(h: &Harness, m: &Member) -> Vec<Value> {
+    get(h, "/api/v1/notifications?types[]=update", Some(&m.token))
+        .await
+        .json()
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn editing_a_boosted_post_notifies_the_booster() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = post_status(&h, &alice, "status=boost+me").await;
+    let boost = post(
+        &h,
+        &format!("/api/v1/statuses/{}/reblog", id_of(&st)),
+        &bob.token,
+        "",
+    )
+    .await;
+    assert_eq!(boost.status, StatusCode::OK, "{}", boost.body);
+    edited(&h, &alice, &st, "status=boosted+me").await;
+    let found = update_notifications(&h, &bob).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["type"], "update");
+    assert_eq!(found[0]["account"]["id"], alice.account_id());
+    assert!(
+        found[0]["status"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("boosted")
+    );
+    // The author hears nothing of their own edit.
+    assert!(update_notifications(&h, &alice).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_edit_before_the_boost_does_not_notify() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = post_status(&h, &alice, "status=one").await;
+    edited(&h, &alice, &st, "status=two").await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{}/reblog", id_of(&st)),
+        &bob.token,
+        "",
+    )
+    .await;
+    assert!(update_notifications(&h, &bob).await.is_empty());
+}
