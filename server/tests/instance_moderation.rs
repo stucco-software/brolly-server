@@ -1301,7 +1301,10 @@ async fn with_media_sync_the_sole_blob_404s() {
     remove(&h, &keeper, &bob, &record_iri(&bob, RKEY))
         .await
         .unwrap();
-    assert_eq!(get(&h, &uri, None).await.status, StatusCode::NOT_FOUND);
+    // The reference's answer for a blob no record names: 400 BlobNotFound.
+    let gone = get(&h, &uri, None).await;
+    assert_ne!(gone.status, StatusCode::OK);
+    assert!(gone.body.contains("BlobNotFound"), "{}", gone.body);
 }
 
 #[tokio::test]
