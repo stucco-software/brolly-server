@@ -65,3 +65,82 @@ async fn with_every_switch_off_the_instance_entities_are_todays() {
     let _: Value = v1;
     let _ = StatusCode::OK;
 }
+
+// --- Task 1.4: the settings documents ----------------------------------------------
+
+/// An anonymous GET of a pod resource.
+async fn pod_get(h: &Harness, username: &str, path: &str) -> Reply {
+    send(
+        h,
+        axum::http::Request::builder()
+            .method("GET")
+            .uri(path)
+            .header(axum::http::header::HOST, format!("{username}.{BASE}"))
+            .header(axum::http::header::ACCEPT, "text/turtle")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_featured_document_is_publicly_readable_and_the_others_are_not() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let user = brolly_identity::db::find_by_id(&h.db.pool, alice.id)
+        .await
+        .unwrap()
+        .unwrap();
+    brolly_server::tier_2::update_featured(&h.state, &user, |f| {
+        f.tags.push(brolly_mastodon::settings::FeaturedTag {
+            tag: "rust".into(),
+            created: "2026-12-18T10:00:00.000000000Z".into(),
+        });
+        Ok(())
+    })
+    .unwrap();
+    brolly_server::tier_2::update_lists(&h.state, &user, |l| {
+        l.lists.push(brolly_mastodon::settings::MastodonList {
+            id: "l1".into(),
+            title: "Friends".into(),
+            replies_policy: "list".into(),
+            exclusive: false,
+            members: vec![],
+            created: "2026-12-18T10:00:00.000000000Z".into(),
+        });
+        Ok(())
+    })
+    .unwrap();
+    brolly_server::tier_2::update_filters(&h.state, &user, |f| {
+        f.filters.push(brolly_mastodon::settings::Filter {
+            id: "f1".into(),
+            title: "x".into(),
+            context: vec!["home".into()],
+            action: "warn".into(),
+            expires_at: None,
+            keywords: vec![],
+            statuses: vec![],
+            created: "2026-12-18T10:00:00.000000000Z".into(),
+        });
+        Ok(())
+    })
+    .unwrap();
+    let featured = pod_get(&h, "alice", "/~/settings/featured.ttl").await;
+    assert_eq!(featured.status, StatusCode::OK, "{}", featured.body);
+    assert!(featured.body.contains("rust"));
+    for private in [
+        "/~/settings/lists.ttl",
+        "/~/settings/filters.ttl",
+        "/~/settings/mastodon.ttl",
+    ] {
+        let reply = pod_get(&h, "alice", private).await;
+        assert!(
+            matches!(
+                reply.status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+            ),
+            "{private}: {}",
+            reply.status
+        );
+    }
+}

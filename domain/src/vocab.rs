@@ -146,6 +146,49 @@ pub const BROLLY_DEFAULT_LANGUAGE: &str = "https://brolly.id/ns#defaultLanguage"
 /// document: written only by an explicit choice.
 pub const BROLLY_LISTED_IN_DIRECTORY: &str = "https://brolly.id/ns#listedInDirectory";
 
+// --- Mastodon Tiers 2–3's member documents (spec 2026-12-18, S3) ----------
+
+pub const BROLLY_BOOKMARK: &str = "https://brolly.id/ns#Bookmark";
+pub const BROLLY_MASTODON_LISTS: &str = "https://brolly.id/ns#MastodonLists";
+pub const BROLLY_MASTODON_LIST: &str = "https://brolly.id/ns#MastodonList";
+pub const BROLLY_MASTODON_FILTERS: &str = "https://brolly.id/ns#MastodonFilters";
+pub const BROLLY_MASTODON_FILTER: &str = "https://brolly.id/ns#MastodonFilter";
+pub const BROLLY_FILTER_KEYWORD: &str = "https://brolly.id/ns#FilterKeyword";
+pub const BROLLY_FILTER_STATUS: &str = "https://brolly.id/ns#FilterStatus";
+pub const BROLLY_FEATURED_ON_PROFILE: &str = "https://brolly.id/ns#FeaturedOnProfile";
+pub const BROLLY_FEATURED_TAG: &str = "https://brolly.id/ns#FeaturedTag";
+pub const BROLLY_ENDORSEMENT: &str = "https://brolly.id/ns#Endorsement";
+pub const BROLLY_FOLLOWED_TAG: &str = "https://brolly.id/ns#FollowedTag";
+pub const BROLLY_ACCOUNT_NOTE: &str = "https://brolly.id/ns#AccountNote";
+pub const BROLLY_THREAD_MUTE: &str = "https://brolly.id/ns#ThreadMute";
+pub const BROLLY_POLL_VOTE: &str = "https://brolly.id/ns#PollVote";
+pub const BROLLY_EDIT_HISTORY: &str = "https://brolly.id/ns#EditHistory";
+pub const BROLLY_EDIT_VERSION: &str = "https://brolly.id/ns#EditVersion";
+pub const BROLLY_SCHEDULED_STATUS: &str = "https://brolly.id/ns#ScheduledStatus";
+pub const BROLLY_MEMBER: &str = "https://brolly.id/ns#member";
+pub const BROLLY_REPLIES_POLICY: &str = "https://brolly.id/ns#repliesPolicy";
+pub const BROLLY_EXCLUSIVE: &str = "https://brolly.id/ns#exclusive";
+pub const BROLLY_CONTEXT: &str = "https://brolly.id/ns#context";
+pub const BROLLY_ACTION: &str = "https://brolly.id/ns#action";
+pub const BROLLY_KEYWORD: &str = "https://brolly.id/ns#keyword";
+pub const BROLLY_WHOLE_WORD: &str = "https://brolly.id/ns#wholeWord";
+pub const BROLLY_COMMENT: &str = "https://brolly.id/ns#comment";
+pub const BROLLY_CHOICE: &str = "https://brolly.id/ns#choice";
+pub const BROLLY_POLL_STARTED_AT: &str = "https://brolly.id/ns#pollStartedAt";
+pub const BROLLY_HIDE_TOTALS: &str = "https://brolly.id/ns#hideTotals";
+pub const BROLLY_SHOW_REBLOGS: &str = "https://brolly.id/ns#showReblogs";
+pub const BROLLY_NOTIFY: &str = "https://brolly.id/ns#notify";
+pub const BROLLY_LANGUAGE: &str = "https://brolly.id/ns#language";
+pub const BROLLY_SCHEDULED_AT: &str = "https://brolly.id/ns#scheduledAt";
+pub const BROLLY_PARAMS: &str = "https://brolly.id/ns#params";
+pub const BROLLY_ATTACHMENT: &str = "https://brolly.id/ns#attachment";
+pub const BROLLY_FILTER: &str = "https://brolly.id/ns#filter";
+pub const BROLLY_TAG: &str = "https://brolly.id/ns#tag";
+pub const BROLLY_SOURCE_TEXT: &str = "https://brolly.id/ns#sourceText";
+pub const BROLLY_QUESTION: &str = "https://brolly.id/ns#question";
+pub const BROLLY_POLL_OPTIONS: &str = "https://brolly.id/ns#pollOptions";
+pub const DCTERMS_TITLE: &str = "http://purl.org/dc/terms/title";
+
 // --- contained resource metadata (stage 5b, H13) ---------------------------
 
 /// POSIX file metadata, which Solid Protocol §4.2.1 uses to describe a

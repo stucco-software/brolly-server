@@ -278,6 +278,17 @@ pub struct Context {
     /// The local members the note's `Mention` tags name, resolved by the
     /// caller.
     pub mentions: Vec<MentionRef>,
+    /// Mastodon Tier 2 (spec 2026-12-18, T10, T12): `edited_at`,
+    /// `bookmarked`, `muted`, `poll` and `filtered` render only with it on;
+    /// off, they stay as before.
+    pub tier_2: bool,
+    pub bookmarked: bool,
+    /// The status is in a thread the viewer muted.
+    pub muted: bool,
+    /// The Poll entity, for a `Question`.
+    pub poll: Option<Value>,
+    /// `FilterResult`s for the viewer's warn and blur filters that match.
+    pub filtered: Vec<Value>,
 }
 
 /// A status's counts (spec T1), read back by query.
@@ -431,6 +442,20 @@ pub fn try_status_with(
                 .collect(),
         );
         status["tags"] = tags(note);
+    }
+    if context.tier_2 {
+        status["edited_at"] = note["updated"]
+            .as_str()
+            .map(|t| json!(t))
+            .unwrap_or(Value::Null);
+        status["bookmarked"] = json!(context.bookmarked);
+        status["muted"] = json!(context.muted);
+        if let Some(poll) = &context.poll {
+            status["poll"] = poll.clone();
+        }
+        if !context.filtered.is_empty() {
+            status["filtered"] = Value::Array(context.filtered.clone());
+        }
     }
     Some(status)
 }

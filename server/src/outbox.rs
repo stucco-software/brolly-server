@@ -606,7 +606,7 @@ fn grant_access(
 /// An ordinary auxiliary beside the resource, so the member can tighten or
 /// loosen it afterwards under stage 0's `Control` rule: the composer's grant
 /// is a default, not a leash.
-fn write_acl(
+pub(crate) fn write_acl(
     w: &mut PodWrite<'_>,
     resource: &str,
     author: &str,

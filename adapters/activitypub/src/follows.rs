@@ -232,6 +232,109 @@ fn first_object(store: &impl PodRead, owner: &str, other: &str, predicate: &str)
         .next()
 }
 
+/// What the owner chose when following someone (Mastodon Tier 2, spec T2,
+/// D12): carried on the edge, so it leaves and returns with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowOptions {
+    /// Their boosts in the owner's home; `false` written only when false.
+    pub show_reblogs: bool,
+    /// A `status` notification for each of their posts.
+    pub notify: bool,
+    /// Only posts in these languages, when non-empty.
+    pub languages: Vec<String>,
+}
+
+impl Default for FollowOptions {
+    fn default() -> Self {
+        FollowOptions {
+            show_reblogs: true,
+            notify: false,
+            languages: Vec::new(),
+        }
+    }
+}
+
+const SHOW_REBLOGS: &str = "https://brolly.id/ns#showReblogs";
+const NOTIFY: &str = "https://brolly.id/ns#notify";
+const LANGUAGE: &str = "https://brolly.id/ns#language";
+
+/// The options on the owner's follow of `other` (defaults when none).
+pub fn options(store: &impl PodRead, owner: &str, other: &str) -> FollowOptions {
+    let graph = graph_for(owner);
+    let them = NamedOrBlankNode::NamedNode(iri(other));
+    let values = |predicate: &str| -> Vec<String> {
+        store
+            .quads_for_pattern(
+                Some((&them).into()),
+                Some(iri(predicate).as_ref()),
+                None,
+                Some(GraphNameRef::NamedNode(graph.as_ref())),
+            )
+            .filter_map(Result::ok)
+            .filter_map(|q| match q.object {
+                Term::Literal(l) => Some(l.value().to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut languages = values(LANGUAGE);
+    languages.sort();
+    languages.dedup();
+    FollowOptions {
+        show_reblogs: !values(SHOW_REBLOGS).iter().any(|v| v == "false"),
+        notify: values(NOTIFY).iter().any(|v| v == "true"),
+        languages,
+    }
+}
+
+/// Replace the options on the owner's follow of `other`: only what differs
+/// from the defaults is written.
+pub fn set_options(
+    w: &mut PodWrite<'_>,
+    owner: &str,
+    other: &str,
+    options: &FollowOptions,
+) -> Result<(), StoreError> {
+    let graph = graph_for(owner);
+    let them = NamedOrBlankNode::NamedNode(iri(other));
+    let mut doomed = Vec::new();
+    for predicate in [SHOW_REBLOGS, NOTIFY, LANGUAGE] {
+        doomed.extend(
+            w.quads_for_pattern(
+                Some((&them).into()),
+                Some(iri(predicate).as_ref()),
+                None,
+                Some(GraphNameRef::NamedNode(graph.as_ref())),
+            )
+            .filter_map(Result::ok),
+        );
+    }
+    w.remove_quads(&doomed)?;
+    let g = GraphName::NamedNode(graph);
+    let literal = |predicate: &str, value: &str| {
+        Quad::new(
+            them.clone(),
+            iri(predicate),
+            Term::Literal(Literal::new_simple_literal(value)),
+            g.clone(),
+        )
+    };
+    let mut quads = Vec::new();
+    if !options.show_reblogs {
+        quads.push(literal(SHOW_REBLOGS, "false"));
+    }
+    if options.notify {
+        quads.push(literal(NOTIFY, "true"));
+    }
+    for language in &options.languages {
+        quads.push(literal(LANGUAGE, language));
+    }
+    if quads.is_empty() {
+        return Ok(());
+    }
+    w.insert(&quads)
+}
+
 /// Everyone following `actor`. The recipient list for a post.
 pub fn followers(store: &impl PodRead, actor: &str) -> Vec<String> {
     objects(store, actor, AS_FOLLOWERS)

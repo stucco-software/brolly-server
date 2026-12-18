@@ -472,6 +472,13 @@ pub struct Renderer<'a> {
     moderation: Moderation,
     /// Whether each author blocks the viewer, read lazily, once per author.
     blocked_by: HashMap<String, bool>,
+    /// The viewer's Tier 2 state (spec 2026-12-18, T12), read once, lazily.
+    tier_2: Option<crate::tier_2::ViewerState>,
+    /// The filter context this request renders in (spec T7): `home`,
+    /// `public`, `thread`, `account` or `notifications`.
+    filter_context: Option<&'static str>,
+    /// Thread roots found this request, by note IRI.
+    roots: HashMap<String, String>,
 }
 
 impl<'a> Renderer<'a> {
@@ -491,6 +498,71 @@ impl<'a> Renderer<'a> {
             pins: None,
             moderation,
             blocked_by: HashMap::new(),
+            tier_2: None,
+            filter_context: None,
+            roots: HashMap::new(),
+        }
+    }
+
+    /// Render in a filter context (spec T7).
+    pub fn in_context(mut self, context: &'static str) -> Self {
+        self.filter_context = Some(context);
+        self
+    }
+
+    /// The filter context this renderer was given.
+    pub fn filter_context(&self) -> Option<&'static str> {
+        self.filter_context
+    }
+
+    /// The viewer's Tier 2 state, read once (spec T12); `None` without a
+    /// viewer or with Tier 2 off.
+    pub fn viewer_state(&mut self) -> Option<&crate::tier_2::ViewerState> {
+        if !self.state.mastodon_tier_2 {
+            return None;
+        }
+        let viewer = self.viewer.as_ref()?;
+        if self.tier_2.is_none() {
+            self.tier_2 = Some(crate::tier_2::ViewerState::load(self.state, viewer));
+        }
+        self.tier_2.as_ref()
+    }
+
+    /// The root of the thread a note is in, once per note per request.
+    pub async fn thread_root(&mut self, iri: &str, note: &Value) -> String {
+        if let Some(root) = self.roots.get(iri) {
+            return root.clone();
+        }
+        let root = crate::tier_2::thread_root(self.state, iri, note).await;
+        self.roots.insert(iri.to_string(), root.clone());
+        root
+    }
+
+    /// Is the note in a thread the viewer muted (spec T2)? Only looked up
+    /// when they muted any.
+    pub async fn in_muted_thread(&mut self, iri: &str, note: &Value) -> bool {
+        let any = self
+            .viewer_state()
+            .is_some_and(|v| !v.settings.thread_mutes.is_empty());
+        if !any {
+            return false;
+        }
+        let root = self.thread_root(iri, note).await;
+        self.viewer_state().is_some_and(|v| v.thread_muted(&root))
+    }
+
+    /// The Tier 2 half of a status's context (spec T10, T12), for the viewer.
+    async fn tier_2_context(&mut self, note: &Value, context: &mut translate::Context) {
+        if !self.state.mastodon_tier_2 {
+            return;
+        }
+        context.tier_2 = true;
+        let Some(iri) = note["id"].as_str().map(str::to_string) else {
+            return;
+        };
+        if let Some(viewer) = self.viewer.clone() {
+            context.bookmarked = crate::tier_2::bookmarked(self.state, &viewer, &iri);
+            context.muted = self.in_muted_thread(&iri, note).await;
         }
     }
 
@@ -679,13 +751,15 @@ impl<'a> Renderer<'a> {
             .unwrap_or_default();
         let flags = self.flags_for(&iri, owner.as_ref());
         let mentions = self.mentions(note).await;
-        let context = translate::Context {
+        let mut context = translate::Context {
             parent_owner,
             tier_1: true,
             counts,
             flags,
             mentions,
+            ..Default::default()
         };
+        self.tier_2_context(note, &mut context).await;
         translate::try_status_with(note, author, &self.state.base_domain, &context)
     }
 
