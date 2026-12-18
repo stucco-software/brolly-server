@@ -9,7 +9,7 @@
 /// filters, followed and featured tags, endorsements, notes, thread mutes,
 /// follow options, scheduled statuses. Only main.rs reads it, into
 /// AppState::mastodon_tier_2, and only together with MASTODON_TIER_1.
-pub const MASTODON_TIER_2: bool = false;
+pub const MASTODON_TIER_2: bool = true;
 
 use axum::http::StatusCode;
 use axum::response::Response;
