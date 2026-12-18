@@ -43,19 +43,33 @@ fn update_moderation<T>(
     let pod = state.stores.pod(user.id).map_err(|_| failed())?;
     let root = social::root_of(state, user);
     let now = social::now_stamp();
-    pod.write(|w| {
-        let mut moderation = social::moderation(w, &root, &now);
-        let before = moderation.clone();
-        let out = change(&mut moderation);
-        if moderation != before {
-            social::write_moderation(w, &root, &moderation)?;
-        }
-        Ok(out)
-    })
-    .map_err(|e| {
-        tracing::error!(error = %e, "a moderation write failed");
-        failed()
-    })
+    let mut changed = false;
+    let out = pod
+        .write(|w| {
+            let mut moderation = social::moderation(w, &root, &now);
+            let before = moderation.clone();
+            let out = change(&mut moderation);
+            if moderation != before {
+                social::write_moderation(w, &root, &moderation)?;
+                changed = true;
+            }
+            Ok(out)
+        })
+        .map_err(|e| {
+            tracing::error!(error = %e, "a moderation write failed");
+            failed()
+        })?;
+    // Spec R9: a live connection re-reads the viewer's blocks and mutes.
+    if changed {
+        social::emit(
+            state,
+            social::Event::SettingsChanged {
+                member: user.id,
+                filters: false,
+            },
+        );
+    }
+    Ok(out)
 }
 
 /// The other member an account id names, who is not the viewer.
@@ -653,7 +667,10 @@ pub async fn report(
         insert.fetch_one(&state.pool).await
     };
     let (id, created_at) = match inserted {
-        Ok(row) => row,
+        Ok(row) => {
+            crate::moderation::announce_report(&state, row.0, row.1).await;
+            row
+        }
         Err(e) => {
             tracing::error!(error = %e, "storing a report failed");
             return failed();

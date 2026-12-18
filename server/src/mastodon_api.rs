@@ -3197,16 +3197,11 @@ pub(crate) async fn notifications_for(
         if tier_1 {
             // Mastodon Tier 2 (spec 2026-12-18, T2): who the member follows
             // with notifications on.
-            let notify: std::collections::HashSet<String> =
-                if state.mastodon_tier_2 && wanted("status") {
-                    follows::edges(&read, &me, Role::Following)
-                        .into_iter()
-                        .filter(|e| follows::options(&read, &me, &e.actor).notify)
-                        .map(|e| e.actor)
-                        .collect()
-                } else {
-                    Default::default()
-                };
+            let notify = if wanted("status") {
+                notify_set(state, &read, &me)
+            } else {
+                Default::default()
+            };
             let inbox = webid::inbox(&user.username, &state.base_domain);
             let own_notes = format!("https://{}.{}/~/notes/", user.username, state.base_domain);
             // Tier 2 (spec T3): an `Update` stored for a member the edit
@@ -3218,70 +3213,23 @@ pub(crate) async fn notifications_for(
             };
             let entries =
                 brolly_store::collection::timeline(&read, &inbox, kinds, NOTIFICATION_WINDOW, None);
+            let looking = Looking {
+                me: &me,
+                own_notes: &own_notes,
+                notify: &notify,
+                wanted,
+            };
             for entry in entries {
-                let edited = entry.activity_type == "Update";
-                let mut kind = match entry.activity_type.as_str() {
-                    "Create" | "Update" => "mention",
-                    "Like" => "favourite",
-                    "Announce" => "reblog",
-                    _ => continue,
-                };
-                let maybe_status = kind == "mention" && !notify.is_empty();
-                if !wanted(kind) && !maybe_status {
-                    continue;
+                if let Some(one) = classify(
+                    state,
+                    &read,
+                    &looking,
+                    &entry.activity,
+                    &entry.activity_type,
+                    &entry.received_at,
+                ) {
+                    found.push(one);
                 }
-                let Some(activity) = brolly_store::collection::read_record(&read, &entry.activity)
-                else {
-                    continue;
-                };
-                let Some(actor) = activity["actor"].as_str() else {
-                    continue;
-                };
-                if actor == me {
-                    continue;
-                }
-                let status = if kind == "mention" {
-                    let note = &activity["object"];
-                    // Votes are never statuses (Tier 2, spec T4).
-                    if state.mastodon_tier_2 && brolly_mastodon::translate::is_vote(note) {
-                        continue;
-                    }
-                    let names_me = note["tag"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|t| t["type"] == "Mention" && t["href"] == me.as_str());
-                    if !names_me || !wanted("mention") {
-                        // Tier 2 (spec T2): a post by someone followed with
-                        // notifications on, not a reply, is a `status`.
-                        if !edited
-                            && notify.contains(actor)
-                            && note.get("inReplyTo").is_none_or(Value::is_null)
-                        {
-                            kind = "status";
-                        } else {
-                            continue;
-                        }
-                    }
-                    note["id"].as_str().map(str::to_string)
-                } else {
-                    // Checked on the string before anything is read.
-                    activity["object"]
-                        .as_str()
-                        .filter(|o| o.starts_with(&own_notes))
-                        .map(str::to_string)
-                };
-                let (Some(status), Some(username)) = (status, local_username(state, actor)) else {
-                    continue;
-                };
-                let local = entry
-                    .activity
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or_default()
-                    .to_string();
-                let time = brolly_mastodon::settings::fixed_width(&entry.received_at);
-                found.push((time, kind, username, Some((local, status))));
             }
             // Tier 2 (spec T4): the member's own polls that have ended.
             if state.mastodon_tier_2 && wanted("poll") {
@@ -3405,6 +3353,22 @@ pub(crate) async fn notifications_for(
         let local = note.rsplit('/').next().unwrap_or_default().to_string();
         found.push((updated, "update", username, Some((local, note))));
     }
+    finish(state, user, found, settings, wanted, true).await
+}
+
+/// The checks every notification gets, on what was found (spec T9, R9):
+/// account ids (active members only), the moderation notices when
+/// `notices`, cleared and dismissed, limits, blocks and mutes, muted
+/// threads and filters. Newest first.
+async fn finish(
+    state: &AppState,
+    user: &User,
+    found: Vec<Found>,
+    settings: Option<brolly_mastodon::settings::MastodonSettings>,
+    wanted: &(dyn Fn(&str) -> bool + Sync),
+    notices: bool,
+) -> Result<Vec<Notification>, Response> {
+    let tier_1 = state.mastodon_tier_1;
     // The ids need account ids, so the members are read in one query,
     // active only: a disabled member is no notification.
     let usernames: Vec<&str> = found.iter().map(|(_, _, name, _)| name.as_str()).collect();
@@ -3445,7 +3409,7 @@ pub(crate) async fn notifications_for(
         .collect();
     // Instance moderation's notices (spec 2026-12-18, M7), merged here so
     // the list, by id, the unread count and the marker all see them.
-    if state.instance_moderation {
+    if state.instance_moderation && notices {
         match crate::moderation::notices_for(state, user).await {
             Ok(notices) => entries.extend(notices.into_iter().filter(|n| wanted(n.kind))),
             Err(e) => {
@@ -3505,6 +3469,181 @@ pub(crate) async fn notifications_for(
     }
     entries.sort_by(|a, b| b.id.cmp(&a.id));
     Ok(entries)
+}
+
+/// Who the member follows with notifications on (Tier 2, spec T2).
+fn notify_set(
+    state: &AppState,
+    read: &impl brolly_store::resources::PodRead,
+    me: &str,
+) -> std::collections::HashSet<String> {
+    if !state.mastodon_tier_2 {
+        return Default::default();
+    }
+    follows::edges(read, me, Role::Following)
+        .into_iter()
+        .filter(|e| follows::options(read, me, &e.actor).notify)
+        .map(|e| e.actor)
+        .collect()
+}
+
+/// The one notification an inbox entry makes for `user`, with every check
+/// the list applies (spec R9): what a live event resolves to, in one
+/// entry's cost.
+pub(crate) async fn notification_from_entry(
+    state: &AppState,
+    user: &User,
+    activity_iri: &str,
+    activity_type: &str,
+    received_at: &str,
+) -> Option<Notification> {
+    if !state.mastodon_tier_1 {
+        return None;
+    }
+    let pod = state.stores.pod(user.id).ok()?;
+    let me = webid::actor(&user.username, &state.base_domain);
+    let own_notes = format!("https://{}.{}/~/notes/", user.username, state.base_domain);
+    let (one, settings) = {
+        let read = pod.read_store();
+        let notify = notify_set(state, &read, &me);
+        let looking = Looking {
+            me: &me,
+            own_notes: &own_notes,
+            notify: &notify,
+            wanted: &|_| true,
+        };
+        let one = classify(
+            state,
+            &read,
+            &looking,
+            activity_iri,
+            activity_type,
+            received_at,
+        );
+        let root = crate::social::root_of(state, user);
+        (one, crate::social::mastodon_settings(&read, &root))
+    };
+    finish(state, user, vec![one?], Some(settings), &|_| true, false)
+        .await
+        .ok()?
+        .into_iter()
+        .next()
+}
+
+/// The `follow` or `follow_request` notification a follow edge makes, with
+/// the list's checks (spec R9).
+pub(crate) async fn notification_for_follow(
+    state: &AppState,
+    user: &User,
+    follower: &str,
+    pending: bool,
+) -> Option<Notification> {
+    let pod = state.stores.pod(user.id).ok()?;
+    let me = webid::actor(&user.username, &state.base_domain);
+    let (kind, role) = if pending {
+        ("follow_request", Role::Pending)
+    } else {
+        ("follow", Role::Follower)
+    };
+    let username = local_username(state, follower)?;
+    let (since, settings) = {
+        let read = pod.read_store();
+        let edge = follows::edge(&read, &me, role, follower)?;
+        let root = crate::social::root_of(state, user);
+        let settings = state
+            .mastodon_tier_1
+            .then(|| crate::social::mastodon_settings(&read, &root));
+        (edge.since.unwrap_or_else(|| UNDATED.to_string()), settings)
+    };
+    finish(
+        state,
+        user,
+        vec![(since, kind, username, None)],
+        settings,
+        &|_| true,
+        false,
+    )
+    .await
+    .ok()?
+    .into_iter()
+    .next()
+}
+
+/// What one inbox entry is classified against (spec R9).
+struct Looking<'a> {
+    me: &'a str,
+    own_notes: &'a str,
+    notify: &'a std::collections::HashSet<String>,
+    wanted: &'a (dyn Fn(&str) -> bool + Sync),
+}
+
+/// One inbox entry as a notification, before the checks every notification
+/// gets (spec R9): the list's loop and the event path both call it.
+fn classify(
+    state: &AppState,
+    read: &impl brolly_store::resources::PodRead,
+    looking: &Looking<'_>,
+    activity_iri: &str,
+    activity_type: &str,
+    received_at: &str,
+) -> Option<Found> {
+    let edited = activity_type == "Update";
+    let mut kind = match activity_type {
+        "Create" | "Update" => "mention",
+        "Like" => "favourite",
+        "Announce" => "reblog",
+        _ => return None,
+    };
+    let maybe_status = kind == "mention" && !looking.notify.is_empty();
+    if !(looking.wanted)(kind) && !maybe_status {
+        return None;
+    }
+    let activity = brolly_store::collection::read_record(read, activity_iri)?;
+    let actor = activity["actor"].as_str()?;
+    if actor == looking.me {
+        return None;
+    }
+    let status = if kind == "mention" {
+        let note = &activity["object"];
+        // Votes are never statuses (Tier 2, spec T4).
+        if state.mastodon_tier_2 && brolly_mastodon::translate::is_vote(note) {
+            return None;
+        }
+        let names_me = note["tag"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|t| t["type"] == "Mention" && t["href"] == looking.me);
+        if !names_me || !(looking.wanted)("mention") {
+            // Tier 2 (spec T2): a post by someone followed with
+            // notifications on, not a reply, is a `status`.
+            if !edited
+                && looking.notify.contains(actor)
+                && note.get("inReplyTo").is_none_or(Value::is_null)
+            {
+                kind = "status";
+            } else {
+                return None;
+            }
+        }
+        note["id"].as_str().map(str::to_string)
+    } else {
+        // Checked on the string before anything is read.
+        activity["object"]
+            .as_str()
+            .filter(|o| o.starts_with(looking.own_notes))
+            .map(str::to_string)
+    };
+    let (Some(status), Some(username)) = (status, local_username(state, actor)) else {
+        return None;
+    };
+    let local = activity_iri
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let time = brolly_mastodon::settings::fixed_width(received_at);
+    Some((time, kind, username, Some((local, status))))
 }
 
 /// A notification as found: time, kind, the member's username, and for an
@@ -3938,6 +4077,18 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
                 get(crate::mastodon_tier_2::account_endorsements),
                 &[Method::GET],
             ),
+        )
+        .route(
+            "/api/v1/streaming",
+            only(get(crate::streaming::connect), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/streaming/",
+            only(get(crate::streaming::connect), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/streaming/health",
+            only(get(crate::streaming::health), &[Method::GET]),
         )
         .route(
             "/api/v1/scheduled_statuses",

@@ -134,6 +134,45 @@ pub fn home_kinds(
         .collect()
 }
 
+/// The home row one inbox entry makes, if it makes one (spec 2026-12-18,
+/// T13: a live `update` is the row the pull would show): a note's `Create`,
+/// or, with `boosts`, an `Announce`. Never a vote.
+pub fn row_of(
+    store: &impl PodRead,
+    activity_iri: &str,
+    received: &str,
+    boosts: bool,
+) -> Option<Row> {
+    let activity = collection::read_record(store, activity_iri)?;
+    let author_actor = activity["actor"].as_str()?.to_string();
+    match activity["type"].as_str()? {
+        "Announce" if boosts => {
+            let target = activity["object"].as_str()?.to_string();
+            Some(Row {
+                author_actor,
+                note: Value::Null,
+                cursor: received.to_string(),
+                boost_of: Some(target),
+                activity,
+            })
+        }
+        "Create" => {
+            let note = embedded_object(&activity)?;
+            if crate::translate::is_vote(&note) {
+                return None;
+            }
+            Some(Row {
+                author_actor,
+                note,
+                cursor: received.to_string(),
+                boost_of: None,
+                activity,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The public timeline, from index pointers.
 ///
 /// `fetch` dereferences one note IRI from its author's pod. It is called once

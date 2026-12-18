@@ -406,6 +406,24 @@ pub async fn deliver(
     } else {
         None
     };
+    // Spec S2: a deleted note's status id and whether it was public, read
+    // before the write takes it, for the `Deleted` event.
+    let deleted_note = if deleting {
+        activity["object"]
+            .as_str()
+            .filter(|target| target.starts_with(&format!("{base}/~/notes/")))
+            .and_then(|target| {
+                let note = brolly_store::collection::read_record(&author_pod.read_store(), target)?;
+                let ulid = brolly_mastodon::status_id::ulid_of(target)?;
+                let id = brolly_mastodon::status_id::encode(ulid, author.id)?;
+                Some((
+                    id,
+                    brolly_mastodon::translate::visibility_of(&note) == "public",
+                ))
+            })
+    } else {
+        None
+    };
     #[cfg(feature = "test-hooks")]
     crate::record_write::seam::run_before_compose_write(author.id).await;
     let check_media = state.media_sync;
@@ -522,6 +540,7 @@ pub async fn deliver(
         tier_1,
         undone.as_ref().map(|(_, record)| record),
     );
+    let mut reached = vec![author.id];
     for inbox in inboxes {
         let Ok(url) = url::Url::parse(&inbox) else {
             continue;
@@ -531,7 +550,20 @@ pub async fn deliver(
             tracing::debug!(%inbox, "remote delivery suppressed; federation is off");
             continue;
         }
-        deliver_locally(state, &inbox, activity, &received).await;
+        if let Some(member) = deliver_locally(state, &inbox, activity, &received).await {
+            reached.push(member);
+        }
+    }
+    if let Some((id, public)) = deleted_note {
+        reached.sort();
+        reached.dedup();
+        crate::social::emit(
+            state,
+            crate::social::Event::Deleted {
+                id,
+                recipients: (!public).then_some(reached),
+            },
+        );
     }
 
     // The instance is a recipient like any other (D4), and its processor writes
@@ -544,12 +576,49 @@ pub async fn deliver(
         votes: state.mastodon_tier_2,
     };
     match processor::process_instance_with(state.stores.instance(), activity, social) {
-        Ok(()) => {}
+        Ok(()) => announce_public(state, actor, activity),
         Err(e @ ProcessError::ForeignObject) => tracing::warn!(error = %e, "indexing refused"),
         Err(e) => tracing::error!(error = %e, "indexing failed"),
     }
 
     Ok(())
+}
+
+/// A public note, once indexed, is announced for the public and tag
+/// streams (spec S2): its IRI, author, tags and whether it carries media.
+fn announce_public(state: &AppState, actor: &str, activity: &Value) {
+    let note = &activity["object"];
+    if activity["type"] != "Create"
+        || !note.is_object()
+        || brolly_mastodon::translate::is_vote(note)
+        || brolly_mastodon::translate::visibility_of(note) != "public"
+    {
+        return;
+    }
+    let Some(iri) = note["id"].as_str() else {
+        return;
+    };
+    let tags = note["tag"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["type"] == "Hashtag")
+        .filter_map(|t| t["name"].as_str())
+        .map(|name| name.trim_start_matches('#').to_lowercase())
+        .collect();
+    let has_media = note["attachment"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+        || note["attachment"].is_object();
+    crate::social::emit(
+        state,
+        crate::social::Event::Public {
+            note: iri.to_string(),
+            author: actor.to_string(),
+            tags,
+            has_media,
+        },
+    );
 }
 
 /// The edit history document of the note at `note_iri` (Mastodon Tier 2,
@@ -1268,7 +1337,7 @@ async fn deliver_locally(
         .map_err(ProcessError::from)
         .flatten()
     {
-        Ok(()) => {}
+        Ok(()) => announce_delivery(state, &user, &pod, activity, received, accept_now.is_some()),
         Err(e @ ProcessError::ForeignObject) => {
             tracing::warn!(error = %e, %inbox, "local delivery refused");
         }
@@ -1282,6 +1351,64 @@ async fn deliver_locally(
     follow_lifecycle::on_answer(&pod, &user, &state.base_domain, activity);
     follow_lifecycle::on_undo(&pod, &user, &state.base_domain, activity);
     Some(user.id)
+}
+
+/// What a local delivery announces on the bus (spec S2): `Delivered`, and
+/// `Followed` when a Follow of the recipient recorded an edge. Pointers
+/// only; nothing is sent with streaming and push off.
+fn announce_delivery(
+    state: &AppState,
+    user: &User,
+    pod: &brolly_store::resources::Pod,
+    activity: &Value,
+    received: &str,
+    accepted: bool,
+) {
+    if !(state.mastodon_streaming || state.mastodon_push) {
+        return;
+    }
+    let Some(id) = activity["id"].as_str() else {
+        return;
+    };
+    let kind = match activity["type"].as_str() {
+        Some("Create") if brolly_mastodon::translate::is_vote(&activity["object"]) => {
+            crate::social::Kind::Vote
+        }
+        Some("Create") => crate::social::Kind::Create,
+        Some("Like") => crate::social::Kind::Like,
+        Some("Announce") => crate::social::Kind::Announce,
+        Some("Update") => crate::social::Kind::Update,
+        _ => crate::social::Kind::Other,
+    };
+    crate::social::emit(
+        state,
+        crate::social::Event::Delivered {
+            recipient: user.id,
+            activity: id.to_string(),
+            kind,
+            received: received.to_string(),
+        },
+    );
+    let me = webid::actor(&user.username, &state.base_domain);
+    if activity["type"] == "Follow"
+        && activity["object"].as_str() == Some(me.as_str())
+        && let Some(follower) = activity["actor"].as_str()
+    {
+        use brolly_activitypub::follows::{self, Role};
+        let read = pod.read_store();
+        let pending = !accepted && follows::edge(&read, &me, Role::Pending, follower).is_some();
+        let following = follows::edge(&read, &me, Role::Follower, follower).is_some();
+        if pending || following {
+            crate::social::emit(
+                state,
+                crate::social::Event::Followed {
+                    recipient: user.id,
+                    follower: follower.to_string(),
+                    pending,
+                },
+            );
+        }
+    }
 }
 
 fn server_error() -> Response {

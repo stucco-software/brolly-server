@@ -348,6 +348,7 @@ async fn remove_post_now(
     match remove_steps(state, &target, action_id).await {
         Ok(()) => {
             db::set_outcome(&state.pool, action_id, Outcome::Done, None).await?;
+            announce_warning(state, action_id).await;
             tracing::info!(moderator = %moderator.username, member = %target.user().username, iri = target.iri(), action = %action_id, "post removed into the hold");
             Ok(Removed { action_id, target })
         }
@@ -1184,6 +1185,7 @@ async fn restore_post_now(
     match finished {
         Ok(()) => {
             db::set_outcome(&state.pool, restore_id, Outcome::Done, None).await?;
+            announce_warning(state, restore_id).await;
             tracing::info!(moderator = %moderator.username, member = %restorable.user.username, iri = restorable.target.iri(), action = %restore_id, "removed post restored");
             Ok(Restored {
                 action_id: restore_id,
@@ -1546,6 +1548,7 @@ pub async fn limit_account(
     new.report_id = report_id;
     let id = db::insert_action(&mut tx, &new).await?;
     tx.commit().await?;
+    announce_warning(state, id).await;
     forget_limited(state).await;
     if let Some(report) = report_id {
         mark_actioned(state, moderator, report).await?;
@@ -1575,6 +1578,7 @@ pub async fn unlimit_account(
     };
     let id = db::insert_action(&mut tx, &new).await?;
     tx.commit().await?;
+    announce_warning(state, id).await;
     forget_limited(state).await;
     tracing::info!(moderator = %moderator.username, member = %target.username, "account unlimited");
     Ok(id)
@@ -1622,7 +1626,9 @@ pub async fn log_unsuspension(state: &AppState, moderator: &User, target: &User,
             _ => None,
         };
         let mut conn = state.pool.acquire().await?;
-        db::insert_action(&mut conn, &new).await?;
+        let id = db::insert_action(&mut conn, &new).await?;
+        drop(conn);
+        announce_warning(state, id).await;
         Ok(())
     }
     .await;
@@ -1662,6 +1668,57 @@ const NOTICES: i64 = 50;
 
 /// A time as notification ids carry it: RFC 3339, UTC, nine fraction
 /// digits, so it sorts as text among the existing ids.
+/// A warning the member will see is announced on the bus (spec S2), as
+/// the notification id [`notices_for`] gives it.
+pub(crate) async fn announce_warning(state: &AppState, action_id: Uuid) {
+    if !(state.mastodon_streaming || state.mastodon_push) {
+        return;
+    }
+    let Ok(Some(row)) = db::action(&state.pool, action_id).await else {
+        return;
+    };
+    let warns = matches!(
+        row.action.as_str(),
+        "remove_post" | "restore_post" | "limit" | "unlimit" | "unsuspend"
+    );
+    if let (true, "done", Some(target)) = (warns, row.outcome.as_str(), row.target_id) {
+        crate::social::emit(
+            state,
+            crate::social::Event::Notice {
+                recipient: target,
+                notification_id: format!(
+                    "{}|moderation_warning|{}",
+                    notice_time(row.created_at),
+                    row.id
+                ),
+            },
+        );
+    }
+}
+
+/// A report filed is announced to every admin (spec S2, M7).
+pub(crate) async fn announce_report(state: &AppState, report_id: Uuid, created_at: time::OffsetDateTime) {
+    if !(state.mastodon_streaming || state.mastodon_push) || !state.instance_moderation {
+        return;
+    }
+    let admins: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE role = 'admin' AND status = 'active'",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    let notification_id = format!("{}|admin.report|{report_id}", notice_time(created_at));
+    for admin in admins {
+        crate::social::emit(
+            state,
+            crate::social::Event::Notice {
+                recipient: admin,
+                notification_id: notification_id.clone(),
+            },
+        );
+    }
+}
+
 fn notice_time(t: time::OffsetDateTime) -> String {
     let t = t.to_offset(time::UtcOffset::UTC);
     brolly_mastodon::settings::fixed_width(

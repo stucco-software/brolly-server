@@ -493,6 +493,28 @@ async fn conversation_json(
     }))
 }
 
+/// The Conversation a direct note is in, for the viewer (spec T13's
+/// `conversation` event); `None` when it is hidden or no longer reads.
+pub(crate) async fn conversation_with(
+    state: &AppState,
+    user: &User,
+    note_iri: &str,
+) -> Option<Value> {
+    let mut renderer = Renderer::new(state, Some(user));
+    let settings = match state.stores.pod(user.id) {
+        Ok(pod) => crate::social::mastodon_settings(
+            &pod.read_store(),
+            &crate::social::root_of(state, user),
+        ),
+        Err(_) => return None,
+    };
+    let conversations = conversations_of(state, &mut renderer, user, &settings).await;
+    let conversation = conversations
+        .iter()
+        .find(|c| c.statuses.iter().any(|d| d.note["id"] == note_iri))?;
+    conversation_json(state, &mut renderer, user, &settings, conversation).await
+}
+
 #[derive(Deserialize, Default)]
 pub struct ConversationQuery {
     limit: Option<usize>,

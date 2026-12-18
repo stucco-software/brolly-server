@@ -438,6 +438,37 @@ fn parent_actor(state: &AppState, parent: &str) -> Option<String> {
     Some(webid::actor(&username, &state.base_domain))
 }
 
+/// Does the list's timeline show `row` (spec T5)? Its actor is a member;
+/// a boost as the follow's options allow; a reply by the list's policy.
+pub(crate) fn list_keeps(
+    state: &AppState,
+    read: &impl brolly_store::resources::PodRead,
+    me: &str,
+    following: &std::collections::HashSet<String>,
+    list: &MastodonList,
+    row: &timeline::Row,
+) -> bool {
+    if !list.members.contains(&row.author_actor) {
+        return false;
+    }
+    if row.boost_of.is_some() {
+        return follows::options(read, me, &row.author_actor).show_reblogs;
+    }
+    let Some(parent) = row.note["inReplyTo"].as_str() else {
+        return true;
+    };
+    let parent = parent_actor(state, parent);
+    match list.replies_policy.as_str() {
+        "none" => false,
+        "followed" => parent
+            .as_ref()
+            .is_some_and(|p| *p == me || following.contains(p)),
+        _ => parent
+            .as_ref()
+            .is_some_and(|p| list.members.contains(p) || *p == row.author_actor),
+    }
+}
+
 /// How far back the list timeline looks for a page.
 const LIST_WINDOW: usize = 400;
 
@@ -492,25 +523,7 @@ pub async fn list_timeline(
             .into_iter()
             .filter(|row| upper.as_ref().is_none_or(|u| row.cursor < *u))
             .filter(|row| lower.as_ref().is_none_or(|l| row.cursor > *l))
-            .filter(|row| list.members.contains(&row.author_actor))
-            .filter(|row| {
-                if row.boost_of.is_some() {
-                    return follows::options(&read, &me, &row.author_actor).show_reblogs;
-                }
-                let Some(parent) = row.note["inReplyTo"].as_str() else {
-                    return true;
-                };
-                let parent = parent_actor(&state, parent);
-                match list.replies_policy.as_str() {
-                    "none" => false,
-                    "followed" => parent
-                        .as_ref()
-                        .is_some_and(|p| *p == me || following.contains(p)),
-                    _ => parent
-                        .as_ref()
-                        .is_some_and(|p| list.members.contains(p) || *p == row.author_actor),
-                }
-            })
+            .filter(|row| list_keeps(&state, &read, &me, &following, &list, row))
             .collect();
         if query.min_id.is_some() {
             let excess = rows.len().saturating_sub(limit);
