@@ -29,7 +29,7 @@ use crate::social::Event;
 
 /// Mastodon Web Push (spec 2026-12-18, T14). Only main.rs reads it, into
 /// AppState::mastodon_push, and only together with MASTODON_TIER_1.
-pub const MASTODON_PUSH: bool = false;
+pub const MASTODON_PUSH: bool = true;
 
 /// The alert kinds a subscription chooses among (Mastodon's).
 pub const ALERTS: [&str; 10] = [
