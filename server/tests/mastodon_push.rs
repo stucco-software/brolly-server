@@ -748,11 +748,18 @@ async fn retry_after_is_honoured() {
     let both = sent_after(&recorder, 2).await;
     assert_eq!(both.len(), 2);
     assert!(both[1].at.duration_since(first[0].at) >= Duration::from_secs(2));
-    let failures: i32 =
-        sqlx::query_scalar("SELECT failures FROM push_subscriptions WHERE user_id = $1")
+    // The reset lands just after the recorder answers.
+    let mut failures = -1;
+    for _ in 0..40 {
+        failures = sqlx::query_scalar("SELECT failures FROM push_subscriptions WHERE user_id = $1")
             .bind(alice.id)
             .fetch_one(&h.db.pool)
             .await
             .unwrap();
+        if failures == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(failures, 0, "the retry's success resets the count");
 }
