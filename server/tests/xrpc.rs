@@ -7819,8 +7819,6 @@ async fn deleting_a_record_deletes_its_resource() {
     .await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
 
-    // A Solid DELETE of a record is refused (stage 4c, H0): the record
-    // stays until the repo deletes it.
     let r = pod_request(
         &h,
         "DELETE",
@@ -7830,18 +7828,35 @@ async fn deleting_a_record_deletes_its_resource() {
         None,
     )
     .await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
-    // Already gone from the pod (a lost copy): the repo delete still
-    // succeeds (H2).
-    lose_a_record(&h, user_id, "app.bsky.feed.post", &tid(3));
-    let r = post_json(
-        &h,
-        "/xrpc/com.atproto.repo.deleteRecord",
-        json!({"collection": "app.bsky.feed.post", "rkey": tid(3)}),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    if h.state.one_write_path {
+        // The one write path (4c-b, H6): a Solid DELETE of a record is the
+        // repo's delete too, committed through the sequence.
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+        let fetched = get(
+            &h,
+            &format!(
+                "/xrpc/com.atproto.repo.getRecord?repo=alice.{BASE}&collection=app.bsky.feed.post&rkey={}",
+                tid(3)
+            ),
+        )
+        .await;
+        assert_ne!(fetched.status, StatusCode::OK, "{}", fetched.text());
+    } else {
+        // A Solid DELETE of a record is refused (stage 4c, H0): the record
+        // stays until the repo deletes it.
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+        // Already gone from the pod (a lost copy): the repo delete still
+        // succeeds (H2).
+        lose_a_record(&h, user_id, "app.bsky.feed.post", &tid(3));
+        let r = post_json(
+            &h,
+            "/xrpc/com.atproto.repo.deleteRecord",
+            json!({"collection": "app.bsky.feed.post", "rkey": tid(3)}),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
 
     // The emptied container stays.
     let container = pod_request(
@@ -9529,7 +9544,9 @@ async fn a_website_folder_round_trips_as_an_ordinary_document() {
 
 #[tokio::test]
 async fn a_solid_write_to_a_record_is_a_409_and_changes_nothing() {
-    let h = harness().await;
+    // The guard's answer while the switch is off; with it on, these writes
+    // go through the sequence (4c-b, `solid_records.rs`).
+    let h = harness_with_old_path().await;
     let (user_id, cookie) = a_member(&h, "alice").await;
     create(&h, &cookie, POST, &tid(1), post("as committed")).await;
     let path = path_of(POST, &tid(1));
