@@ -10,7 +10,7 @@
 /// Instance moderation (spec 2026-12-18). As with `MASTODON_TIER_1`, only
 /// `main.rs` reads it, into `AppState::instance_moderation`. Flip after
 /// `MASTODON_TIER_1`, once verified on test.brolly.cc.
-pub const INSTANCE_MODERATION: bool = false;
+pub const INSTANCE_MODERATION: bool = true;
 
 /// The limited accounts and when they were read (spec M6): `None` until the
 /// first read, and again after a limit changes.
