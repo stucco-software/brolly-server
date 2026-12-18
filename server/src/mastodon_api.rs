@@ -15,7 +15,7 @@
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use brolly_activitypub::follows::{self, Role};
 use brolly_identity::db::{self, User};
@@ -331,18 +331,30 @@ async fn counts(state: &AppState) -> (i64, i64) {
     (users, posts)
 }
 
+/// The switches the instance entities reflect (spec 2026-12-18, T10).
+async fn tiers(state: &AppState) -> instance::Tiers {
+    instance::Tiers {
+        tier_1: state.mastodon_tier_1,
+        tier_2: state.mastodon_tier_2,
+        streaming: state
+            .mastodon_streaming
+            .then(|| format!("wss://{}", state.base_domain)),
+        vapid_key: None,
+    }
+}
+
 pub async fn instance_v1(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
     let (users, posts) = counts(&state).await;
-    Json(instance::instance_v1_with(
+    Json(instance::instance_v1_for(
         &state.base_domain,
         &state.instance_name,
         &state.instance_description,
         users,
         posts,
-        state.mastodon_tier_1,
+        &tiers(&state).await,
     ))
     .into_response()
 }
@@ -352,13 +364,13 @@ pub async fn instance_v2(State(state): State<AppState>, headers: HeaderMap) -> R
         return not_found();
     }
     let (users, posts) = counts(&state).await;
-    Json(instance::instance_v2_with(
+    Json(instance::instance_v2_for(
         &state.base_domain,
         &state.instance_name,
         &state.instance_description,
         users,
         posts,
-        state.mastodon_tier_1,
+        &tiers(&state).await,
     ))
     .into_response()
 }
@@ -3581,14 +3593,48 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
         .route(
             "/api/v1/featured_tags",
             only(
-                get(crate::mastodon_social::own_featured_tags),
+                get(crate::mastodon_tier_2::own_featured_tags)
+                    .post(crate::mastodon_tier_2::feature_tag),
+                &[Method::GET, Method::POST],
+            ),
+        )
+        .route(
+            "/api/v1/featured_tags/suggestions",
+            only(
+                get(crate::mastodon_tier_2::featured_tag_suggestions),
                 &[Method::GET],
+            ),
+        )
+        .route(
+            "/api/v1/featured_tags/{id}",
+            only(
+                delete(crate::mastodon_tier_2::unfeature_tag),
+                &[Method::DELETE],
             ),
         )
         .route(
             "/api/v1/accounts/{id}/featured_tags",
             only(
-                get(crate::mastodon_social::account_featured_tags),
+                get(crate::mastodon_tier_2::account_featured_tags),
+                &[Method::GET],
+            ),
+        )
+        .route(
+            "/api/v1/accounts/{id}/pin",
+            only(post(crate::mastodon_tier_2::endorse), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/accounts/{id}/unpin",
+            only(post(crate::mastodon_tier_2::unendorse), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/endorsements",
+            only(get(crate::mastodon_tier_2::endorsements), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/accounts/{id}/endorsements",
+            only(
+                get(crate::mastodon_tier_2::account_endorsements),
                 &[Method::GET],
             ),
         );

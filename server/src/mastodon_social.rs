@@ -622,30 +622,30 @@ pub async fn favourites(
     with_links(Json(statuses).into_response(), next, None)
 }
 
-/// `GET /api/v1/featured_tags` (spec T14): clients call it on profile load.
-/// Empty with Tier 1 on (featured tags are Tier 2), the wildcard's 404 off.
-pub async fn own_featured_tags(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    method: Method,
-    uri: Uri,
+/// `GET /api/v1/featured_tags` (spec T14) with Tier 2 off: clients call it
+/// on profile load. Empty with Tier 1 on, the wildcard's 404 off. Tier 2's
+/// answer is `mastodon_tier_2::own_featured_tags`.
+pub(crate) async fn own_featured_tags_tier_1(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
 ) -> Response {
-    if !state.mastodon_tier_1 || wrong_host(&state, &headers) {
+    if !state.mastodon_tier_1 || wrong_host(state, headers) {
         return not_found();
     }
-    if let Err(refused) = authenticated(&state, &headers, &method, &uri).await {
+    if let Err(refused) = authenticated(state, headers, method, uri).await {
         return refused;
     }
     stub("[]")
 }
 
 /// `GET /api/v1/accounts/{id}/featured_tags` (spec T14), public: as above.
-pub async fn account_featured_tags(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(_id): Path<String>,
+pub(crate) async fn account_featured_tags_tier_1(
+    state: &AppState,
+    headers: &HeaderMap,
 ) -> Response {
-    if !state.mastodon_tier_1 || wrong_host(&state, &headers) {
+    if !state.mastodon_tier_1 || wrong_host(state, headers) {
         return not_found();
     }
     stub("[]")

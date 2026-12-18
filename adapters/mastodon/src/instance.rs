@@ -66,9 +66,48 @@ pub const MAX_PINNED_STATUSES: usize = 5;
 /// makes the login screen itself show an error.
 pub const PUBLIC_EMPTY_READS: &[(&str, &str)] = &[("/api/v1/custom_emojis", "[]")];
 
+/// The Mastodon switches the instance entities reflect (spec 2026-12-18,
+/// T10). The default is every switch off: today's answer.
+#[derive(Debug, Clone, Default)]
+pub struct Tiers {
+    pub tier_1: bool,
+    pub tier_2: bool,
+    /// Streaming on: the `wss://` origin clients connect to.
+    pub streaming: Option<String>,
+    /// Push on: the VAPID public key, base64url.
+    pub vapid_key: Option<String>,
+}
+
+impl Tiers {
+    /// Tier 1 alone, as before Tier 2.
+    pub fn tier_1(tier_1: bool) -> Self {
+        Tiers {
+            tier_1,
+            ..Default::default()
+        }
+    }
+}
+
+/// How many tags a member may feature on their profile (spec T6).
+pub const MAX_FEATURED_TAGS: usize = 10;
+/// How many accounts a member may endorse (spec T6), enforced, not advertised.
+pub const MAX_PINNED_ACCOUNTS: usize = 50;
+/// Poll limits (spec T4, T10), advertised and enforced with Tier 2 on.
+pub const POLL_MAX_OPTIONS: usize = 4;
+pub const POLL_MAX_CHARACTERS_PER_OPTION: usize = 50;
+pub const POLL_MIN_EXPIRATION: i64 = 300;
+pub const POLL_MAX_EXPIRATION: i64 = 2_629_746;
+
 /// What the instance can actually do. `max_pinned_statuses` is emitted only
 /// with Tier 1 on (spec T14), so the off answer is today's byte for byte.
+#[cfg(test)]
 fn configuration(tier_1: bool) -> Value {
+    configuration_for(&Tiers::tier_1(tier_1))
+}
+
+/// [`configuration`] for every switch (spec 2026-12-18, T10).
+fn configuration_for(tiers: &Tiers) -> Value {
+    let tier_1 = tiers.tier_1;
     let mut config = json!({
         "urls": {},
         "accounts": {
@@ -111,6 +150,21 @@ fn configuration(tier_1: bool) -> Value {
     if tier_1 {
         config["accounts"]["max_pinned_statuses"] = json!(MAX_PINNED_STATUSES);
     }
+    if tiers.tier_2 {
+        config["accounts"]["max_featured_tags"] = json!(MAX_FEATURED_TAGS);
+        config["polls"] = json!({
+            "max_options": POLL_MAX_OPTIONS,
+            "max_characters_per_option": POLL_MAX_CHARACTERS_PER_OPTION,
+            "min_expiration": POLL_MIN_EXPIRATION,
+            "max_expiration": POLL_MAX_EXPIRATION,
+        });
+    }
+    if let Some(streaming) = &tiers.streaming {
+        config["urls"]["streaming"] = json!(streaming);
+    }
+    if let Some(key) = &tiers.vapid_key {
+        config["vapid"] = json!({"public_key": key});
+    }
     config
 }
 
@@ -128,6 +182,25 @@ pub fn instance_v2_with(
     posts: i64,
     tier_1: bool,
 ) -> Value {
+    instance_v2_for(
+        domain,
+        title,
+        description,
+        users,
+        posts,
+        &Tiers::tier_1(tier_1),
+    )
+}
+
+/// [`instance_v2`], with every Mastodon switch (spec 2026-12-18, T10).
+pub fn instance_v2_for(
+    domain: &str,
+    title: &str,
+    description: &str,
+    users: i64,
+    posts: i64,
+    tiers: &Tiers,
+) -> Value {
     json!({
         "domain": domain,
         "title": title,
@@ -137,7 +210,7 @@ pub fn instance_v2_with(
         "usage": {"users": {"active_month": users}},
         "thumbnail": {"url": format!("https://{domain}/static/thumbnail.png")},
         "languages": ["en"],
-        "configuration": configuration(tier_1),
+        "configuration": configuration_for(tiers),
         // Invite-only, and said in the field clients actually read.
         "registrations": {
             "enabled": false,
@@ -167,6 +240,29 @@ pub fn instance_v1_with(
     posts: i64,
     tier_1: bool,
 ) -> Value {
+    instance_v1_for(
+        domain,
+        title,
+        description,
+        users,
+        posts,
+        &Tiers::tier_1(tier_1),
+    )
+}
+
+/// [`instance_v1`], with every Mastodon switch (spec 2026-12-18, T10).
+pub fn instance_v1_for(
+    domain: &str,
+    title: &str,
+    description: &str,
+    users: i64,
+    posts: i64,
+    tiers: &Tiers,
+) -> Value {
+    let mut urls = json!({});
+    if let Some(streaming) = &tiers.streaming {
+        urls["streaming_api"] = json!(streaming);
+    }
     json!({
         "uri": domain,
         "title": title,
@@ -174,14 +270,14 @@ pub fn instance_v1_with(
         "description": description,
         "email": Value::Null,
         "version": concat!("4.2.0 (compatible; brolly ", env!("CARGO_PKG_VERSION"), ")"),
-        "urls": {},
+        "urls": urls,
         "stats": {"user_count": users, "status_count": posts, "domain_count": 1},
         "thumbnail": format!("https://{domain}/static/thumbnail.png"),
         "languages": ["en"],
         "registrations": false,
         "approval_required": false,
         "invites_enabled": true,
-        "configuration": configuration(tier_1),
+        "configuration": configuration_for(tiers),
         "rules": [],
     })
 }

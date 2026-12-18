@@ -999,3 +999,260 @@ async fn followed_tags_off_are_404() {
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{uri}");
     }
 }
+
+// --- Task 2.5: featured tags and endorsements -----------------------------------------
+
+async fn feature(h: &Harness, m: &Member, name: &str) -> Reply {
+    post(
+        h,
+        "/api/v1/featured_tags",
+        &m.token,
+        &format!("name={name}"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn feature_a_tag_and_see_it_on_the_profile_anonymously() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let reply = feature(&h, &alice, "Rust").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["name"], "rust");
+    let own = get(&h, "/api/v1/featured_tags", Some(&alice.token))
+        .await
+        .json();
+    assert_eq!(own.as_array().unwrap().len(), 1);
+    let profile = get(
+        &h,
+        &format!("/api/v1/accounts/{}/featured_tags", alice.account_id()),
+        None,
+    )
+    .await;
+    assert_eq!(profile.status, StatusCode::OK, "{}", profile.body);
+    assert_eq!(profile.json()[0]["name"], "rust");
+    // And it is a public pod document.
+    let doc = pod_get(&h, "alice", "/~/settings/featured.ttl").await;
+    assert_eq!(doc.status, StatusCode::OK);
+    assert!(doc.body.contains("rust"), "{}", doc.body);
+    // Unfeature by name.
+    let gone = delete(&h, "/api/v1/featured_tags/rust", &alice.token).await;
+    assert_eq!(gone.status, StatusCode::OK, "{}", gone.body);
+    let own = get(&h, "/api/v1/featured_tags", Some(&alice.token))
+        .await
+        .json();
+    assert_eq!(own, json!([]));
+}
+
+#[tokio::test]
+async fn featured_tag_counts_and_last_status_at() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    post_status(&h, &alice, "status=one+%23rust").await;
+    post_status(&h, &alice, "status=two+%23rust").await;
+    post_status(&h, &bob, "status=bobs+%23rust").await;
+    let tag = feature(&h, &alice, "rust").await.json();
+    assert_eq!(tag["statuses_count"], "2");
+    let today = time::OffsetDateTime::now_utc().date().to_string();
+    assert_eq!(tag["last_status_at"], today);
+}
+
+#[tokio::test]
+async fn featured_tag_counts_ignore_unlisted() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    post_status(&h, &alice, "status=one+%23rust").await;
+    post_status(&h, &alice, "status=quiet+%23rust&visibility=unlisted").await;
+    post_status(&h, &alice, "status=secret+%23rust&visibility=private").await;
+    let tag = feature(&h, &alice, "rust").await.json();
+    assert_eq!(tag["statuses_count"], "1");
+}
+
+#[tokio::test]
+async fn the_eleventh_featured_tag_is_422() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    for n in 0..10 {
+        let reply = feature(&h, &alice, &format!("tag{n}")).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+    let reply = feature(&h, &alice, "tag10").await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    // Featuring a held tag again is not a new one.
+    let reply = feature(&h, &alice, "tag3").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let v2 = get(&h, "/api/v2/instance", None).await.json();
+    assert_eq!(v2["configuration"]["accounts"]["max_featured_tags"], 10);
+}
+
+#[tokio::test]
+async fn suggestions_are_the_most_used_tags() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    post_status(&h, &alice, "status=%23often+%23sometimes").await;
+    post_status(&h, &alice, "status=%23often").await;
+    post_status(&h, &alice, "status=%23often+%23sometimes+%23once").await;
+    let reply = get(&h, "/api/v1/featured_tags/suggestions", Some(&alice.token)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let names: Vec<Value> = reply
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].clone())
+        .collect();
+    assert_eq!(
+        names,
+        vec![json!("often"), json!("sometimes"), json!("once")]
+    );
+}
+
+#[tokio::test]
+async fn account_statuses_tagged_filters() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let tagged = post_status(&h, &alice, "status=one+%23rust").await;
+    post_status(&h, &alice, "status=two").await;
+    let ids = get(
+        &h,
+        &format!(
+            "/api/v1/accounts/{}/statuses?tagged=Rust",
+            alice.account_id()
+        ),
+        Some(&alice.token),
+    )
+    .await
+    .ids();
+    assert_eq!(ids, vec![id_of(&tagged)]);
+}
+
+#[tokio::test]
+async fn endorse_requires_following() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let uri = format!("/api/v1/accounts/{}/pin", bob.account_id());
+    let reply = post(&h, &uri, &alice.token, "").await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.body
+    );
+    follow(&h, &alice, &bob).await;
+    let reply = post(&h, &uri, &alice.token, "").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["endorsed"], true);
+}
+
+#[tokio::test]
+async fn endorsements_list_and_show_on_the_profile() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &alice, &bob).await;
+    follow(&h, &alice, &carol).await;
+    for other in [&bob, &carol] {
+        let uri = format!("/api/v1/accounts/{}/pin", other.account_id());
+        assert_eq!(
+            post(&h, &uri, &alice.token, "").await.status,
+            StatusCode::OK
+        );
+    }
+    let own = get(&h, "/api/v1/endorsements", Some(&alice.token))
+        .await
+        .ids();
+    assert_eq!(own, vec![carol.account_id(), bob.account_id()]);
+    let profile = get(
+        &h,
+        &format!("/api/v1/accounts/{}/endorsements", alice.account_id()),
+        None,
+    )
+    .await;
+    assert_eq!(profile.status, StatusCode::OK, "{}", profile.body);
+    assert_eq!(profile.ids(), vec![carol.account_id(), bob.account_id()]);
+    // Carol blocks Dan: Dan doesn't see her among Alice's endorsements.
+    let dan = member(&h, "dan").await;
+    let reply = post(
+        &h,
+        &format!("/api/v1/accounts/{}/block", carol.account_id()),
+        &dan.token,
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let seen = get(
+        &h,
+        &format!("/api/v1/accounts/{}/endorsements", alice.account_id()),
+        Some(&dan.token),
+    )
+    .await
+    .ids();
+    assert_eq!(seen, vec![bob.account_id()]);
+    // Unpin.
+    let uri = format!("/api/v1/accounts/{}/unpin", bob.account_id());
+    let reply = post(&h, &uri, &alice.token, "").await;
+    assert_eq!(reply.json()["endorsed"], false);
+    let own = get(&h, "/api/v1/endorsements", Some(&alice.token))
+        .await
+        .ids();
+    assert_eq!(own, vec![carol.account_id()]);
+}
+
+#[tokio::test]
+async fn the_relationship_says_endorsed() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    assert_eq!(relationship_with(&h, &alice, &bob).await["endorsed"], false);
+    let uri = format!("/api/v1/accounts/{}/pin", bob.account_id());
+    post(&h, &uri, &alice.token, "").await;
+    assert_eq!(relationship_with(&h, &alice, &bob).await["endorsed"], true);
+}
+
+#[tokio::test]
+async fn featured_off_answers_as_today() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let own = get(&h, "/api/v1/featured_tags", Some(&alice.token)).await;
+    assert_eq!(own.status, StatusCode::OK);
+    assert_eq!(own.json(), json!([]));
+    let profile = get(
+        &h,
+        &format!("/api/v1/accounts/{}/featured_tags", alice.account_id()),
+        None,
+    )
+    .await;
+    assert_eq!(profile.json(), json!([]));
+    assert_eq!(
+        feature(&h, &alice, "rust").await.status,
+        StatusCode::NOT_FOUND
+    );
+    for uri in [
+        format!("/api/v1/accounts/{}/pin", bob.account_id()),
+        format!("/api/v1/accounts/{}/unpin", bob.account_id()),
+    ] {
+        assert_eq!(
+            post(&h, &uri, &alice.token, "").await.status,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+    for uri in [
+        "/api/v1/endorsements".to_string(),
+        "/api/v1/featured_tags/suggestions".to_string(),
+        format!("/api/v1/accounts/{}/endorsements", alice.account_id()),
+    ] {
+        assert_eq!(
+            get(&h, &uri, Some(&alice.token)).await.status,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+    let v2 = get(&h, "/api/v2/instance", None).await.json();
+    assert_eq!(v2["configuration"]["accounts"]["max_featured_tags"], 0);
+}

@@ -719,3 +719,405 @@ pub(crate) fn paged_by_offset(
     });
     with_links(Json(page).into_response(), next, None)
 }
+
+// --- featured tags (spec T6, R10) ---------------------------------------------------
+
+/// How many of the author's newest public notes with a tag are counted.
+const FEATURED_COUNTED: usize = 2000;
+/// How many of the viewer's newest outbox notes the suggestions read.
+const SUGGESTIONS_READ: usize = 200;
+
+/// A FeaturedTag entity. The counts come from the instance index's tag key,
+/// filtered by author (R10): public notes only, Mastodon's own count for an
+/// anonymous viewer. `statuses_count` is a string, as Mastodon 4 sends it.
+fn featured_tag_json(state: &AppState, owner: &User, tag: &str) -> Value {
+    let own_base = format!("https://{}.{}/", owner.username, state.base_domain);
+    let hits: Vec<(String, String)> = brolly_store::index::public_note_iris_tagged(
+        state.stores.instance(),
+        tag,
+        FEATURED_COUNTED,
+        None,
+    )
+    .into_iter()
+    .filter(|(iri, _)| iri.starts_with(&own_base))
+    .collect();
+    let last = hits
+        .iter()
+        .map(|(_, published)| published.as_str())
+        .max()
+        .map(|p| p.chars().take(10).collect::<String>());
+    serde_json::json!({
+        "id": tag,
+        "name": tag,
+        "url": format!("https://{}/@{}/tagged/{tag}", state.base_domain, owner.username),
+        "statuses_count": hits.len().to_string(),
+        "last_status_at": last,
+    })
+}
+
+fn featured_tags_of(state: &AppState, owner: &User) -> Option<Vec<Value>> {
+    let pod = state.stores.pod(owner.id).ok()?;
+    let root = social::root_of(state, owner);
+    Some(
+        tier_2::featured(&pod.read_store(), &root)
+            .tags
+            .iter()
+            .map(|t| featured_tag_json(state, owner, &t.tag))
+            .collect(),
+    )
+}
+
+/// `GET /api/v1/featured_tags` (spec T6): the viewer's own. With Tier 2 off,
+/// Tier 1's answer (the empty list, or the 404 with Tier 1 off too).
+pub async fn own_featured_tags(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    if !state.mastodon_tier_2 {
+        return crate::mastodon_social::own_featured_tags_tier_1(&state, &headers, &method, &uri)
+            .await;
+    }
+    let user = match tier_2_member(&state, &headers, &method, &uri, "read:accounts").await {
+        Ok(user) => user,
+        Err(refused) => return refused,
+    };
+    match featured_tags_of(&state, &user) {
+        Some(tags) => Json(tags).into_response(),
+        None => tier_2::failed(),
+    }
+}
+
+/// `GET /api/v1/accounts/{id}/featured_tags` (spec T6): anyone, from the
+/// account's public document.
+pub async fn account_featured_tags(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !state.mastodon_tier_2 {
+        return crate::mastodon_social::account_featured_tags_tier_1(&state, &headers).await;
+    }
+    if wrong_host(&state, &headers) {
+        return not_found();
+    }
+    let Some(owner) = crate::mastodon_api::member(&state, &id).await else {
+        return not_found();
+    };
+    match featured_tags_of(&state, &owner) {
+        Some(tags) => Json(tags).into_response(),
+        None => tier_2::failed(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct FeatureForm {
+    name: Option<String>,
+}
+
+/// `POST /api/v1/featured_tags` (spec T6): feature a tag; 422 past ten.
+pub async fn feature_tag(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match tier_2_member(&state, &headers, &method, &uri, "write:accounts").await {
+        Ok(user) => user,
+        Err(refused) => return refused,
+    };
+    let form: FeatureForm = body_of(&headers, &body);
+    let Some(tag) = form.name.as_deref().and_then(tag_key) else {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Validation failed: Tag is invalid",
+        );
+    };
+    let now = social::now_stamp();
+    let written = tier_2::update_featured(&state, &user, |f| {
+        if f.tags.iter().any(|t| t.tag == tag) {
+            return Ok(());
+        }
+        if f.tags.len() >= instance::MAX_FEATURED_TAGS {
+            return Err(limit_reached());
+        }
+        f.tags.push(brolly_mastodon::settings::FeaturedTag {
+            tag: tag.clone(),
+            created: now,
+        });
+        Ok(())
+    });
+    if let Err(refused) = written {
+        return refused;
+    }
+    Json(featured_tag_json(&state, &user, &tag)).into_response()
+}
+
+/// `DELETE /api/v1/featured_tags/{id}` (spec T6): the id is the tag name.
+pub async fn unfeature_tag(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(id): Path<String>,
+) -> Response {
+    let user = match tier_2_member(&state, &headers, &method, &uri, "write:accounts").await {
+        Ok(user) => user,
+        Err(refused) => return refused,
+    };
+    let tag = brolly_mastodon::mention::tag_name(&id);
+    let removed = tier_2::update_featured(&state, &user, |f| {
+        let before = f.tags.len();
+        f.tags.retain(|t| t.tag != tag);
+        Ok(f.tags.len() != before)
+    });
+    match removed {
+        Ok(true) => Json(serde_json::json!({})).into_response(),
+        Ok(false) => not_found(),
+        Err(refused) => refused,
+    }
+}
+
+/// `GET /api/v1/featured_tags/suggestions` (spec T6): the viewer's ten most
+/// used tags in their newest 200 outbox notes, as Tag entities.
+pub async fn featured_tag_suggestions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    let user = match tier_2_member(&state, &headers, &method, &uri, "read:accounts").await {
+        Ok(user) => user,
+        Err(refused) => return refused,
+    };
+    let Ok(pod) = state.stores.pod(user.id) else {
+        return tier_2::failed();
+    };
+    let outbox = brolly_identity::webid::outbox(&user.username, &state.base_domain);
+    let rows = brolly_mastodon::timeline::home_with(
+        &pod.read_store(),
+        &outbox,
+        SUGGESTIONS_READ,
+        None,
+        false,
+    );
+    let mut counts: std::collections::HashMap<String, (usize, String)> = Default::default();
+    for row in &rows {
+        for tag in row.note["tag"].as_array().into_iter().flatten() {
+            if tag["type"] != "Hashtag" {
+                continue;
+            }
+            let Some(name) = tag["name"].as_str().map(brolly_mastodon::mention::tag_name) else {
+                continue;
+            };
+            if !brolly_mastodon::mention::valid_tag(&name) {
+                continue;
+            }
+            let entry = counts.entry(name).or_insert((0, row.cursor.clone()));
+            entry.0 += 1;
+        }
+    }
+    let mut ranked: Vec<(String, (usize, String))> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1.0
+            .cmp(&a.1.0)
+            .then(b.1.1.cmp(&a.1.1))
+            .then(a.0.cmp(&b.0))
+    });
+    let following = |tag: &str| follows_tag(&state, &user, tag);
+    let tags: Vec<Value> = ranked
+        .into_iter()
+        .take(instance::MAX_FEATURED_TAGS)
+        .map(|(tag, _)| tag_json(&state, &tag, Some(following(&tag))))
+        .collect();
+    Json(tags).into_response()
+}
+
+// --- endorsements (spec T6) ---------------------------------------------------------
+
+/// `POST /api/v1/accounts/{id}/pin` (spec T6): endorse an account the viewer
+/// follows; the Relationship back.
+pub async fn endorse(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(id): Path<String>,
+) -> Response {
+    endorse_or_not(&state, &headers, &method, &uri, &id, true).await
+}
+
+/// `POST /api/v1/accounts/{id}/unpin` (spec T6).
+pub async fn unendorse(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(id): Path<String>,
+) -> Response {
+    endorse_or_not(&state, &headers, &method, &uri, &id, false).await
+}
+
+async fn endorse_or_not(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    id: &str,
+    on: bool,
+) -> Response {
+    let user = match tier_2_member(state, headers, method, uri, "write:accounts").await {
+        Ok(user) => user,
+        Err(refused) => return refused,
+    };
+    let Some(other) = crate::mastodon_api::member(state, id).await else {
+        return not_found();
+    };
+    let Ok(pod) = state.stores.pod(user.id) else {
+        return tier_2::failed();
+    };
+    let me = brolly_identity::webid::actor(&user.username, &state.base_domain);
+    let them = brolly_identity::webid::actor(&other.username, &state.base_domain);
+    if on {
+        let following = brolly_activitypub::follows::edge(
+            &pod.read_store(),
+            &me,
+            brolly_activitypub::follows::Role::Following,
+            &them,
+        )
+        .is_some();
+        if !following {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Validation failed: You must be following this account to endorse it",
+            );
+        }
+    }
+    let now = social::now_stamp();
+    let written = tier_2::update_featured(state, &user, |f| {
+        let held = f.endorsements.iter().any(|e| e.agent == them);
+        if on && !held {
+            if f.endorsements.len() >= instance::MAX_PINNED_ACCOUNTS {
+                return Err(limit_reached());
+            }
+            f.endorsements.push(brolly_mastodon::settings::Endorsement {
+                key: tier_2::short_hash(&them),
+                agent: them.clone(),
+                created: now,
+            });
+        } else if !on {
+            f.endorsements.retain(|e| e.agent != them);
+        }
+        Ok(())
+    });
+    if let Err(refused) = written {
+        return refused;
+    }
+    Json(crate::mastodon_api::relationship(
+        state,
+        &user,
+        Some(&pod),
+        id,
+        Some(&other),
+    ))
+    .into_response()
+}
+
+/// The accounts `owner` endorses, newest first, as `viewer` sees them:
+/// accounts the viewer blocks, or that block the viewer, left out.
+async fn endorsed_accounts(
+    state: &AppState,
+    owner: &User,
+    viewer: Option<&User>,
+) -> Option<Vec<Value>> {
+    let pod = state.stores.pod(owner.id).ok()?;
+    let root = social::root_of(state, owner);
+    let mut endorsements = tier_2::featured(&pod.read_store(), &root).endorsements;
+    endorsements.reverse();
+    let mut renderer = Renderer::new(state, viewer);
+    let mut accounts = Vec::new();
+    for endorsement in endorsements {
+        if renderer.blocked(&endorsement.agent).await {
+            continue;
+        }
+        if let Some(author) = renderer.author(&endorsement.agent).await {
+            accounts.push(brolly_mastodon::translate::account(
+                &author,
+                &state.base_domain,
+            ));
+        }
+    }
+    Some(accounts)
+}
+
+/// `GET /api/v1/endorsements` (spec T6): the viewer's own, Link paged.
+pub async fn endorsements(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Query(query): Query<OffsetQuery>,
+) -> Response {
+    let user = match tier_2_member(&state, &headers, &method, &uri, "read:accounts").await {
+        Ok(user) => user,
+        Err(refused) => return refused,
+    };
+    let Some(accounts) = endorsed_accounts(&state, &user, Some(&user)).await else {
+        return tier_2::failed();
+    };
+    let limit = query.limit.unwrap_or(40).clamp(1, 80);
+    paged_by_offset(
+        &state,
+        "/api/v1/endorsements",
+        accounts,
+        query.max_id,
+        limit,
+    )
+}
+
+/// `GET /api/v1/accounts/{id}/endorsements` (spec T6): anyone, from the
+/// account's public document, blocks applied.
+pub async fn account_endorsements(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(id): Path<String>,
+) -> Response {
+    if !state.mastodon_tier_2 || wrong_host(&state, &headers) {
+        return not_found();
+    }
+    let viewer = match crate::mastodon_social::maybe_signed_in(
+        &state,
+        &headers,
+        &method,
+        &uri,
+        Some("read:accounts"),
+    )
+    .await
+    {
+        Ok(viewer) => viewer,
+        Err(refused) => return refused,
+    };
+    let Some(owner) = crate::mastodon_api::member(&state, &id).await else {
+        return not_found();
+    };
+    if let Some(viewer) = &viewer {
+        let mut renderer = Renderer::new(&state, Some(viewer));
+        if renderer
+            .blocked(&brolly_identity::webid::actor(
+                &owner.username,
+                &state.base_domain,
+            ))
+            .await
+        {
+            return Json(Vec::<Value>::new()).into_response();
+        }
+    }
+    match endorsed_accounts(&state, &owner, viewer.as_ref()).await {
+        Some(accounts) => Json(accounts).into_response(),
+        None => tier_2::failed(),
+    }
+}
