@@ -453,3 +453,249 @@ async fn bookmarks_off_is_the_stub() {
     assert_eq!(status["bookmarked"], false);
     assert!(status.get("filtered").is_none());
 }
+
+// --- Task 2.2: account notes and thread mutes --------------------------------------
+
+async fn relationship_with(h: &Harness, viewer: &Member, other: &Member) -> Value {
+    let reply = get(
+        h,
+        &format!("/api/v1/accounts/relationships?id[]={}", other.account_id()),
+        Some(&viewer.token),
+    )
+    .await;
+    reply.json()[0].clone()
+}
+
+#[tokio::test]
+async fn a_note_is_stored_and_shown_in_the_relationship() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let reply = post(
+        &h,
+        &format!("/api/v1/accounts/{}/note", bob.account_id()),
+        &alice.token,
+        "comment=met+at+the+fair",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["note"], "met at the fair");
+    assert_eq!(
+        relationship_with(&h, &alice, &bob).await["note"],
+        "met at the fair"
+    );
+    // Bob doesn't see Alice's note.
+    assert_eq!(relationship_with(&h, &bob, &alice).await["note"], "");
+}
+
+#[tokio::test]
+async fn an_empty_note_removes_it() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    post(
+        &h,
+        &format!("/api/v1/accounts/{}/note", bob.account_id()),
+        &alice.token,
+        "comment=x",
+    )
+    .await;
+    let reply = post(
+        &h,
+        &format!("/api/v1/accounts/{}/note", bob.account_id()),
+        &alice.token,
+        "comment=",
+    )
+    .await;
+    assert_eq!(reply.json()["note"], "");
+    let pod = h.stores.pod(alice.id).unwrap();
+    let settings = brolly_server::social::mastodon_settings(
+        &pod.read_store(),
+        &format!("https://alice.{BASE}/~/"),
+    );
+    assert!(settings.notes.is_empty());
+}
+
+#[tokio::test]
+async fn a_note_over_2000_is_422() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let long = "a".repeat(2001);
+    let reply = post(
+        &h,
+        &format!("/api/v1/accounts/{}/note", bob.account_id()),
+        &alice.token,
+        &format!("comment={long}"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        reply.json()["error"],
+        "Validation failed: Comment is too long (maximum is 2000 characters)"
+    );
+}
+
+async fn notification_kinds(h: &Harness, m: &Member) -> Vec<String> {
+    get(h, "/api/v1/notifications", Some(&m.token))
+        .await
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["type"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn muting_a_thread_drops_its_notifications() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let root = post_status(&h, &alice, "status=root").await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{}/favourite", id_of(&root)),
+        &bob.token,
+        "",
+    )
+    .await;
+    post_status(
+        &h,
+        &bob,
+        &format!("status=@alice+hi&in_reply_to_id={}", id_of(&root)),
+    )
+    .await;
+    let before = notification_kinds(&h, &alice).await;
+    assert!(before.contains(&"favourite".to_string()), "{before:?}");
+    assert!(before.contains(&"mention".to_string()), "{before:?}");
+    let muted = post(
+        &h,
+        &format!("/api/v1/statuses/{}/mute", id_of(&root)),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(muted.status, StatusCode::OK, "{}", muted.body);
+    let after = notification_kinds(&h, &alice).await;
+    assert!(!after.contains(&"favourite".to_string()), "{after:?}");
+    assert!(!after.contains(&"mention".to_string()), "{after:?}");
+}
+
+#[tokio::test]
+async fn a_status_in_a_muted_thread_says_muted() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let root = post_status(&h, &alice, "status=root").await;
+    let reply = post_status(
+        &h,
+        &bob,
+        &format!("status=@alice+hi&in_reply_to_id={}", id_of(&root)),
+    )
+    .await;
+    let muted = post(
+        &h,
+        &format!("/api/v1/statuses/{}/mute", id_of(&reply)),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(muted.status, StatusCode::OK, "{}", muted.body);
+    assert_eq!(muted.json()["muted"], true);
+    for id in [id_of(&root), id_of(&reply)] {
+        let status = get(&h, &format!("/api/v1/statuses/{id}"), Some(&alice.token))
+            .await
+            .json();
+        assert_eq!(status["muted"], true, "{id}");
+    }
+    // Only for the member who muted it.
+    let theirs = get(
+        &h,
+        &format!("/api/v1/statuses/{}", id_of(&root)),
+        Some(&bob.token),
+    )
+    .await
+    .json();
+    assert_eq!(theirs["muted"], false);
+}
+
+#[tokio::test]
+async fn muting_a_thread_you_are_not_in_is_422() {
+    let h = on().await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    let post_ = post_status(&h, &bob, "status=public").await;
+    let reply = post(
+        &h,
+        &format!("/api/v1/statuses/{}/mute", id_of(&post_)),
+        &carol.token,
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        reply.json()["error"],
+        "Validation failed: You are not part of this conversation"
+    );
+}
+
+#[tokio::test]
+async fn unmute_restores_notifications() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let root = post_status(&h, &alice, "status=root").await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{}/favourite", id_of(&root)),
+        &bob.token,
+        "",
+    )
+    .await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{}/mute", id_of(&root)),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert!(notification_kinds(&h, &alice).await.is_empty());
+    let unmuted = post(
+        &h,
+        &format!("/api/v1/statuses/{}/unmute", id_of(&root)),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(unmuted.json()["muted"], false);
+    assert_eq!(notification_kinds(&h, &alice).await, vec!["favourite"]);
+}
+
+#[tokio::test]
+async fn notes_and_thread_mutes_off_are_404() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = post_status(&h, &alice, "status=root").await;
+    for uri in [
+        format!("/api/v1/accounts/{}/note", bob.account_id()),
+        format!("/api/v1/statuses/{}/mute", id_of(&st)),
+        format!("/api/v1/statuses/{}/unmute", id_of(&st)),
+    ] {
+        let reply = post(&h, &uri, &alice.token, "comment=x").await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{uri}");
+        assert_eq!(reply.json(), json!({"error": "Record not found"}));
+    }
+    let relationship = relationship_with(&h, &alice, &bob).await;
+    assert!(relationship.get("languages").is_none());
+    assert_eq!(relationship["note"], "");
+    let status = get(
+        &h,
+        &format!("/api/v1/statuses/{}", id_of(&st)),
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert_eq!(status["muted"], false);
+}

@@ -524,7 +524,7 @@ pub(crate) fn relationship(
         }
         _ => (false, false, false, false),
     };
-    json!({
+    let mut answer = json!({
         "id": other_id,
         "following": following,
         "showing_reblogs": following,
@@ -539,7 +539,22 @@ pub(crate) fn relationship(
         "domain_blocking": false,
         "endorsed": false,
         "note": "",
-    })
+    });
+    // Mastodon Tier 2 (spec 2026-12-18, T10): the note, the follow's
+    // options and whether the viewer endorses them, from the viewer's pod.
+    if state.mastodon_tier_2
+        && let (Some(other), Some(pod)) = (other, pod)
+    {
+        crate::tier_2::relationship_fields(
+            state,
+            viewer,
+            pod,
+            other,
+            following || requested,
+            &mut answer,
+        );
+    }
+    answer
 }
 
 /// `GET /api/v1/accounts/relationships`
@@ -3015,6 +3030,12 @@ pub(crate) async fn notifications_for(
         }
         entries = kept;
     }
+    // Mastodon Tier 2 (spec 2026-12-18, T2, T9): a muted thread's
+    // notifications are dropped here, so the list, by id, the unread count,
+    // streaming and push agree.
+    if state.mastodon_tier_2 {
+        entries = crate::tier_2::drop_muted_threads(state, user, entries).await;
+    }
     entries.sort_by(|a, b| b.id.cmp(&a.id));
     Ok(entries)
 }
@@ -3353,6 +3374,18 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
         .route(
             "/api/v1/bookmarks",
             only(get(crate::mastodon_tier_2::bookmarks), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/accounts/{id}/note",
+            only(post(crate::mastodon_tier_2::account_note), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/statuses/{id}/mute",
+            only(post(crate::mastodon_tier_2::mute_thread), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/statuses/{id}/unmute",
+            only(post(crate::mastodon_tier_2::unmute_thread), &[Method::POST]),
         )
         .route(
             "/api/v1/featured_tags",

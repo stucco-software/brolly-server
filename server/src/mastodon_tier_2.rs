@@ -309,3 +309,215 @@ fn bookmark_target(read: &impl PodRead, doc: &str) -> Option<String> {
         _ => None,
     })
 }
+
+// --- account notes (spec T2) --------------------------------------------------------
+
+/// The longest account note (spec S3, T16).
+pub const MAX_NOTE: usize = 2000;
+
+#[derive(Deserialize, Default)]
+pub struct NoteForm {
+    comment: Option<String>,
+}
+
+/// A form or JSON body, as Mastodon clients send either.
+pub(crate) fn body_of<T: serde::de::DeserializeOwned + Default>(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> T {
+    let json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|c| c.contains("json"));
+    if json {
+        serde_json::from_slice(body).unwrap_or_default()
+    } else {
+        serde_urlencoded::from_bytes(body).unwrap_or_default()
+    }
+}
+
+/// `POST /api/v1/accounts/{id}/note` (spec T2): write, or with an empty
+/// comment remove, the viewer's private note on an account; the
+/// Relationship back.
+pub async fn account_note(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match tier_2_member(&state, &headers, &method, &uri, "write:accounts").await {
+        Ok(user) => user,
+        Err(refused) => return refused,
+    };
+    let Some(other) = crate::mastodon_api::member(&state, &id).await else {
+        return not_found();
+    };
+    let form: NoteForm = body_of(&headers, &body);
+    let comment = form.comment.unwrap_or_default();
+    if comment.chars().count() > MAX_NOTE {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Validation failed: Comment is too long (maximum is 2000 characters)",
+        );
+    }
+    let them = brolly_identity::webid::actor(&other.username, &state.base_domain);
+    let key = tier_2::short_hash(&them);
+    let written = tier_2::update_settings(&state, &user, |s| {
+        s.notes.retain(|n| n.agent != them);
+        if !comment.trim().is_empty() {
+            s.notes.push(brolly_mastodon::settings::AccountNote {
+                key,
+                agent: them.clone(),
+                comment: comment.clone(),
+            });
+        }
+        Ok(())
+    });
+    if let Err(refused) = written {
+        return refused;
+    }
+    let pod = state.stores.pod(user.id).ok();
+    Json(crate::mastodon_api::relationship(
+        &state,
+        &user,
+        pod.as_deref(),
+        &id,
+        Some(&other),
+    ))
+    .into_response()
+}
+
+// --- thread mutes (spec T2) ---------------------------------------------------------
+
+/// How many replies the involvement check walks below a thread's root.
+const THREAD_WALK: usize = 200;
+
+/// `POST /api/v1/statuses/{id}/mute` (spec T2).
+pub async fn mute_thread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(id): Path<String>,
+) -> Response {
+    thread_mute(&state, &headers, &method, &uri, &id, true).await
+}
+
+/// `POST /api/v1/statuses/{id}/unmute` (spec T2).
+pub async fn unmute_thread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(id): Path<String>,
+) -> Response {
+    thread_mute(&state, &headers, &method, &uri, &id, false).await
+}
+
+async fn thread_mute(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    id: &str,
+    on: bool,
+) -> Response {
+    let user = match tier_2_member(state, headers, method, uri, "write:mutes").await {
+        Ok(user) => user,
+        Err(refused) => return refused,
+    };
+    let mut renderer = Renderer::new(state, Some(&user));
+    let (owner, iri, note) = match resolve_status(state, &mut renderer, id).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    let root = tier_2::thread_root(state, &iri, &note).await;
+    if on && !involved(state, &user, &iri, &note, &root).await {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Validation failed: You are not part of this conversation",
+        );
+    }
+    let Some(root_id) = status_id_of(state, &root).await else {
+        return not_found();
+    };
+    let written = tier_2::update_settings(state, &user, |s| {
+        s.thread_mutes.retain(|m| m.status != root);
+        if on {
+            s.thread_mutes.push(brolly_mastodon::settings::ThreadMute {
+                root: root_id.clone(),
+                status: root.clone(),
+            });
+        }
+        Ok(())
+    });
+    if let Err(refused) = written {
+        return refused;
+    }
+    social::emit(
+        state,
+        social::Event::SettingsChanged {
+            member: user.id,
+            filters: false,
+        },
+    );
+    // A fresh renderer: the viewer's thread mutes changed.
+    let mut renderer = Renderer::new(state, Some(&user));
+    answer_status(&mut renderer, &owner, &note).await
+}
+
+/// The status id a local note IRI names.
+pub(crate) async fn status_id_of(state: &AppState, iri: &str) -> Option<String> {
+    let owner = social::owner_of_iri(state, iri).await?;
+    let note_id = status_id::note_id_from_iri(iri)?;
+    status_id::encode(note_id, owner.id)
+}
+
+/// Is the viewer part of the conversation (Mastodon's rule, spec T2)? They
+/// wrote the status, a status above it, or a reply below the root, or the
+/// status mentions them.
+async fn involved(state: &AppState, user: &User, iri: &str, note: &Value, root: &str) -> bool {
+    let me = brolly_identity::webid::actor(&user.username, &state.base_domain);
+    let mine = format!("https://{}.{}/", user.username, state.base_domain);
+    if iri.starts_with(&mine) || root.starts_with(&mine) {
+        return true;
+    }
+    let mentioned = note["tag"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|t| t["type"] == "Mention" && t["href"] == me.as_str());
+    if mentioned {
+        return true;
+    }
+    // Up from the status.
+    let mut parent = note["inReplyTo"].as_str().map(str::to_string);
+    for _ in 0..tier_2::MAX_THREAD_HOPS {
+        let Some(up) = parent.take() else { break };
+        if up.starts_with(&mine) {
+            return true;
+        }
+        parent = crate::mastodon_api::fetch_note(state, &up)
+            .await
+            .and_then(|n| n["inReplyTo"].as_str().map(str::to_string));
+    }
+    // Down from the root, through the reply index.
+    let instance = state.stores.instance();
+    let mut stack = vec![root.to_string()];
+    let mut seen = 0;
+    while let Some(at) = stack.pop() {
+        for reply in brolly_store::index::replies_of(instance, &at) {
+            if reply.starts_with(&mine) {
+                return true;
+            }
+            seen += 1;
+            if seen >= THREAD_WALK {
+                return false;
+            }
+            stack.push(reply);
+        }
+    }
+    false
+}

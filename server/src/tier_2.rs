@@ -361,3 +361,85 @@ pub fn bookmarked(state: &AppState, viewer: &User, note: &str) -> bool {
         Err(_) => false,
     }
 }
+
+/// Tier 2's Relationship fields (spec T10): `note`, `showing_reblogs`,
+/// `notifying`, `languages` and `endorsed`, from the viewer's pod.
+pub fn relationship_fields(
+    state: &AppState,
+    viewer: &User,
+    pod: &brolly_store::resources::Pod,
+    other: &User,
+    following: bool,
+    answer: &mut serde_json::Value,
+) {
+    let read = pod.read_store();
+    let root = social::root_of(state, viewer);
+    let me = webid::actor(&viewer.username, &state.base_domain);
+    let them = webid::actor(&other.username, &state.base_domain);
+    let settings = social::mastodon_settings(&read, &root);
+    if let Some(note) = settings.notes.iter().find(|n| n.agent == them) {
+        answer["note"] = serde_json::json!(note.comment);
+    }
+    if following {
+        let options = follows::options(&read, &me, &them);
+        answer["showing_reblogs"] = serde_json::json!(options.show_reblogs);
+        answer["notifying"] = serde_json::json!(options.notify);
+        answer["languages"] = if options.languages.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(options.languages)
+        };
+    }
+    let endorsed = featured(&read, &root)
+        .endorsements
+        .iter()
+        .any(|e| e.agent == them);
+    answer["endorsed"] = serde_json::json!(endorsed);
+}
+
+/// The notification kinds a thread mute silences (spec T2).
+const THREAD_KINDS: [&str; 6] = ["mention", "favourite", "reblog", "poll", "update", "status"];
+
+/// `entries` without the ones about a status in a thread the member muted
+/// (spec T2). The root is looked up per status, cached per call.
+pub(crate) async fn drop_muted_threads(
+    state: &AppState,
+    user: &User,
+    entries: Vec<crate::mastodon_api::Notification>,
+) -> Vec<crate::mastodon_api::Notification> {
+    let mutes: Vec<String> = match state.stores.pod(user.id) {
+        Ok(pod) => social::mastodon_settings(&pod.read_store(), &social::root_of(state, user))
+            .thread_mutes
+            .into_iter()
+            .map(|m| m.status)
+            .collect(),
+        Err(_) => return entries,
+    };
+    if mutes.is_empty() {
+        return entries;
+    }
+    let mut roots: HashMap<String, String> = HashMap::new();
+    let mut kept = Vec::with_capacity(entries.len());
+    for notification in entries {
+        if let Some(status) = notification.status.as_deref()
+            && THREAD_KINDS.contains(&notification.kind)
+        {
+            let root = match roots.get(status) {
+                Some(root) => root.clone(),
+                None => {
+                    let root = match crate::mastodon_api::fetch_note(state, status).await {
+                        Some(note) => thread_root(state, status, &note).await,
+                        None => status.to_string(),
+                    };
+                    roots.insert(status.to_string(), root.clone());
+                    root
+                }
+            };
+            if mutes.contains(&root) {
+                continue;
+            }
+        }
+        kept.push(notification);
+    }
+    kept
+}
