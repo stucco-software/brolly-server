@@ -1065,3 +1065,48 @@ Plan (a) ends deployable with the switch still off.
   depends on a head that another path moved first. The firehose log
   itself could answer the same question, but only while it is never
   pruned.
+
+## Amendment, 2026-12-18 (plan (b))
+
+Plan (a) shipped steps 1–4, and three later parts landed on the sequence
+before plan (b): one profile (part e), media (4d), and instance moderation
+(2026-12-18). These notes bring steps 5–8 up to date. None of them changes
+the design.
+
+- **A1. The WebID.** H7's "canonical-triples insert" happens through
+  `ingest::ingest_profile` while one profile is on (part e, P3; in
+  production since 2026-12-15), and through `ingest::ingest` when it's off.
+  Either way, it applies only to the owner's `profile/self`. A Solid
+  grantee is `Author::Grantee`: their `profile/self` write changes the
+  record, never the WebID (Decision K, unchanged). A projected write
+  (`Author::Projection`, part e) is never read back into the WebID.
+- **A2. Blobs.** The sequence checks the blobs a write names on every
+  attempt (4d, P7), and the blob index advances inside the announcement
+  transaction. A Solid record body that names a blob gets the same check;
+  H8 adds a row: a blob refusal (`BlobNotFound`, `InvalidMimeType`,
+  `InvalidSize`) is a 422 on Solid, with the name in the body, and the
+  usual 400 on XRPC.
+- **A3. The hold.** Moderation's hold (`/~/moderation/held/`, ADR 0028) is
+  outside `/~/at/`, so the guard classifies it `Open`. Removing a record
+  is an ordinary delete commit, and restoring one is a create, both through
+  `commit_write`, so they go through the sequence once the switch is on.
+  Solid record writes need nothing extra.
+- **A4. Checking Rollout 6's preconditions.** Production Postgres has no
+  public URL, and `brolly-admin` can't open member pods while the server
+  holds their locks. The checks therefore run inside the server, on an
+  admin-only read-only page (`/admin/checks/write-path`): the dirty count,
+  unannounced and unrelocated repos, each pod head against its mirror,
+  pods with no storage root, and record keys under `/~/at/` that the MST
+  lacks. The last one catches the pre-`de645b5` leftovers that Rollout 6's
+  2026-12-14 note says only the pass's rebuild clears.
+- **A5. When to flip.** `ONE_WRITE_PATH` flips in a deploy of its own,
+  after the deploy that turns on media, Mastodon Tier 1 and moderation.
+  Its preconditions are read on the build that's running, it opens a new
+  write surface, and if it goes wrong it should be the only thing that
+  changed.
+- **A6. Rollout 7's pinned tests.** Five recovery-pass tests in
+  `server/tests/xrpc.rs` build their setup through `harness_with_old_path`.
+  They pass with the switch on, so they aren't a flip precondition. They
+  are rebuilt by hand as the first task of step 7.
+- **A7. Step 7's gate** adds a soak time: the flip has run in production
+  for at least 7 days and the readiness page still says Ready.
