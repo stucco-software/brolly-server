@@ -1681,7 +1681,7 @@ async fn perform_write(
         // Media (stage 4d, P7): every blob ref names a blob the pod holds
         // for it, checked under the lock, before anything is committed.
         if state.media_sync {
-            crate::media::verify_writes(state, user, &writes)
+            crate::media::verify_writes(state, user, &writes, crate::record_write::Author::Owner)
                 .await
                 .map_err(|e| match e {
                     crate::media::VerifyError::Refused(e) => WriteError::Refused(e),

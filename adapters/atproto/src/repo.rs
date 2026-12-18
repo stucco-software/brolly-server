@@ -446,6 +446,24 @@ fn names_an_auxiliary(rkey: &str) -> bool {
     rkey.ends_with(".acl") || rkey.ends_with(".meta")
 }
 
+/// Whether `rkey` may key a record in `collection`: the grammar, never an
+/// auxiliary's name, and the lexicon's key type. What a Solid POST's `Slug`
+/// is held to before it names a record (stage 4c, H6); an unusable one is a
+/// hint ignored, not a refusal (Decision E).
+pub fn usable_rkey(collection: &str, rkey: &str) -> bool {
+    let (Ok(collection), Ok(Some(rkey))) = (parse_nsid(collection), parse_rkey(Some(rkey))) else {
+        return false;
+    };
+    record::check_key(&collection, &rkey).is_ok()
+}
+
+/// Whether a TID can key a record in `collection` (`record::check_mintable`
+/// by name): a `literal:self` or `nsid` collection can't be POSTed to
+/// without a usable `Slug` (stage 4c, H6).
+pub fn check_mintable_in(collection: &str) -> Result<(), RepoError> {
+    record::check_mintable(&parse_nsid(collection)?)
+}
+
 /// A record's location in a repo: `collection/rkey`, validated by atrium's
 /// own grammars rather than checked by hand — a hand-rolled approximation
 /// accepts what the network rejects, and that failure is structural and

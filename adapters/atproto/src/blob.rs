@@ -169,6 +169,10 @@ pub struct VerifyCtx<'a> {
     pub profile_refs: &'a [BlobRef],
     /// Which of the refs' CIDs `atproto_record_blobs` already holds (c).
     pub referenced: &'a HashSet<String>,
+    /// Accept (c) only: a Solid grantee's write (stage 4c-b, R6). The
+    /// member's own uploads, published or not, are the member's to attach;
+    /// a grantee attaches only blobs the repo already references.
+    pub referenced_only: bool,
 }
 
 fn store(e: StoreError) -> RepoError {
@@ -198,9 +202,13 @@ pub fn verify(pod: &impl PodRead, refs: &[BlobRef], ctx: &VerifyCtx<'_>) -> Resu
             media::in_media(ctx.root, iri) && media::mark(pod, iri).ok().flatten().is_some()
         });
         // (a) a marked upload; (b) the eligible profile target; (c) already referenced.
+        let marked = marked.filter(|_| !ctx.referenced_only);
+        let profile = (!ctx.referenced_only)
+            .then(|| ctx.profile_refs.iter().find(|p| p.cid == r.cid))
+            .flatten();
         let (stored_type, stored_size) = if let Some((_, blob)) = marked {
             (media_type_of(&blob.media_type).to_string(), blob.byte_size)
-        } else if let Some(p) = ctx.profile_refs.iter().find(|p| p.cid == r.cid) {
+        } else if let Some(p) = profile {
             (p.mime_type.clone(), p.size)
         } else if ctx.referenced.contains(&r.cid) {
             (
@@ -382,6 +390,7 @@ mod verify_tests {
                     root: ROOT,
                     profile_refs: profile,
                     referenced: &referenced,
+                    referenced_only: false,
                 },
             ))
         })
@@ -434,6 +443,35 @@ mod verify_tests {
         let (_dir, pod) = a_pod();
         let r = binary(&pod, "photos/a.png", false);
         check(&pod, &r, &[], &[r.cid.as_str()]).unwrap();
+    }
+
+    #[test]
+    fn referenced_only_accepts_c_alone() {
+        // Stage 4c-b, R6: a grantee attaches only what the repo references.
+        let (_dir, pod) = a_pod();
+        let marked = binary(&pod, "media/01JAAAAAAAAAAAAAAAAAAAAAAA", true);
+        let only = |r: &BlobRef, profile: &[BlobRef], referenced: &[&str]| {
+            let referenced: HashSet<String> = referenced.iter().map(|s| s.to_string()).collect();
+            pod.read(|p| {
+                Ok(verify(
+                    p,
+                    std::slice::from_ref(r),
+                    &VerifyCtx {
+                        root: ROOT,
+                        profile_refs: profile,
+                        referenced: &referenced,
+                        referenced_only: true,
+                    },
+                ))
+            })
+            .unwrap()
+        };
+        assert_eq!(refused(only(&marked, &[], &[])).error(), "BlobNotFound");
+        assert_eq!(
+            refused(only(&marked, std::slice::from_ref(&marked), &[])).error(),
+            "BlobNotFound"
+        );
+        only(&marked, &[], &[marked.cid.as_str()]).unwrap();
     }
 
     #[test]

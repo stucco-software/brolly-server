@@ -276,10 +276,11 @@ pub enum VerifyError {
 
 /// P7 for one attempt's writes, under the member lock: gather (b) and (c),
 /// then `blob::verify` over one pod snapshot.
-pub async fn verify_writes(
+pub(crate) async fn verify_writes(
     state: &crate::AppState,
     user: &brolly_identity::db::User,
     writes: &[brolly_atproto::repo::PlannedWrite],
+    author: crate::record_write::Author,
 ) -> Result<(), VerifyError> {
     use brolly_atproto::blob::{self, BlobRef, VerifyCtx};
     use brolly_atproto::profile as bsky;
@@ -325,6 +326,8 @@ pub async fn verify_writes(
                 root: &root,
                 profile_refs: &profile_refs,
                 referenced: &referenced,
+                // Stage 4c-b, R6: a grantee attaches only (c).
+                referenced_only: author == crate::record_write::Author::Grantee,
             },
         ))
     })

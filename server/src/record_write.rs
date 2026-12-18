@@ -66,6 +66,10 @@ pub const ONE_WRITE_PATH: bool = false;
 pub struct Written {
     pub applied: Applied,
     pub prev_cid: String,
+    /// Each written record resource's new version, by repo path, read inside
+    /// step 6's transaction (4c-b, R11): what a Solid write answers as its
+    /// `ETag`.
+    pub versions: std::collections::HashMap<String, String>,
 }
 
 /// Who is writing (H2: "the acting agent, and whether it is the owner").
@@ -78,6 +82,50 @@ pub(crate) enum Author {
     /// builds from the WebID. Its `profile/self` is never re-read into the
     /// WebID (Decision D).
     Projection,
+    /// A Solid agent the member granted Write (or Append, for a POST) on
+    /// a collection (H7). Signed and announced as the member's; never read
+    /// back into the WebID (Decision K), and attaches only blobs the repo
+    /// already references (4c-b, R6).
+    Grantee,
+}
+
+/// A Solid write to a record position, or a POST to a collection (H6).
+/// Resolved on each attempt's snapshot ([`resolve_solid`]), so a PATCH is
+/// re-applied to the winner of a race, never written over it.
+pub(crate) struct SolidOp {
+    pub(crate) method: SolidMethod,
+    pub(crate) collection: String,
+    /// `None` for a POST, which names its record under the lock.
+    pub(crate) rkey: Option<String>,
+    pub(crate) slug: Option<String>,
+    pub(crate) body: SolidBody,
+    /// `If-Match` and `If-None-Match`: on the record, or for a POST on the
+    /// collection container (R11).
+    pub(crate) preconditions: brolly_solid::conditional::Preconditions,
+    pub(crate) agent: Author,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SolidMethod {
+    Put,
+    Post,
+    Patch,
+    Delete,
+}
+
+pub(crate) enum SolidBody {
+    /// A PUT's body, already admitted (H5).
+    Value(Value),
+    /// A POST's body, admitted once its name is known: Turtle's `<>` is the
+    /// record it names (R11).
+    Bytes {
+        content_type: String,
+        bytes: axum::body::Bytes,
+    },
+    /// A PATCH, applied to each attempt's record graph.
+    Patch(brolly_solid::patch::Prepared),
+    /// A DELETE.
+    None,
 }
 
 /// What a batch writes: the request's planned writes, or (one profile,
@@ -85,6 +133,8 @@ pub(crate) enum Author {
 pub(crate) enum Writes {
     Planned(Vec<PlannedWrite>),
     Built(xrpc::Build),
+    /// A Solid record write (4c-b), resolved on each attempt's snapshot.
+    Solid(SolidOp),
 }
 
 /// How a batch ended, when nothing refused it.
@@ -97,6 +147,10 @@ pub(crate) enum Outcome {
     Unchanged,
     /// The member was dirty before the first attempt; nothing was written.
     Deferred,
+    /// A Solid DELETE of a resource at a record position the repo lacks (a
+    /// leftover from before relocation): removed in one pod write with no
+    /// commit, no event and no dirty row (H6, R4).
+    RemovedUncommitted,
 }
 
 /// An ended batch and the pending mark its build saw (`None` for planned
@@ -105,6 +159,15 @@ pub(crate) enum Outcome {
 pub(crate) struct Ran {
     pub(crate) outcome: Outcome,
     pub(crate) seen: xrpc::Seen,
+    /// A Solid write's record: its name and whether this write made it.
+    pub(crate) named: Option<Named>,
+}
+
+/// What a Solid write named, once resolved.
+#[derive(Debug, Clone)]
+pub(crate) struct Named {
+    pub(crate) rkey: String,
+    pub(crate) created: bool,
 }
 
 /// One batch for the sequence (H2's entry point). Plan (b) adds per-op LDP
@@ -161,6 +224,14 @@ pub(crate) enum Refused {
     /// Storage, the database or the pod failed. [`run`] logs it once,
     /// naming the member.
     Internal(String),
+    /// A Solid write's `If-Match` or `If-None-Match` didn't hold (412).
+    Precondition,
+    /// A Solid body that isn't a record (H5): 415 or 422.
+    Body(brolly_atproto::record_body::BodyRefusal),
+    /// A Solid PATCH that didn't apply to the record (H6).
+    Patch(brolly_solid::patch::PatchError),
+    /// A Solid DELETE of a place that holds nothing (R4): 404.
+    NotFound,
 }
 
 /// The sequence for XRPC's six write routes (H3): the owner's batch, against
@@ -178,10 +249,11 @@ pub async fn write(
     };
     match run(state, user, batch).await.map_err(answer)?.outcome {
         Outcome::Written(written) => Ok(*written),
-        // Only a built batch can be unchanged or deferred.
-        Outcome::Unchanged | Outcome::Deferred => Err(answer(Refused::Internal(
-            "a planned write built nothing".into(),
-        ))),
+        // Only a built batch can be unchanged or deferred, and only a Solid
+        // one removed without a commit.
+        Outcome::Unchanged | Outcome::Deferred | Outcome::RemovedUncommitted => Err(answer(
+            Refused::Internal("a planned write built nothing".into()),
+        )),
     }
 }
 
@@ -216,6 +288,14 @@ fn answer(refused: Refused) -> Response {
             "InternalServerError",
             "the write did not finish and may have landed: check with getRecord before retrying",
         ),
+        // A Solid op's refusals: no XRPC write reaches them.
+        Refused::Precondition | Refused::Body(_) | Refused::Patch(_) | Refused::NotFound => {
+            xrpc::xrpc_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "the write could not be completed",
+            )
+        }
         Refused::Unrelocatable | Refused::Internal(_) => xrpc::xrpc_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalServerError",
@@ -336,6 +416,7 @@ async fn attempts(
                 return Ok(Ran {
                     outcome: Outcome::Deferred,
                     seen: None,
+                    named: None,
                 });
             }
             Ok(false) => {}
@@ -361,6 +442,7 @@ async fn attempts(
         // `Unchanged` and leaves that row for the pass (practically
         // unreachable: the competing writer would have to land exactly the
         // projection).
+        let mut named = None;
         let (writes, seen) = match &batch.writes {
             Writes::Planned(writes) => (writes.clone(), None),
             Writes::Built(build) => match build_in(state, user, &base, *build).await? {
@@ -368,15 +450,44 @@ async fn attempts(
                     return Ok(Ran {
                         outcome: Outcome::Unchanged,
                         seen,
+                        named: None,
                     });
                 }
                 (seen, Some(write)) => (vec![write], seen),
+            },
+            // 4c-b: the Solid op on this attempt's snapshot (H6).
+            Writes::Solid(op) => match resolve_solid(state, user, &pod, &places, &base, op).await? {
+                Resolution::Write {
+                    write,
+                    rkey,
+                    created,
+                } => {
+                    named = Some(Named { rkey, created });
+                    (vec![write], None)
+                }
+                // R4: before step 5, so no dirty row; under the lock this
+                // task already holds, never taking it again.
+                Resolution::Remove { rkey, resource } => {
+                    match remove_uncommitted(Arc::clone(&pod), &places, resource, &base).await? {
+                        PodOutcome::Written(_) => {
+                            return Ok(Ran {
+                                outcome: Outcome::RemovedUncommitted,
+                                seen: None,
+                                named: Some(Named {
+                                    rkey,
+                                    created: false,
+                                }),
+                            });
+                        }
+                        PodOutcome::HeadMoved => continue,
+                    }
+                }
             },
         };
         // Media (stage 4d, P7): every blob ref names a blob the pod holds
         // for it, checked under the lock, before anything is committed.
         if state.media_sync {
-            crate::media::verify_writes(state, user, &writes)
+            crate::media::verify_writes(state, user, &writes, batch.author)
                 .await
                 .map_err(|e| match e {
                     crate::media::VerifyError::Refused(e) => Refused::Repo(e),
@@ -415,21 +526,23 @@ async fn attempts(
                 "a record write found its pod with no storage root; nothing was committed, and an operator must repair the pod"
             );
         }
-        match landed? {
-            PodOutcome::Written => {}
+        let versions = match landed? {
+            PodOutcome::Written(versions) => versions,
             // 7. A client that named the head bought exactly that answer.
             PodOutcome::HeadMoved if batch.swap_commit.is_some() => {
                 return Err(Refused::SwapCommit);
             }
             PodOutcome::HeadMoved => continue,
-        }
+        };
         let written = Written {
             applied,
             prev_cid: base.current.root.clone(),
+            versions,
         };
         let ran = Ran {
             outcome: Outcome::Written(Box::new(written.clone())),
             seen,
+            named,
         };
         let _ = tell.send(ran.clone());
         // 8. Announce.
@@ -456,19 +569,346 @@ pub(crate) async fn projected(
         Ok(Ran {
             outcome: Outcome::Written(_),
             seen,
+            ..
         }) => Ok(xrpc::Built::Written(seen)),
         Ok(Ran {
             outcome: Outcome::Unchanged,
             seen,
+            ..
         }) => Ok(xrpc::Built::Unchanged(seen)),
         Ok(Ran {
             outcome: Outcome::Deferred,
             ..
         }) => Ok(xrpc::Built::Deferred),
+        Ok(Ran {
+            outcome: Outcome::RemovedUncommitted,
+            ..
+        }) => Err(xrpc::BuiltError::Failed(
+            "a projected write removed without a commit".into(),
+        )),
         Err(Refused::NoRepo | Refused::NoKey) => Err(xrpc::BuiltError::NoRepo),
         Err(Refused::Repo(RepoError::InvalidRecord(why))) => Err(xrpc::BuiltError::Invalid(why)),
         Err(other) => Err(xrpc::BuiltError::Failed(format!("{other:?}"))),
     }
+}
+
+/// A Solid write that landed (4c-b, H8's Solid column).
+#[derive(Debug, Clone)]
+pub(crate) struct SolidWritten {
+    pub(crate) rkey: String,
+    /// The record resource's new version, or `None` once removed.
+    pub(crate) etag: Option<String>,
+    /// This write made the record: 201, not 204.
+    pub(crate) created: bool,
+    /// False for H6's no-commit DELETE of a leftover.
+    pub(crate) committed: bool,
+}
+
+/// The sequence for a Solid write to a record position, or a POST to a
+/// collection (H3, H6): the member's commit, signed and announced as the
+/// member's whoever wrote (H7), answered in LDP's shape (H8). The caller has
+/// already checked the member is active, WAC and the quota.
+pub(crate) async fn solid(
+    state: &AppState,
+    user: &User,
+    op: SolidOp,
+) -> Result<SolidWritten, Response> {
+    let collection = op.collection.clone();
+    let batch = Batch {
+        author: op.agent,
+        writes: Writes::Solid(op),
+        swap_commit: None,
+    };
+    let ran = run(state, user, batch).await.map_err(solid_answer)?;
+    let Some(named) = ran.named else {
+        return Err(solid_answer(Refused::Internal(
+            "a Solid write named no record".into(),
+        )));
+    };
+    match ran.outcome {
+        Outcome::Written(written) => {
+            let path = format!("{collection}/{}", named.rkey);
+            Ok(SolidWritten {
+                etag: written.versions.get(&path).cloned(),
+                rkey: named.rkey,
+                created: named.created,
+                committed: true,
+            })
+        }
+        Outcome::RemovedUncommitted => Ok(SolidWritten {
+            rkey: named.rkey,
+            etag: None,
+            created: false,
+            committed: false,
+        }),
+        Outcome::Unchanged | Outcome::Deferred => Err(solid_answer(Refused::Internal(
+            "a Solid write built nothing".into(),
+        ))),
+    }
+}
+
+/// A refusal in LDP's shape (H8's Solid column, 4c-b Task 2.2). A pure
+/// mapping, like [`answer`]: [`run`] logs what is the server's.
+pub(crate) fn solid_answer(refused: Refused) -> Response {
+    use axum::response::IntoResponse;
+    let plain = |status: StatusCode, body: String| (status, body).into_response();
+    match refused {
+        Refused::Repo(RepoError::TooLarge(why)) => plain(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the write is too large: {why}"),
+        ),
+        Refused::Repo(RepoError::Blob(why)) => plain(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("{}: {why}", why.error()),
+        ),
+        Refused::Repo(RepoError::Lexicon(_) | RepoError::Signing(_) | RepoError::Repo(_)) => {
+            plain(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the write could not be completed".into(),
+            )
+        }
+        Refused::Repo(e) => plain(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        Refused::NotARecord(why) => plain(StatusCode::UNPROCESSABLE_ENTITY, why),
+        Refused::Body(why) if why.is_unsupported_type() => {
+            plain(StatusCode::UNSUPPORTED_MEDIA_TYPE, why.to_string())
+        }
+        Refused::Body(why) => plain(StatusCode::UNPROCESSABLE_ENTITY, why.to_string()),
+        Refused::Patch(e) => crate::pod::patch_error(e, true, ""),
+        Refused::Precondition => plain(
+            StatusCode::PRECONDITION_FAILED,
+            "precondition failed".into(),
+        ),
+        Refused::NotFound => plain(StatusCode::NOT_FOUND, "not found".into()),
+        Refused::Concurrent => plain(
+            StatusCode::CONFLICT,
+            "the repository kept changing under this write; try again".into(),
+        ),
+        Refused::Relocating | Refused::Unreadable(_) | Refused::Unrecorded => plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the repository can't take a write right now; try again later".into(),
+        ),
+        Refused::NoStorageRoot => plain(StatusCode::INTERNAL_SERVER_ERROR, NO_STORAGE_ROOT.into()),
+        Refused::Unfinished => plain(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the write did not finish and may have landed; GET it to check before retrying".into(),
+        ),
+        // `SwapCommit` is XRPC's alone: a Solid write names no commit.
+        Refused::SwapCommit
+        | Refused::NoRepo
+        | Refused::NoKey
+        | Refused::Internal(_)
+        | Refused::Unrelocatable => plain(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the write could not be completed".into(),
+        ),
+    }
+}
+
+/// What a Solid op resolved to on one attempt's snapshot.
+enum Resolution {
+    /// One planned write, naming `rkey`; `created` when the base lacks it.
+    Write {
+        write: PlannedWrite,
+        rkey: String,
+        created: bool,
+    },
+    /// H6's no-commit DELETE: the place holds a resource the base lacks.
+    Remove { rkey: String, resource: String },
+}
+
+/// Resolve a Solid op against this attempt's snapshot (4c-b, Task 2.1): its
+/// preconditions, a POST's name, a PATCH applied to the record as the base
+/// holds it, and the planned write. A HeadMoved retry resolves again from
+/// its own snapshot.
+async fn resolve_solid(
+    state: &AppState,
+    user: &User,
+    pod: &Pod,
+    places: &Places,
+    base: &Snapshot,
+    op: &SolidOp,
+) -> Result<Resolution, Refused> {
+    use brolly_solid::conditional::Method;
+    let root: Cid = base
+        .current
+        .root
+        .parse()
+        .map_err(|e| Refused::Internal(format!("the base root is not a CID: {e}")))?;
+    let collection = op.collection.as_str();
+    let in_base = |rkey: String| async move {
+        repo::get_record_entry(repo_blocks(state, user)?, root, collection, &rkey)
+            .await
+            .map_err(|e| match e {
+                RepoError::BadPath(_) | RepoError::InvalidRecord(_) => Refused::Repo(e),
+                other => Refused::Unreadable(other.to_string()),
+            })
+    };
+    let version_of = |resource: &str| {
+        pod.read(|r| r.meta(resource))
+            .map(|meta| meta.map(|m| m.version))
+            .map_err(|e| Refused::Internal(format!("the pod did not read: {e}")))
+    };
+    let validate = brolly_atproto::record::Validate::Optimistic;
+    if op.method == SolidMethod::Post {
+        let container = brolly_atproto::layout::collection_container(&places.root, collection);
+        op.preconditions
+            .check_write(Method::Post, version_of(&container)?.as_deref())
+            .map_err(|_| Refused::Precondition)?;
+        // H6: a usable Slug free in the base and in the pod (an adopted
+        // file there is taken); otherwise a TID past the base's rev.
+        let mut rkey = None;
+        if let Some(slug) = op.slug.as_deref()
+            && repo::usable_rkey(collection, slug)
+            && in_base(slug.to_string()).await?.is_none()
+            && version_of(&ingest::resource_iri(&places.root, collection, slug))?.is_none()
+        {
+            rkey = Some(slug.to_string());
+        }
+        let rkey = match rkey {
+            Some(rkey) => rkey,
+            None => {
+                repo::check_mintable_in(collection).map_err(|e| {
+                    Refused::Repo(RepoError::InvalidRecord(format!(
+                        "{e}. A POST to this collection needs a Slug naming a key its lexicon allows; for a literal:self collection, PUT …/{collection}/self"
+                    )))
+                })?;
+                brolly_atproto::tid::mint_after(&base.current.rev)
+                    .as_str()
+                    .to_string()
+            }
+        };
+        let resource = ingest::resource_iri(&places.root, collection, &rkey);
+        let value = match &op.body {
+            SolidBody::Bytes {
+                content_type,
+                bytes,
+            } => brolly_atproto::record_body::admit_bytes(content_type, bytes, &resource, collection)
+                .map_err(Refused::Body)?,
+            SolidBody::Value(value) => value.clone(),
+            _ => return Err(Refused::Internal("a POST with no body".into())),
+        };
+        let write = PlannedWrite::create(collection, Some(&rkey), &value, validate)
+            .map_err(Refused::Repo)?;
+        return Ok(Resolution::Write {
+            write,
+            rkey,
+            created: true,
+        });
+    }
+    let rkey = op
+        .rkey
+        .clone()
+        .ok_or_else(|| Refused::Internal("a record write with no rkey".into()))?;
+    let resource = ingest::resource_iri(&places.root, collection, &rkey);
+    let entry = in_base(rkey.clone()).await?;
+    // The record's version in the pod; a pod behind its mirror may lack a
+    // record the base holds, which still exists for `If-None-Match: *`
+    // (R11) and matches no tag.
+    let current = match version_of(&resource)? {
+        Some(version) => Some(version),
+        None if entry.is_some() => Some(String::new()),
+        None => None,
+    };
+    let method = match op.method {
+        SolidMethod::Put => Method::Put,
+        SolidMethod::Patch => Method::Patch,
+        SolidMethod::Delete | SolidMethod::Post => Method::Delete,
+    };
+    op.preconditions
+        .check_write(method, current.as_deref())
+        .map_err(|_| Refused::Precondition)?;
+    let created = entry.is_none();
+    match (&op.method, &op.body) {
+        (SolidMethod::Put, SolidBody::Value(value)) => {
+            let write = PlannedWrite::put(collection, &rkey, value, repo::RecordSwap::Any, validate)
+                .map_err(Refused::Repo)?;
+            Ok(Resolution::Write {
+                write,
+                rkey,
+                created,
+            })
+        }
+        (SolidMethod::Patch, SolidBody::Patch(prepared)) => {
+            // H6: the record as the base holds it, or the empty graph.
+            let graph = match &entry {
+                Some((_, value)) => ingest::record_quads(value, &resource)
+                    .map_err(|e| Refused::Unreadable(format!("{resource}: {e}")))?,
+                None => Vec::new(),
+            };
+            let solved = prepared
+                .solve_on(&graph, &resource)
+                .map_err(Refused::Patch)?
+                .into_iter()
+                .map(|q| {
+                    oxigraph_model::Quad::new(
+                        q.subject,
+                        q.predicate,
+                        q.object,
+                        oxigraph_model::GraphName::DefaultGraph,
+                    )
+                })
+                .collect();
+            let value = brolly_atproto::record_body::admit_graph(solved, &resource, collection)
+                .map_err(Refused::Body)?;
+            let write = PlannedWrite::put(collection, &rkey, &value, repo::RecordSwap::Any, validate)
+                .map_err(Refused::Repo)?;
+            Ok(Resolution::Write {
+                write,
+                rkey,
+                created,
+            })
+        }
+        (SolidMethod::Delete, _) => {
+            if entry.is_some() {
+                let write = PlannedWrite::delete(collection, &rkey).map_err(Refused::Repo)?;
+                return Ok(Resolution::Write {
+                    write,
+                    rkey,
+                    created: false,
+                });
+            }
+            if current.is_some() {
+                return Ok(Resolution::Remove { rkey, resource });
+            }
+            Err(Refused::NotFound)
+        }
+        _ => Err(Refused::Internal(
+            "a Solid op whose method and body disagree".into(),
+        )),
+    }
+}
+
+/// H6's no-commit DELETE (R4): one `Pod::write`, under the lock the task
+/// already holds, that removes the resource only while the pod head is what
+/// the snapshot read. `HeadMoved` sends the caller to its next attempt.
+async fn remove_uncommitted(
+    pod: Arc<Pod>,
+    places: &Places,
+    resource: String,
+    base: &Snapshot,
+) -> Result<PodOutcome, Refused> {
+    let (root, expected) = (places.root.clone(), base.pod_head.clone());
+    let done = tokio::task::spawn_blocking(move || {
+        let mut moved = false;
+        let written = pod.write(|w| {
+            if PodSeen::read(&*w)?.key() != expected {
+                moved = true;
+                return Err(StoreError::Invalid("the pod head moved".into()));
+            }
+            ingest::remove_resource(w, &root, &resource)
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
+            Ok(())
+        });
+        match (written, moved) {
+            (_, true) => Ok(PodOutcome::HeadMoved),
+            (Ok(()), false) => Ok(PodOutcome::Written(std::collections::HashMap::new())),
+            (Err(e), false) => Err(Refused::Internal(format!(
+                "a leftover at a record position did not come out: {e}"
+            ))),
+        }
+    })
+    .await;
+    done.unwrap_or(Err(Refused::Unfinished))
 }
 
 /// P2 steps 2–4 on the sequence: the pending mark, the WebID, and the
@@ -825,7 +1265,9 @@ struct PodPlan {
 /// How step 6 ended, when nothing failed.
 #[derive(Debug, PartialEq, Eq)]
 enum PodOutcome {
-    Written,
+    /// Landed, with each written record resource's new version by repo
+    /// path, read inside the transaction (R11).
+    Written(std::collections::HashMap<String, String>),
     HeadMoved,
 }
 
@@ -863,6 +1305,7 @@ enum Abort {
 /// when its closure returns `Ok`, the way `ingest::in_one_write` relies on.
 fn land_in_pod(pod: &Pod, places: &Places, plan: &PodPlan) -> Result<PodOutcome, Refused> {
     let mut aborted = None;
+    let mut versions = std::collections::HashMap::new();
     let written = pod.write(|w| {
         if PodSeen::read(&*w)?.key() != plan.expected {
             aborted = Some(Abort::HeadMoved);
@@ -890,10 +1333,18 @@ fn land_in_pod(pod: &Pod, places: &Places, plan: &PodPlan) -> Result<PodOutcome,
             aborted = Some(Abort::Refused(e));
             return Err(StoreError::Invalid(reason));
         }
+        for op in &plan.ops {
+            if let PodOp::Put { path, .. } = op
+                && let Some((collection, rkey)) = path.split_once('/')
+                && let Some(meta) = w.meta(&ingest::resource_iri(&places.root, collection, rkey))?
+            {
+                versions.insert(path.clone(), meta.version);
+            }
+        }
         head::write(w, &plan.root, &plan.rev)
     });
     match (written, aborted) {
-        (Ok(()), _) => Ok(PodOutcome::Written),
+        (Ok(()), _) => Ok(PodOutcome::Written(versions)),
         (Err(_), Some(Abort::HeadMoved)) => Ok(PodOutcome::HeadMoved),
         (Err(_), Some(Abort::CatchUp(e))) => Err(catch_up_refused(e)),
         (Err(_), Some(Abort::Refused(e))) => Err(pod_refused(e)),
@@ -1553,10 +2004,10 @@ mod tests {
             rev: rev(),
         };
 
-        assert_eq!(
+        assert!(matches!(
             land_in_pod(&pod, &places, &plan).unwrap(),
-            PodOutcome::Written
-        );
+            PodOutcome::Written(_)
+        ));
         let read = pod.read_store();
         assert!(read.meta(&at("stale")).unwrap().is_none(), "pruned");
         for rkey in ["rewritten", "mine"] {
@@ -1658,10 +2109,10 @@ mod tests {
             rev: rev(),
         };
 
-        assert_eq!(
+        assert!(matches!(
             land_in_pod(&pod, &places, &plan).unwrap(),
-            PodOutcome::Written
-        );
+            PodOutcome::Written(_)
+        ));
         let read = pod.read_store();
         assert!(read.meta(&elsewhere).unwrap().is_none(), "pruned");
         assert!(read.meta(&kept).unwrap().is_some());
@@ -1698,10 +2149,10 @@ mod tests {
             rev: rev(),
         };
 
-        assert_eq!(
+        assert!(matches!(
             land_in_pod(&pod, &places, &plan).unwrap(),
-            PodOutcome::Written
-        );
+            PodOutcome::Written(_)
+        ));
         assert_eq!(
             pod.read(|r| r.meta(&same)).unwrap().unwrap().version,
             version
@@ -1815,6 +2266,86 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_sequence_answers_solid_in_ldps_shape() {
+        // 4c-b Task 2.2: H8's Solid column, row by row.
+        use brolly_atproto::record_body::BodyRefusal;
+        let rows: Vec<(Refused, StatusCode)> = vec![
+            (
+                Refused::Repo(RepoError::InvalidRecord("bad".into())),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Refused::Repo(RepoError::BadPath("bad".into())),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Refused::Repo(RepoError::Blob(brolly_atproto::blob::BlobRefused::NotFound {
+                    cid: "bafkrei".into(),
+                })),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Refused::Repo(RepoError::TooLarge("big".into())),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (Refused::NotARecord("x".into()), StatusCode::UNPROCESSABLE_ENTITY),
+            (Refused::Precondition, StatusCode::PRECONDITION_FAILED),
+            (Refused::Concurrent, StatusCode::CONFLICT),
+            (Refused::Relocating, StatusCode::SERVICE_UNAVAILABLE),
+            (Refused::Unreadable("x".into()), StatusCode::SERVICE_UNAVAILABLE),
+            (Refused::Unrecorded, StatusCode::SERVICE_UNAVAILABLE),
+            (Refused::NoStorageRoot, StatusCode::INTERNAL_SERVER_ERROR),
+            (Refused::Unfinished, StatusCode::INTERNAL_SERVER_ERROR),
+            (Refused::NoRepo, StatusCode::INTERNAL_SERVER_ERROR),
+            (Refused::NoKey, StatusCode::INTERNAL_SERVER_ERROR),
+            (Refused::Internal("x".into()), StatusCode::INTERNAL_SERVER_ERROR),
+            (Refused::Unrelocatable, StatusCode::INTERNAL_SERVER_ERROR),
+            (Refused::SwapCommit, StatusCode::INTERNAL_SERVER_ERROR),
+            (Refused::NotFound, StatusCode::NOT_FOUND),
+            (Refused::Body(BodyRefusal::JsonLd), StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (
+                Refused::Body(BodyRefusal::Unsupported("text/plain".into())),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                Refused::Body(BodyRefusal::Malformed("x".into())),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Refused::Patch(brolly_solid::patch::PatchError::Precondition("x".into())),
+                StatusCode::CONFLICT,
+            ),
+        ];
+        for (refused, status) in rows {
+            let shown = format!("{refused:?}");
+            let response = solid_answer(refused);
+            assert_eq!(response.status(), status, "{shown}");
+        }
+        let body = to_bytes(solid_answer(Refused::Unfinished).into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("GET it to check"));
+        let body = to_bytes(
+            solid_answer(Refused::Repo(RepoError::Blob(
+                brolly_atproto::blob::BlobRefused::NotFound {
+                    cid: "bafkrei".into(),
+                },
+            )))
+            .into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("BlobNotFound"));
+        // XRPC never reaches a Solid refusal: an internal error there.
+        for refused in [Refused::Precondition, Refused::NotFound] {
+            let (status, body) = status_and_error(answer(refused)).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(body["error"], "InternalServerError");
+        }
+    }
+
     #[test]
     fn a_catch_up_lands_the_profile_when_one_profile_is_on() {
         // Part e, P3: the sequence's catch-up applies a Bluesky edit an
@@ -1840,10 +2371,10 @@ mod tests {
                 root: "bafyreiexample".into(),
                 rev: rev(),
             };
-            assert_eq!(
+            assert!(matches!(
                 land_in_pod(&pod, &places, &plan).unwrap(),
-                PodOutcome::Written
-            );
+                PodOutcome::Written(_)
+            ));
             let seen = pod
                 .read(|r| {
                     Ok(brolly_solid::profile::read(
