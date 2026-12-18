@@ -11,7 +11,7 @@ use uuid::Uuid;
 /// The switch production flips (P11). As with `ONE_WRITE_PATH` and
 /// `PROFILE_SYNC`, only `main.rs` reads it, into `AppState::media_sync` (and
 /// `brolly-admin agent-account`, which provisions with the server stopped).
-pub const MEDIA_SYNC: bool = false;
+pub const MEDIA_SYNC: bool = true;
 
 // --- the cleanup queue (P9) --------------------------------------------------------
 
