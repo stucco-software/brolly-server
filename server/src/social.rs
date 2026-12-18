@@ -477,6 +477,9 @@ pub struct Renderer<'a> {
     /// The filter context this request renders in (spec T7): `home`,
     /// `public`, `thread`, `account` or `notifications`.
     filter_context: Option<&'static str>,
+    /// Whether a `hide` match is still rendered, annotated (a status asked
+    /// for by id, spec T7).
+    keep_hidden: bool,
     /// Thread roots found this request, by note IRI.
     roots: HashMap<String, String>,
 }
@@ -500,6 +503,7 @@ impl<'a> Renderer<'a> {
             blocked_by: HashMap::new(),
             tier_2: None,
             filter_context: None,
+            keep_hidden: false,
             roots: HashMap::new(),
         }
     }
@@ -508,6 +512,41 @@ impl<'a> Renderer<'a> {
     pub fn in_context(mut self, context: &'static str) -> Self {
         self.filter_context = Some(context);
         self
+    }
+
+    /// Render a `hide` match annotated rather than dropping it (spec T7:
+    /// a status asked for by id).
+    pub fn keeping_hidden(mut self) -> Self {
+        self.keep_hidden = true;
+        self
+    }
+
+    /// The viewer's filters on a note in this renderer's context (spec
+    /// T7): whether one hides it, and the `FilterResult`s. The viewer's own
+    /// notes are never filtered.
+    async fn filter_outcome(&mut self, note: &Value, iri: &str) -> (bool, Vec<Value>) {
+        let Some(context) = self.filter_context else {
+            return (false, Vec::new());
+        };
+        let Some(viewer) = self.viewer.as_ref() else {
+            return (false, Vec::new());
+        };
+        let me = webid::actor(&viewer.username, &self.state.base_domain);
+        if note["attributedTo"].as_str() == Some(me.as_str()) {
+            return (false, Vec::new());
+        }
+        let state = self.state;
+        let filters = match self.viewer_state() {
+            Some(v) if !v.filters.filters.is_empty() => v.filters.clone(),
+            _ => return (false, Vec::new()),
+        };
+        let matched = brolly_mastodon::filter::matching(&filters, context, note, iri, &now_stamp());
+        let hide = matched.iter().any(|m| m.filter.action == "hide");
+        let mut results = Vec::with_capacity(matched.len());
+        for m in &matched {
+            results.push(crate::mastodon_filters::result_json(state, m).await);
+        }
+        (hide, results)
     }
 
     /// The filter context this renderer was given.
@@ -768,6 +807,13 @@ impl<'a> Renderer<'a> {
             ..Default::default()
         };
         self.tier_2_context(note, &mut context).await;
+        if self.state.mastodon_tier_2 {
+            let (hide, filtered) = self.filter_outcome(note, &iri).await;
+            if hide && !self.keep_hidden {
+                return None;
+            }
+            context.filtered = filtered;
+        }
         translate::try_status_with(note, author, &self.state.base_domain, &context)
     }
 

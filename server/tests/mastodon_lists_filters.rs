@@ -670,3 +670,271 @@ async fn filters_off_are_the_stub_and_404() {
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{uri}");
     }
 }
+
+// --- Task 5.3: applying filters ----------------------------------------------------
+
+async fn filter_on(h: &Harness, m: &Member, keyword: &str, context: &[&str], action: &str) {
+    new_filter(
+        h,
+        m,
+        &json!({
+            "title": keyword,
+            "context": context,
+            "filter_action": action,
+            "keywords_attributes": [{"keyword": keyword}],
+        }),
+    )
+    .await;
+}
+
+fn find<'a>(statuses: &'a Value, text: &str) -> Option<&'a Value> {
+    statuses.as_array().unwrap().iter().find(|s| {
+        let s = if s["reblog"].is_object() {
+            &s["reblog"]
+        } else {
+            s
+        };
+        s["content"].as_str().unwrap_or_default().contains(text)
+    })
+}
+
+#[tokio::test]
+async fn warn_annotates_in_home() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    filter_on(&h, &alice, "finale", &["home"], "warn").await;
+    post_status(&h, &bob, "status=the+Finale+was+great").await;
+    post_status(&h, &bob, "status=unrelated").await;
+    let home = get(&h, "/api/v1/timelines/home", Some(&alice.token))
+        .await
+        .json();
+    let warned = find(&home, "Finale").expect("still shown");
+    let filtered = warned["filtered"].as_array().unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["filter"]["title"], "finale");
+    assert_eq!(filtered[0]["keyword_matches"], json!(["finale"]));
+    assert_eq!(filtered[0]["status_matches"], json!([]));
+    let plain = find(&home, "unrelated").unwrap();
+    assert!(
+        plain.get("filtered").is_none() || plain["filtered"] == json!([]),
+        "{plain}"
+    );
+}
+
+#[tokio::test]
+async fn hide_drops_in_home_and_lists() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    let list = new_list(&h, &alice, "title=l").await;
+    add(&h, &alice, &list, &bob).await;
+    filter_on(&h, &alice, "finale", &["home"], "hide").await;
+    post_status(&h, &bob, "status=the+finale").await;
+    post_status(&h, &bob, "status=unrelated").await;
+    let home = get(&h, "/api/v1/timelines/home", Some(&alice.token))
+        .await
+        .json();
+    assert!(!has(&home, "finale"), "{home}");
+    assert!(has(&home, "unrelated"), "{home}");
+    let listed = get(
+        &h,
+        &format!("/api/v1/timelines/list/{list}"),
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert!(!has(&listed, "finale"), "{listed}");
+    assert!(has(&listed, "unrelated"), "{listed}");
+}
+
+#[tokio::test]
+async fn public_context_applies_to_public_and_tag() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    filter_on(&h, &alice, "finale", &["public"], "hide").await;
+    post_status(&h, &bob, "status=the+finale+%23shows").await;
+    let public = get(&h, "/api/v1/timelines/public", Some(&alice.token))
+        .await
+        .json();
+    assert!(!has(&public, "finale"), "{public}");
+    let tag = get(&h, "/api/v1/timelines/tag/shows", Some(&alice.token))
+        .await
+        .json();
+    assert!(!has(&tag, "finale"), "{tag}");
+    // Another viewer, and no viewer, see it.
+    let anonymous = get(&h, "/api/v1/timelines/public", None).await.json();
+    assert!(has(&anonymous, "finale"), "{anonymous}");
+}
+
+#[tokio::test]
+async fn thread_context_applies_to_context_and_status() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    filter_on(&h, &alice, "finale", &["thread"], "hide").await;
+    let root = post_status(&h, &bob, "status=a+show").await;
+    let reply = post_status(
+        &h,
+        &bob,
+        &format!("status=the+finale&in_reply_to_id={}", id_of(&root)),
+    )
+    .await;
+    let context = get(
+        &h,
+        &format!("/api/v1/statuses/{}/context", id_of(&root)),
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert_eq!(context["descendants"], json!([]), "{context}");
+    // By id it is still there, annotated.
+    let one = get(
+        &h,
+        &format!("/api/v1/statuses/{}", id_of(&reply)),
+        Some(&alice.token),
+    )
+    .await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    assert_eq!(one.json()["filtered"][0]["filter"]["filter_action"], "hide");
+}
+
+#[tokio::test]
+async fn account_context() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    filter_on(&h, &alice, "finale", &["account"], "hide").await;
+    post_status(&h, &bob, "status=the+finale").await;
+    post_status(&h, &bob, "status=unrelated").await;
+    let statuses = get(
+        &h,
+        &format!("/api/v1/accounts/{}/statuses", bob.account_id()),
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert!(!has(&statuses, "finale"), "{statuses}");
+    assert!(has(&statuses, "unrelated"), "{statuses}");
+    // Home isn't the account context.
+    follow(&h, &alice, &bob).await;
+    post_status(&h, &bob, "status=another+finale").await;
+    let home = get(&h, "/api/v1/timelines/home", Some(&alice.token))
+        .await
+        .json();
+    assert!(has(&home, "another finale"), "{home}");
+}
+
+#[tokio::test]
+async fn hide_drops_the_notification() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    filter_on(&h, &alice, "finale", &["notifications"], "hide").await;
+    post_status(&h, &bob, "status=%40alice+the+finale").await;
+    post_status(&h, &bob, "status=%40alice+hello").await;
+    let notifications = get(&h, "/api/v1/notifications", Some(&alice.token))
+        .await
+        .json();
+    let mentions: Vec<&Value> = notifications
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["type"] == "mention")
+        .collect();
+    assert_eq!(mentions.len(), 1, "{notifications}");
+    assert!(
+        mentions[0]["status"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("hello")
+    );
+}
+
+#[tokio::test]
+async fn a_boost_is_matched_on_the_boosted_post() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &alice, &bob).await;
+    filter_on(&h, &alice, "finale", &["home"], "hide").await;
+    let carols = post_status(&h, &carol, "status=the+finale").await;
+    let boosted = post(
+        &h,
+        &format!("/api/v1/statuses/{}/reblog", id_of(&carols)),
+        &bob.token,
+        "",
+    )
+    .await;
+    assert_eq!(boosted.status, StatusCode::OK);
+    post_status(&h, &bob, "status=unrelated").await;
+    let home = get(&h, "/api/v1/timelines/home", Some(&alice.token))
+        .await
+        .json();
+    assert!(!has(&home, "finale"), "{home}");
+    assert!(has(&home, "unrelated"), "{home}");
+}
+
+#[tokio::test]
+async fn own_posts_are_never_filtered() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    filter_on(&h, &alice, "finale", &["home", "account", "thread"], "hide").await;
+    // (A member's own posts don't come back to their home; the account and
+    // thread contexts carry the claim.)
+    let mine = post_status(&h, &alice, "status=my+finale").await;
+    let account = get(
+        &h,
+        &format!("/api/v1/accounts/{}/statuses", alice.account_id()),
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert!(has(&account, "my finale"), "{account}");
+    let one = get(
+        &h,
+        &format!("/api/v1/statuses/{}", id_of(&mine)),
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert!(one.get("filtered").is_none() || one["filtered"] == json!([]));
+}
+
+#[tokio::test]
+async fn a_status_filter_matches_that_status() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    let target = post_status(&h, &bob, "status=this+one").await;
+    post_status(&h, &bob, "status=not+this").await;
+    let filter = new_filter(
+        &h,
+        &alice,
+        &json!({"title": "That", "context": ["home"], "filter_action": "warn"}),
+    )
+    .await;
+    let id = filter["id"].as_str().unwrap();
+    post(
+        &h,
+        &format!("/api/v2/filters/{id}/statuses"),
+        &alice.token,
+        &format!("status_id={}", id_of(&target)),
+    )
+    .await;
+    let home = get(&h, "/api/v1/timelines/home", Some(&alice.token))
+        .await
+        .json();
+    let warned = find(&home, "this one").unwrap();
+    assert_eq!(
+        warned["filtered"][0]["status_matches"],
+        json!([target["id"]])
+    );
+    let other = find(&home, "not this").unwrap();
+    assert!(other.get("filtered").is_none() || other["filtered"] == json!([]));
+}

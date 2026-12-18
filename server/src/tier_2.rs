@@ -461,6 +461,62 @@ pub(crate) async fn drop_muted_threads(
     kept
 }
 
+/// Drop the notifications whose status a `hide` filter in the
+/// `notifications` context matches (spec T7), so the list, by id, the
+/// unread count, streaming and push agree. The viewer's own statuses are
+/// never filtered.
+pub(crate) async fn drop_filtered(
+    state: &AppState,
+    user: &User,
+    entries: Vec<crate::mastodon_api::Notification>,
+) -> Vec<crate::mastodon_api::Notification> {
+    let filters = match state.stores.pod(user.id) {
+        Ok(pod) => filters(&pod.read_store(), &social::root_of(state, user)),
+        Err(_) => return entries,
+    };
+    let hiding = filters
+        .filters
+        .iter()
+        .any(|f| f.action == "hide" && f.context.iter().any(|c| c == "notifications"));
+    if !hiding {
+        return entries;
+    }
+    let me = webid::actor(&user.username, &state.base_domain);
+    let now = social::now_stamp();
+    let mut hidden: HashMap<String, bool> = HashMap::new();
+    let mut kept = Vec::with_capacity(entries.len());
+    for notification in entries {
+        if let Some(status) = notification.status.as_deref() {
+            let hide = match hidden.get(status) {
+                Some(hide) => *hide,
+                None => {
+                    let hide = match crate::mastodon_api::fetch_note(state, status).await {
+                        Some(note) if note["attributedTo"].as_str() != Some(me.as_str()) => {
+                            brolly_mastodon::filter::matching(
+                                &filters,
+                                "notifications",
+                                &note,
+                                status,
+                                &now,
+                            )
+                            .iter()
+                            .any(|m| m.filter.action == "hide")
+                        }
+                        _ => false,
+                    };
+                    hidden.insert(status.to_string(), hide);
+                    hide
+                }
+            };
+            if hide {
+                continue;
+            }
+        }
+        kept.push(notification);
+    }
+    kept
+}
+
 /// A follow's options from the request body (spec T2): `reblogs` (default
 /// true), `notify` (default false), `languages[]`. Form or JSON.
 pub fn follow_options_from(headers: &axum::http::HeaderMap, body: &[u8]) -> FollowOptions {

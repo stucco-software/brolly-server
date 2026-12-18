@@ -1173,7 +1173,7 @@ pub async fn public_timeline(
     let mut index = notes.into_iter();
     let rows = timeline::public(&iris, |_| index.next().flatten());
 
-    let mut renderer = crate::social::Renderer::new(&state, viewer.as_ref());
+    let mut renderer = crate::social::Renderer::new(&state, viewer.as_ref()).in_context("public");
     let mut statuses = Vec::with_capacity(rows.len());
     for row in rows {
         // A limited account's posts stay off the public timeline for those
@@ -1283,7 +1283,9 @@ pub async fn status(
     let Ok(pod) = state.stores.pod(user.id) else {
         return not_found();
     };
-    let mut renderer = crate::social::Renderer::new(&state, viewer.as_ref());
+    let mut renderer = crate::social::Renderer::new(&state, viewer.as_ref())
+        .in_context("thread")
+        .keeping_hidden();
     let record = brolly_store::collection::read_record(&pod.read_store(), &iri);
     let Some(note) = record else {
         // With Tier 1 a boost has a status id too (spec T2): the same ULID
@@ -3116,7 +3118,8 @@ pub async fn notifications(
     if forward {
         entries.reverse();
     }
-    let mut renderer = crate::social::Renderer::new(&state, Some(&user));
+    let mut renderer =
+        crate::social::Renderer::new(&state, Some(&user)).in_context("notifications");
     let mut out = Vec::new();
     for notification in entries {
         if out.len() == limit {
@@ -3491,6 +3494,7 @@ pub(crate) async fn notifications_for(
     // streaming and push agree.
     if state.mastodon_tier_2 {
         entries = crate::tier_2::drop_muted_threads(state, user, entries).await;
+        entries = crate::tier_2::drop_filtered(state, user, entries).await;
     }
     entries.sort_by(|a, b| b.id.cmp(&a.id));
     Ok(entries)

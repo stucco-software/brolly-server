@@ -114,7 +114,9 @@ async fn bookmark_or_not(
         Ok(user) => user,
         Err(refused) => return refused,
     };
-    let mut renderer = Renderer::new(state, Some(&user)).in_context("thread");
+    let mut renderer = Renderer::new(state, Some(&user))
+        .in_context("thread")
+        .keeping_hidden();
     // Unbookmarking an unreadable status still removes the bookmark (spec
     // T1), then answers 404.
     let (found, note_iri) = match resolve_status(state, &mut renderer, id).await {

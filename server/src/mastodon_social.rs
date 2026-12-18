@@ -709,7 +709,7 @@ pub async fn tag_timeline(
         window,
         before.as_deref(),
     );
-    let mut renderer = Renderer::new(&state, viewer.as_ref());
+    let mut renderer = Renderer::new(&state, viewer.as_ref()).in_context("public");
     let limits = crate::moderation::limit_filter(&state, viewer.as_ref()).await;
     let mut statuses = Vec::new();
     for (iri, _) in iris {
@@ -773,7 +773,7 @@ pub async fn context(
         Ok(viewer) => viewer,
         Err(refused) => return refused,
     };
-    let mut renderer = Renderer::new(&state, viewer.as_ref());
+    let mut renderer = Renderer::new(&state, viewer.as_ref()).in_context("thread");
     let (_, iri, note) = match resolve_status(&state, &mut renderer, &id).await {
         Ok(found) => found,
         Err(refused) => return refused,
@@ -898,7 +898,7 @@ pub async fn account_statuses(
     let Ok(pod) = state.stores.pod(owner.id) else {
         return not_found();
     };
-    let mut renderer = Renderer::new(&state, viewer.as_ref());
+    let mut renderer = Renderer::new(&state, viewer.as_ref()).in_context("account");
     // A block either way empties the list (spec T11).
     if renderer
         .blocked(&webid::actor(&owner.username, &state.base_domain))

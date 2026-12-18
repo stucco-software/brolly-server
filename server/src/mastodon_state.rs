@@ -236,7 +236,7 @@ pub async fn notification(
     let Some(found) = all.iter().find(|n| n.id == id) else {
         return not_found();
     };
-    let mut renderer = Renderer::new(&state, Some(&user));
+    let mut renderer = Renderer::new(&state, Some(&user)).in_context("notifications");
     match render_notification(&mut renderer, found).await {
         Some(rendered) => Json(rendered).into_response(),
         None => not_found(),

@@ -197,7 +197,6 @@ async fn filter_json(state: &AppState, f: &Filter) -> Value {
 }
 
 /// A `FilterResult` (spec T7) for one match.
-#[allow(dead_code)] // the renderer's, Task 5.3
 pub(crate) async fn result_json(
     state: &AppState,
     m: &brolly_mastodon::filter::Matched<'_>,
@@ -206,15 +205,21 @@ pub(crate) async fn result_json(
     // Mastodon sends the filter without its keywords and statuses here.
     filter["keywords"] = json!([]);
     filter["statuses"] = json!([]);
+    // `status_matches` names the matched statuses by their Mastodon ids.
+    let mut status_matches = Vec::new();
+    for entry in m
+        .statuses
+        .iter()
+        .filter_map(|id| m.filter.statuses.iter().find(|s| s.id == *id))
+    {
+        if let Some(id) = status_id_of(state, &entry.status).await {
+            status_matches.push(id);
+        }
+    }
     json!({
         "filter": filter,
         "keyword_matches": m.keywords,
-        "status_matches": m
-            .statuses
-            .iter()
-            .filter_map(|id| m.filter.statuses.iter().find(|s| s.id == *id))
-            .map(|s| s.status.clone())
-            .collect::<Vec<_>>(),
+        "status_matches": status_matches,
     })
 }
 
@@ -264,7 +269,7 @@ type Bytesish = Body;
 fn keyword_from(attributes: &BTreeMap<String, String>) -> Option<FilterKeyword> {
     let keyword = attributes.get("keyword")?.trim().to_string();
     (!keyword.is_empty()).then(|| FilterKeyword {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: uuid::Uuid::now_v7().to_string(),
         keyword,
         whole_word: attributes
             .get("whole_word")
@@ -696,7 +701,7 @@ pub async fn v2_add_status(
         Err(refused) => return refused,
     };
     let entry = FilterStatus {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: uuid::Uuid::now_v7().to_string(),
         status: iri,
     };
     let added = tier_2::update_filters(&state, &user, |filters| {
@@ -842,7 +847,7 @@ pub async fn v1_create(
         Err(refused) => return refused,
     };
     let keyword = FilterKeyword {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: uuid::Uuid::now_v7().to_string(),
         keyword: phrase.trim().to_string(),
         whole_word: body.flag("whole_word").unwrap_or(true),
     };
