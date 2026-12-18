@@ -22,7 +22,7 @@
 - **Chunk 9, the Bluesky account items.**
 - **Chunk 10, ADR 0030, docs, the suite.**
 
-**Tech Stack:** Rust 2024, axum 0.8 (`ws` already on), oxigraph 0.5, sqlx 0.8, `tokio::sync::broadcast`, `tokio-tungstenite` 0.24 (already a dependency, used by tests). **New crates:** `aes-gcm` (push encryption), `hickory-resolver` (DNS TXT for handles); `hkdf` 0.12 (in the lock) becomes a direct dependency; `p256` 0.14 gains the `ecdh` feature.
+**Tech Stack:** Rust 2024, axum 0.8 (`ws` already on), oxigraph 0.5, sqlx 0.8, `tokio::sync::broadcast`, `tokio-tungstenite` 0.24 (already a dependency, used by tests). **New crates:** `aes-gcm` 0.11, `hkdf` 0.13, `hickory-resolver`; `p256` 0.14 moves from server dev-dependencies to dependencies with `ecdh`; `deny.toml` checked for duplicates.
 
 **Spec:** `docs/specs/2026-12-18-mastodon-tiers-2-3.md`. Read S1–S3 and T10–T12 before Chunk 1, T1, T2 and T6 before Chunk 2, T3 before Chunk 3, T4 before Chunk 4, T5 and T7 before Chunk 5, T8 before Chunk 6, S2 and T13 before Chunk 7, T14 before Chunk 8, T15 before Chunk 9. T9, T11 and T16 apply throughout.
 
@@ -174,7 +174,7 @@
 
 ### Task 3.2: `Update` delivery and processing
 
-**Files:** `server/src/outbox.rs`, `adapters/activitypub/src/processor.rs` (`Update` behind the `tier_2` flag of `process_member_with`; `process_instance_with` updates tag keys), `adapters/mastodon/src/timeline.rs` (conflict 4), every outbox reader's type list (account statuses, search, context).
+**Files:** `server/src/outbox.rs`, `adapters/activitypub/src/processor.rs` (`Update` behind `processor::Flags { undo, update }` (`process_member_with` takes `undo: bool` today); `process_instance_with` updates tag keys), `adapters/mastodon/src/timeline.rs` (conflict 4), every outbox reader's type list (account statuses, search, context).
 
 - [ ] **Tests:** `a_followers_home_shows_the_edited_text`; `a_newly_mentioned_member_receives_the_edit_once`; `an_update_from_a_non_owner_is_refused`; `the_edited_note_shows_once_in_home`; `account_statuses_ignore_update_entries`; `a_public_edit_updates_the_tag_timeline`; `with_tier_2_off_an_update_is_not_processed`.
 - [ ] **Commit:** `feat(activitypub): an Update replaces the note a follower holds (item 5, T3)`
@@ -286,9 +286,9 @@
 
 ### Task 8.1: Keys and subscriptions
 
-**Files:** `server/src/push.rs` (VAPID load-or-create, subscription routes), `server/src/mastodon_oauth.rs` (`push` scope), `server/src/mastodon_api.rs` (caller exposes `token_hash`, conflict 2; `Application.vapid_key`), `adapters/mastodon/src/instance.rs` (`configuration.vapid`), `server/Cargo.toml` (`aes-gcm`, `hkdf`, `p256` `ecdh`).
+**Files:** `server/src/push.rs` (VAPID load-or-create, subscription routes), `server/src/mastodon_api.rs` (caller exposes `token_hash`, conflict 2; `Application.vapid_key`), `adapters/mastodon/src/instance.rs` (`configuration.vapid`), `server/Cargo.toml` (`aes-gcm`, `hkdf`, `p256` `ecdh`).
 
-- [ ] **Tests (`server/tests/mastodon_push.rs`, new):** `the_vapid_key_is_made_once_and_kept`; `subscribe_get_update_delete`; `a_second_subscribe_replaces`; `an_http_endpoint_is_422`; `an_ip_literal_endpoint_is_422`; `a_bad_p256dh_is_422`; `revoking_the_token_deletes_the_subscription`; `the_push_scope_is_required`; `push_off_is_404_and_no_vapid_key_is_advertised`.
+- [ ] **Tests (`server/tests/mastodon_push.rs`, new):** `the_vapid_key_is_made_once_and_kept`; `subscribe_get_update_delete`; `a_second_subscribe_replaces`; `an_http_endpoint_is_422`; `an_ip_literal_endpoint_is_422`; `a_bad_p256dh_is_422`; `revoking_the_token_or_all_tokens_or_suspending_deletes_the_subscription`; `a_dpop_caller_is_refused_push`; `the_push_scope_is_required`; `push_off_is_404_and_no_vapid_key_is_advertised`.
 - [ ] **Commit:** `feat(mastodon): push subscriptions and the instance's VAPID key (item 5, T14)`
 
 ### Task 8.2: Encryption and signing
@@ -349,7 +349,7 @@
 - [ ] **Step 1:** Run, one combination at a time, cleaning `target/debug/incremental` only between runs:
 
 ```bash
-for combo in "0 1 0 0 0 0 0 0 0" "0 1 1 1 1 0 0 0 0" "0 1 1 1 1 1 1 1 1" "1 1 1 1 1 1 1 1 1"; do
+for combo in "0 1 0 0 0 0 0 0 0" "0 1 1 1 1 0 0 0 0" "0 1 1 1 1 1 0 0 0" "0 1 1 1 1 1 1 1 1" "1 1 1 1 1 1 1 1 1"; do
   set -- $combo
   BROLLY_TEST_ONE_WRITE_PATH=$1 BROLLY_TEST_PROFILE_SYNC=$2 BROLLY_TEST_MEDIA_SYNC=$3 \
   BROLLY_TEST_MASTODON_TIER_1=$4 BROLLY_TEST_INSTANCE_MODERATION=$5 \
@@ -363,3 +363,111 @@ done
   `0 1 0 0 0 0 0 0 0` is production today; `0 1 1 1 1 0 0 0 0` production after the big deploy; `0 1 1 1 1 1 1 1 1` these switches on; `1 1 1 1 1 1 1 1 1` everything on.
 - [ ] **Step 2:** Triage. Known flakes (PoolTimedOut, `blob_bytes_count_towards_the_pod_quota`, a Docker outage showing as `SocketNotFoundError` en masse) are rerun singly before being called flakes. After a fix, rerun the whole combination.
 - [ ] **Step 3:** Report to the controller: counts per combination, failures and fixes. Deploying to test.brolly.cc and the operator's live check are the controller's (spec Rollout 2–4).
+
+---
+
+## Review revisions (binding, 2026-12-18)
+
+The spec's "Review revisions" R1–R14 and its minor items override the task
+text above where they differ. What each changes in the tasks:
+
+- **Task 1.1:** the sweep adds every new `AppState` field: `events`,
+  `push_client` and `handle_resolver` (both `Option`, seams behind
+  `test-hooks`), and `streaming: streaming::Connections` (`Default`).
+- **Task 1.2:** `scheduled_statuses.claimed_until timestamptz` (R11);
+  `users.atproto_handle_pending text` with its own unique lower-case partial
+  index (R12).
+- **Task 1.3:** `Event::FiltersChanged` becomes `SettingsChanged { member }`.
+- **Task 2.1:** bookmark resources are named `{created ULID}-{status id}`,
+  and the listing is capped at the newest 5000. Test
+  `bookmark_names_sort_by_time`.
+- **Task 2.5:** featured-tag counts come from the index's tag keys by author
+  (R10). Test `featured_tag_counts_ignore_unlisted`.
+- **Task 3.1:**
+  - Edits run under `member_locks` and go through the new
+    `outbox::deliver_update`. `publish` keeps refusing `Update`; test
+    `a_c2s_update_is_refused`.
+  - Grants are re-run for the note, the history and the attachments, with
+    the `MEDIA_GONE` check (R3). The history's grants come from
+    `read_grants`, and its REST access is `can_read` on the note.
+  - A `PUT` on a held note is 404.
+- **Task 3.2:**
+  - The processor replaces content fields only where a `Create` from the
+    same actor is stored, and stores a standalone `Update` only for newly
+    named recipients (R1).
+  - The note is re-read before each `deliver_locally`.
+  - Tests added: `a_follower_since_compose_does_not_receive_the_edit`,
+    `an_update_after_a_delete_stores_nothing`.
+  - Keep `the_edited_note_shows_once_in_home`, but drop the dedup code
+    (conflict 4), which R1 makes unneeded.
+- **Task 3.3:** the moderation hold also copies every version's
+  attachments. Boosters get `Delivered{Update}` events (R4), tested in
+  Task 7.1.
+- **Task 4.2:**
+  - R5 and R6.
+  - Tests added: `a_c2s_forged_vote_is_refused`,
+    `a_vote_attributed_to_someone_else_is_ignored`,
+    `concurrent_double_votes_count_once`,
+    `a_vote_does_not_change_replies_count`, `a_vote_is_not_a_reply_pointer`,
+    `hide_totals_leaves_replies_count_alone`.
+- **Task 6.2:**
+  - The `SKIP LOCKED` claim, the deterministic note id and the 20 s budget
+    (R11).
+  - Tests added: `a_crash_between_publish_and_delete_does_not_double_post`,
+    `two_concurrent_passes_publish_once`.
+- **Task 7.1:**
+  - `notification_from_entry` replaces `notification_by_id` (R9, conflict
+    6).
+  - Tests added: `an_edit_emits_delivered_update_to_local_boosters`,
+    `a_mute_or_block_change_emits_settings_changed`.
+- **Task 7.2:**
+  - Apex only.
+  - A DPoP caller's connection is re-checked against its token's expiry.
+  - Scopes are checked per event.
+  - Tests added: `a_read_statuses_token_gets_no_notification_frames`,
+    `streaming_on_a_member_subdomain_is_404`,
+    `the_connection_counter_drops_on_disconnect`.
+- **Task 7.3:**
+  - Public payloads are rendered once, anonymously (R9); `public:remote` is
+    empty.
+  - Tests added: `two_viewers_streams_are_isolated`,
+    `a_blocked_authors_post_stays_off_public_and_followed_tag_streams`,
+    `a_private_edit_reaches_only_its_recipients`,
+    `a_mute_mid_connection_applies`.
+- **Task 8.1:**
+  - DPoP callers get 422 (R7).
+  - `revoke_token`, `revoke_all_for_user` and the suspension sweep delete
+    the subscription rows.
+  - The VAPID row is written with `ON CONFLICT DO NOTHING`, then selected.
+  - WHATWG host checks, refusing the base domain and its subdomains.
+  - Test added: `an_endpoint_under_the_base_domain_is_422`.
+- **Task 8.2:** `rs` = 4096 and the `0x02` padding are explicit, against the
+  Appendix A vector.
+- **Task 8.3:**
+  - Per-member bounded queues and a sender pool; the receive loop never
+    awaits I/O (R8).
+  - Scheduled retries, `Retry-After`, a JWT cache per origin.
+  - Send-time host re-check.
+  - Tests added: `an_unreadable_mention_pushes_nothing`,
+    `a_legacy_ip_literal_endpoint_is_refused_at_send_time`,
+    `a_burst_of_events_loses_no_push` (more events than the bus capacity
+    over a slow fake endpoint), `retry_after_is_honoured`.
+- **Task 9.2:**
+  - Verify before the lock, reserve the pending column, PLC, record the
+    operation only after acceptance, then confirm (R12).
+  - The repair reads the local PLC head in one query and emits `#identity`.
+  - Only `updateHandle` is gated; `handle_for` and a grep sweep over every
+    surface that derives a handle (R13).
+  - Disallowed TLDs refused.
+  - Tests added: `a_plc_failure_leaves_no_new_head`,
+    `two_members_racing_for_one_domain_one_wins`,
+    `the_repair_emits_identity`,
+    `with_the_switch_off_get_session_still_shows_the_custom_handle`, one
+    `custom_handle_in_{get_session,create_session,refresh_session,describe_repo,identity_event,oauth_token}`
+    test per surface, and `a_dot_local_handle_is_refused`.
+  - Rename `update_handle_off_is_501` to `update_handle_off_is_501_and_reads_still_honour_the_column`.
+- **Every chunk:** run that chunk's new test files (in the production
+  combination and with its switches on) before the next chunk, not only at
+  Task 10.3.
+- **Task 10.3:** the gate is five combinations, adding `0 1 1 1 1 1 0 0 0`
+  (R14).
