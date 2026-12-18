@@ -382,6 +382,15 @@ impl PlannedWrite {
         })
     }
 
+    /// A delete that holds only while the record is at exactly `swap`'s CID
+    /// (`RecordSwap::MustBe`): what a moderator's removal sends, so the
+    /// version deleted is the version held (item 3, 4c-b Task 1.0).
+    pub fn delete_swap(collection: &str, rkey: &str, swap: RecordSwap) -> Result<Self, RepoError> {
+        let mut write = Self::delete(collection, rkey)?;
+        write.swap = swap;
+        Ok(write)
+    }
+
     /// Whether this write only removes a record. A delete is never refused
     /// for quota (stage 4b, H8): a full pod must be able to shrink.
     pub fn is_delete(&self) -> bool {
@@ -749,8 +758,25 @@ fn validate(write: &PlannedWrite, path: &str, current: Option<Cid>) -> Result<()
         (WriteAction::Delete, _) if current.is_none() => Err(RepoError::Repo(format!(
             "{path} does not exist, and there is nothing to delete"
         ))),
+        (WriteAction::Delete, RecordSwap::MustBe(expected)) if current != Some(*expected) => Err(
+            invalid_swap(path, "it is not at the CID this write required"),
+        ),
         (WriteAction::Delete, _) => Ok(()),
     }
+}
+
+/// The CID a record's block has, from its JSON: the DAG-CBOR of its data
+/// model form, under SHA-256, as [`apply`] writes it. What a caller holding
+/// a record's JSON (not its block) names it by in a `swapRecord`.
+pub fn record_cid(record: &Value) -> Result<Cid, RepoError> {
+    let ipld = crate::data_model::record_from_json(record)
+        .map_err(|e| RepoError::InvalidRecord(e.to_string()))?;
+    let bytes = serde_ipld_dagcbor::to_vec(&ipld)
+        .map_err(|e| RepoError::Repo(format!("a record cannot be encoded: {e}")))?;
+    let digest = sha2::Sha256::digest(&bytes);
+    let mh = atrium_repo::Multihash::wrap(0x12, &digest)
+        .map_err(|e| RepoError::Repo(format!("a record's digest did not wrap: {e}")))?;
+    Ok(Cid::new_v1(atrium_repo::blockstore::DAG_CBOR, mh))
 }
 
 fn invalid_swap(path: &str, why: &str) -> RepoError {
@@ -2106,6 +2132,63 @@ mod tests {
         )
         .await
         .expect("an exact swapRecord proceeds");
+    }
+
+    #[tokio::test]
+    async fn a_delete_with_a_swap_holds_only_at_that_cid() {
+        // 4c-b Task 1.0: a moderator's removal deletes the version it held.
+        let (_dir, manager, user) = fixture();
+        let key = SigningKey::generate();
+        let (root, genesis) = create(blocks(&manager, user), DID, &key).await.unwrap();
+        let applied = apply(
+            blocks(&manager, user),
+            root,
+            &key,
+            vec![a_put("app.bsky.feed.post", "3kaaaaaaaaaaa", "one").unwrap()],
+            &genesis,
+        )
+        .await
+        .unwrap();
+        let real = applied.ops[0].record_cid.unwrap();
+        // The JSON's own CID is the block's.
+        let json = applied.ops[0].record.as_ref().map(crate::data_model::to_json).unwrap();
+        assert_eq!(record_cid(&json).unwrap(), real);
+        let stale = record_cid(&post("other")).unwrap();
+        let refused = apply(
+            blocks(&manager, user),
+            applied.commit,
+            &key,
+            vec![
+                PlannedWrite::delete_swap(
+                    "app.bsky.feed.post",
+                    "3kaaaaaaaaaaa",
+                    RecordSwap::MustBe(stale),
+                )
+                .unwrap(),
+            ],
+            &applied.rev,
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(RepoError::InvalidSwap(_))),
+            "{refused:?}"
+        );
+        apply(
+            blocks(&manager, user),
+            applied.commit,
+            &key,
+            vec![
+                PlannedWrite::delete_swap(
+                    "app.bsky.feed.post",
+                    "3kaaaaaaaaaaa",
+                    RecordSwap::MustBe(real),
+                )
+                .unwrap(),
+            ],
+            &applied.rev,
+        )
+        .await
+        .expect("an exact swap deletes");
     }
 
     #[tokio::test]

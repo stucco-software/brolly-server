@@ -1422,6 +1422,59 @@ async fn a_failed_record_delete_keeps_the_hold_and_the_live_media_and_retries() 
 }
 
 #[tokio::test]
+async fn a_removal_deletes_the_version_it_held_when_an_edit_lands_in_between() {
+    // 4c-b Task 1.0: the member lock is released between the hold and the
+    // delete. An edit landing there makes the delete's swapRecord fail; the
+    // hold is redone from the edited record, and the held copy is the
+    // version that was deleted.
+    let h = on_both().await;
+    let keeper = admin(&h, "keeper").await;
+    let (bob, cookie) = repo_member(&h, "bob").await;
+    create_record(&h, &cookie, RKEY, a_post("the first words")).await;
+    let (router, edit_cookie) = (h.router.clone(), cookie.clone());
+    moderation::seam::between_hold_and_delete(bob.id, 1, move || {
+        let (router, cookie) = (router.clone(), edit_cookie.clone());
+        async move {
+            use tower::ServiceExt;
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/xrpc/com.atproto.repo.putRecord")
+                        .header(header::HOST, BASE)
+                        .header(header::COOKIE, cookie)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "collection": POST_NSID,
+                                "rkey": RKEY,
+                                "record": a_post("the edited words"),
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "the edit lands");
+        }
+    });
+    remove(&h, &keeper, &bob, &record_iri(&bob, RKEY))
+        .await
+        .unwrap();
+    assert_ne!(get_record(&h, &bob, RKEY).await.status, StatusCode::OK);
+    let pod = h.stores.pod(bob.id).unwrap();
+    assert_eq!(
+        brolly_atproto::ingest::read(&pod.read_store(), &held_record(&bob, RKEY)).unwrap()["text"],
+        "the edited words",
+        "the held copy is the version deleted"
+    );
+    let ops = commit_ops(&h).await;
+    let last = ops.last().unwrap();
+    assert_eq!(last.action, brolly_atproto::firehose::Action::Delete);
+}
+
+#[tokio::test]
 async fn a_suspended_authors_record_can_be_removed() {
     let h = on_both().await;
     let keeper = admin(&h, "keeper").await;

@@ -378,36 +378,72 @@ fn exists(state: &AppState, target: &Target) -> Result<bool, ActionError> {
 
 /// Steps 3 and 4: the hold under the member's lock, released, then the
 /// ordinary delete. An `Err` is the detail the row's `error` keeps.
+///
+/// The lock is released between the hold and a record's delete, so a
+/// write can land in that gap. The delete therefore names the held
+/// record's CID (`swapRecord`): when it no longer holds, the hold is
+/// redone from the record as it is now and the delete tried again, up to
+/// `WRITE_ATTEMPTS` times in all (4c-b, Task 1.0). The version deleted is
+/// always the version held.
 async fn remove_steps(state: &AppState, target: &Target, action_id: Uuid) -> Result<(), String> {
     let user = target.user().clone();
-    let plan = HoldPlan::new(state, &user, action_id);
-    // 3. The hold, under the member's lock for this one write. The lock is
-    // released when the write ends: both delete paths below take it
-    // themselves, and it isn't reentrant.
-    let held = {
-        let serial = state.member_locks.lock(user.id).await;
-        let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
-        let target = target.clone();
-        crate::member_locks::finish_holding(serial, async move {
-            tokio::task::spawn_blocking(move || pod.write(|w| plan.write_hold(w, &target)))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())??
-    };
-    #[cfg(feature = "test-hooks")]
-    if let Some(detail) = seam::fail_delete(user.id) {
-        return Err(detail);
+    let mut last = String::new();
+    for _ in 0..crate::xrpc::WRITE_ATTEMPTS {
+        let held = hold(state, &user, target, action_id).await?;
+        #[cfg(feature = "test-hooks")]
+        if let Some(detail) = seam::fail_delete(user.id) {
+            return Err(detail);
+        }
+        #[cfg(feature = "test-hooks")]
+        seam::run_between(user.id).await;
+        // 4. The ordinary delete, as the author.
+        match target {
+            Target::Note { iri, .. } => return delete_note_everywhere(state, &user, iri).await,
+            Target::Record {
+                collection, rkey, ..
+            } => match delete_record(state, &user, collection, rkey, &held).await {
+                Ok(()) => return Ok(()),
+                Err(DeleteFailed::Moved(detail)) => {
+                    tracing::info!(member = %user.username, %collection, %rkey, "the record changed between its hold and its delete; holding it again");
+                    last = detail;
+                }
+                Err(DeleteFailed::Other(detail)) => return Err(detail),
+            },
+        }
     }
-    // 4. The ordinary delete, as the author.
-    match target {
-        Target::Note { iri, .. } => delete_note_everywhere(state, &user, iri).await,
-        Target::Record {
-            collection, rkey, ..
-        } => delete_record(state, &user, collection, rkey, &held.blob_cids).await,
-    }
+    Err(format!(
+        "the record kept changing between its hold and its delete: {last}"
+    ))
+}
+
+/// Step 3: the hold, under the member's lock for this one write. The lock
+/// is released when the write ends: both delete paths take it themselves,
+/// and it isn't reentrant.
+async fn hold(
+    state: &AppState,
+    user: &User,
+    target: &Target,
+    action_id: Uuid,
+) -> Result<Held, String> {
+    let plan = HoldPlan::new(state, user, action_id);
+    let serial = state.member_locks.lock(user.id).await;
+    let pod = state.stores.pod(user.id).map_err(|e| e.to_string())?;
+    let target = target.clone();
+    crate::member_locks::finish_holding(serial, async move {
+        tokio::task::spawn_blocking(move || pod.write(|w| plan.write_hold(w, &target)))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Why a record's delete commit did not land.
+enum DeleteFailed {
+    /// The record is no longer the held version (`InvalidSwap`).
+    Moved(String),
+    Other(String),
 }
 
 /// Step 4 for a note: the author's own delete, then, for a note no carrier
@@ -473,10 +509,16 @@ async fn delete_record(
     user: &User,
     collection: &str,
     rkey: &str,
-    cids: &[String],
-) -> Result<(), String> {
-    let write = brolly_atproto::repo::PlannedWrite::delete(collection, rkey)
-        .map_err(|e| format!("the delete did not plan: {e}"))?;
+    held: &Held,
+) -> Result<(), DeleteFailed> {
+    let swap = match &held.record_cid {
+        Some(cid) => brolly_atproto::repo::RecordSwap::MustBe(cid.parse().map_err(|e| {
+            DeleteFailed::Other(format!("the held record's CID did not parse: {e}"))
+        })?),
+        None => brolly_atproto::repo::RecordSwap::Any,
+    };
+    let write = brolly_atproto::repo::PlannedWrite::delete_swap(collection, rkey, swap)
+        .map_err(|e| DeleteFailed::Other(format!("the delete did not plan: {e}")))?;
     if let Err(response) =
         crate::xrpc::commit_write(state, user, vec![write], crate::xrpc::HeadSwap::Plain, 0).await
     {
@@ -485,8 +527,16 @@ async fn delete_record(
             .await
             .map(|b| String::from_utf8_lossy(&b).to_string())
             .unwrap_or_default();
-        return Err(format!("the delete commit failed: {status} {body}"));
+        let detail = format!("the delete commit failed: {status} {body}");
+        let swap_failed = serde_json::from_str::<Value>(&body)
+            .is_ok_and(|v| v["error"] == "InvalidSwap");
+        return Err(if swap_failed {
+            DeleteFailed::Moved(detail)
+        } else {
+            DeleteFailed::Other(detail)
+        });
     }
+    let cids = &held.blob_cids;
     if !state.media_sync || cids.is_empty() {
         return Ok(());
     }
@@ -557,6 +607,9 @@ struct HoldPlan {
 struct Held {
     /// The removed record's blob CIDs.
     blob_cids: Vec<String>,
+    /// The held record's own CID, which its delete names (`swapRecord`).
+    /// `None` for a note.
+    record_cid: Option<String>,
 }
 
 impl HoldPlan {
@@ -665,6 +718,7 @@ impl HoldPlan {
                 }
                 Ok(Held {
                     blob_cids: Vec::new(),
+                    record_cid: None,
                 })
             }
             Target::Record {
@@ -675,6 +729,9 @@ impl HoldPlan {
             } => {
                 let record = brolly_atproto::ingest::read(&*w, iri)
                     .ok_or_else(|| StoreError::Invalid("the record is gone".into()))?;
+                let record_cid = brolly_atproto::repo::record_cid(&record)
+                    .map_err(|e| StoreError::Invalid(format!("the record has no CID: {e}")))?
+                    .to_string();
                 self.ensure(w, &[&format!("at/{collection}/"), "media/"])?;
                 let held_record = self.held(&format!("at/{collection}/{rkey}"));
                 let quads = brolly_atproto::ingest::record_quads(&record, &held_record)
@@ -695,7 +752,10 @@ impl HoldPlan {
                 }
                 cids.sort();
                 cids.dedup();
-                Ok(Held { blob_cids: cids })
+                Ok(Held {
+                    blob_cids: cids,
+                    record_cid: Some(record_cid),
+                })
             }
         }
     }
@@ -725,7 +785,15 @@ impl HoldPlan {
         marks: &[(String, String)],
     ) -> Result<(), StoreError> {
         if w.meta(to)?.is_some() {
-            if !same_quads(&graph_as(&*w, to, to), quads) {
+            // This action's own copy, from an attempt whose delete found the
+            // record changed (Task 1.0), is replaced by the record as it is
+            // now. Any other held copy is never overwritten.
+            let ours = hold::literal(&*w, to, hold::HELD_BY).as_deref() == Some(&self.action);
+            if ours {
+                if !same_quads(&graph_as(&*w, to, to), quads) {
+                    w.put(to, Content::Rdf(quads))?;
+                }
+            } else if !same_quads(&graph_as(&*w, to, to), quads) {
                 return Err(StoreError::Invalid(format!(
                     "a different held copy is already at {to}"
                 )));
@@ -871,6 +939,50 @@ pub mod seam {
     pub(crate) fn fail_delete(member: Uuid) -> Option<String> {
         let fail = FAIL.lock().unwrap_or_else(|e| e.into_inner());
         fail.as_ref().and_then(|map| map.get(&member).cloned())
+    }
+
+    type Hook = Box<
+        dyn FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send,
+    >;
+
+    static BETWEEN: Mutex<Option<HashMap<Uuid, (usize, Hook)>>> = Mutex::new(None);
+
+    /// Run `hook` in each of `member`'s next `times` removals, between the
+    /// hold and the delete, with the member lock released: a write that
+    /// lands in that gap (4c-b, Task 1.0).
+    pub fn between_hold_and_delete<F, Fut>(member: Uuid, times: usize, mut hook: F)
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if times == 0 {
+            return;
+        }
+        let hook: Hook = Box::new(move || Box::pin(hook()));
+        BETWEEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(member, (times, hook));
+    }
+
+    pub(crate) async fn run_between(member: Uuid) {
+        let taken = BETWEEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|map| map.remove(&member));
+        let Some((times, mut hook)) = taken else {
+            return;
+        };
+        hook().await;
+        if times > 1 {
+            BETWEEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(member, (times - 1, hook));
+        }
     }
 }
 
