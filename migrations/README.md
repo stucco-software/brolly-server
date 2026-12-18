@@ -15,6 +15,7 @@ tracks what applied.
 | `media_*` | `brolly-server` |
 | `reports*` | `brolly-server` |
 | `instance_moderation*` | `brolly-server` |
+| `mastodon_tiers_*` | `brolly-server` (push subscriptions, the VAPID key, the scheduled due-queue) |
 
 ## Rules
 
