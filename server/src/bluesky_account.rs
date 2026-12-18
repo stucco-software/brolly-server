@@ -5,7 +5,7 @@
 /// into AppState::bluesky_account. It gates `updateHandle` and the account
 /// methods' answers alone: every read path honours a custom handle whatever
 /// it says (R13).
-pub const BLUESKY_ACCOUNT: bool = false;
+pub const BLUESKY_ACCOUNT: bool = true;
 
 /// The handle resolver's test seam (spec T15): tests install a map through
 /// `AppState::handle_resolver`. Compiled only with `test-hooks`.
