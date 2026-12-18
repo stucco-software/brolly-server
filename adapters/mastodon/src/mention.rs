@@ -77,6 +77,16 @@ pub fn tag_name(text: &str) -> String {
         .to_lowercase()
 }
 
+/// Is `name` a hashtag by the composer's rule (Tier 2, spec T6): word
+/// characters only, at least one of them not a digit, at most 100?
+pub fn valid_tag(name: &str) -> bool {
+    let name = name.trim_start_matches('#');
+    !name.is_empty()
+        && name.chars().count() <= MAX_TAG
+        && name.chars().all(is_word)
+        && name.chars().any(|c| c.is_alphabetic() || c == '_')
+}
+
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }

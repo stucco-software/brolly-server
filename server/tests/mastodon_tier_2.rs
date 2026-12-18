@@ -887,3 +887,115 @@ async fn follow_options_off_are_ignored_as_today() {
         brolly_activitypub::follows::FollowOptions::default()
     );
 }
+
+// --- Task 2.4: followed tags ------------------------------------------------------------
+
+#[tokio::test]
+async fn follow_a_tag_and_list_it() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let reply = post(&h, "/api/v1/tags/Rust/follow", &alice.token, "").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["following"], true);
+    assert_eq!(
+        reply.json()["name"].as_str().unwrap().to_lowercase(),
+        "rust"
+    );
+    let listed = get(&h, "/api/v1/followed_tags", Some(&alice.token)).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let names: Vec<String> = listed
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_lowercase())
+        .collect();
+    assert_eq!(names, vec!["rust"]);
+    let reply = post(&h, "/api/v1/tags/rust/unfollow", &alice.token, "").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["following"], false);
+    let listed = get(&h, "/api/v1/followed_tags", Some(&alice.token)).await;
+    assert_eq!(listed.json(), json!([]));
+}
+
+#[tokio::test]
+async fn a_followed_tags_public_post_reaches_home() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    post(&h, "/api/v1/tags/rust/follow", &alice.token, "").await;
+    let tagged = post_status(&h, &bob, "status=hello+%23rust").await;
+    post_status(&h, &bob, "status=untagged").await;
+    assert_eq!(home_ids(&h, &alice).await, vec![id_of(&tagged)]);
+}
+
+#[tokio::test]
+async fn a_tag_post_already_in_home_shows_once() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    post(&h, "/api/v1/tags/rust/follow", &alice.token, "").await;
+    let tagged = post_status(&h, &bob, "status=hello+%23rust").await;
+    let own = post_status(&h, &alice, "status=mine+%23rust").await;
+    let home = home_ids(&h, &alice).await;
+    assert_eq!(home.iter().filter(|id| **id == id_of(&tagged)).count(), 1);
+    assert_eq!(home.iter().filter(|id| **id == id_of(&own)).count(), 1);
+}
+
+#[tokio::test]
+async fn a_blocked_authors_tag_post_stays_out() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    post(&h, "/api/v1/tags/rust/follow", &alice.token, "").await;
+    let reply = post(
+        &h,
+        &format!("/api/v1/accounts/{}/block", bob.account_id()),
+        &alice.token,
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    post_status(&h, &bob, "status=hello+%23rust").await;
+    assert!(home_ids(&h, &alice).await.is_empty());
+}
+
+#[tokio::test]
+async fn get_tag_says_following() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let before = get(&h, "/api/v1/tags/rust", Some(&alice.token)).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert_eq!(before.json()["following"], false);
+    post(&h, "/api/v1/tags/rust/follow", &alice.token, "").await;
+    let after = get(&h, "/api/v1/tags/Rust", Some(&alice.token)).await;
+    assert_eq!(after.json()["following"], true);
+    let anonymous = get(&h, "/api/v1/tags/rust", None).await;
+    assert_eq!(anonymous.status, StatusCode::OK);
+    assert!(anonymous.json().get("following").is_none());
+}
+
+#[tokio::test]
+async fn an_invalid_tag_is_404() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let reply = post(&h, "/api/v1/tags/no%20spaces/follow", &alice.token, "").await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let reply = get(&h, "/api/v1/tags/-bad-", Some(&alice.token)).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn followed_tags_off_are_404() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    for uri in ["/api/v1/tags/rust/follow", "/api/v1/tags/rust/unfollow"] {
+        let reply = post(&h, uri, &alice.token, "").await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    for uri in ["/api/v1/followed_tags", "/api/v1/tags/rust"] {
+        let reply = get(&h, uri, Some(&alice.token)).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{uri}");
+    }
+}

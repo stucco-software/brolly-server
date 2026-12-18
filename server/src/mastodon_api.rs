@@ -927,6 +927,24 @@ pub async fn home_timeline(
     // so page two was page one again.
     let inbox = webid::inbox(&user.username, &state.base_domain);
     let limit = page_limit(query.limit);
+    // Mastodon Tier 2 (spec 2026-12-18, T6): the followed tags, and where a
+    // `max_id` naming a tag hit (not an inbox row) pages from.
+    let followed_tags: Vec<String> = if state.mastodon_tier_2 {
+        let root = crate::social::root_of(&state, &user);
+        crate::social::mastodon_settings(&pod.read_store(), &root)
+            .followed_tags
+            .into_iter()
+            .map(|t| t.tag)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tag_cursor = match query.max_id.as_deref() {
+        Some(max_id) if !followed_tags.is_empty() => {
+            crate::mastodon_social::published_of(&state, max_id).await
+        }
+        _ => None,
+    };
     let rows = {
         let read = pod.read_store();
         let boosts = state.mastodon_tier_1;
@@ -936,9 +954,12 @@ pub async fn home_timeline(
         let upper = match query.max_id.as_deref() {
             Some(max_id) => match cursor_for(&window(None), max_id) {
                 Some(cursor) => Some(cursor),
-                // A `max_id` we can't place ends the scroll. Answering page
-                // one again is the loop this fixes.
-                None => return Json(Vec::<Value>::new()).into_response(),
+                None => match &tag_cursor {
+                    Some(cursor) => Some(cursor.clone()),
+                    // A `max_id` we can't place ends the scroll. Answering
+                    // page one again is the loop this fixes.
+                    None => return Json(Vec::<Value>::new()).into_response(),
+                },
             },
             None => None,
         };
@@ -949,7 +970,7 @@ pub async fn home_timeline(
             .as_deref()
             .or(query.since_id.as_deref())
             .and_then(|id| cursor_for(&window(None), id));
-        match lower {
+        let rows = match lower {
             Some(lower) => {
                 let mut newer: Vec<_> = window(upper.as_deref())
                     .into_iter()
@@ -964,12 +985,87 @@ pub async fn home_timeline(
                 newer
             }
             None => timeline::home_with(&read, &inbox, limit, upper.as_deref(), boosts),
+        };
+        // Tier 2 (spec T6): public notes carrying a followed tag, from the
+        // index, not already in the viewer's pod (delivered or their own),
+        // merged by time. At most the newest 400 hits per request.
+        if followed_tags.is_empty() {
+            rows
+        } else {
+            let mut hits: Vec<(String, String)> = Vec::new();
+            for tag in &followed_tags {
+                hits.extend(brolly_store::index::public_note_iris_tagged(
+                    state.stores.instance(),
+                    tag,
+                    TAG_HITS,
+                    upper.as_deref(),
+                ));
+            }
+            hits.sort_by(|a, b| b.1.cmp(&a.1));
+            hits.dedup_by(|a, b| a.0 == b.0);
+            hits.truncate(TAG_HITS);
+            let lower = query
+                .min_id
+                .as_deref()
+                .or(query.since_id.as_deref())
+                .and_then(|id| cursor_for(&rows, id));
+            let own_root = crate::social::root_of(&state, &user);
+            let mut merged = rows;
+            for (iri, published) in hits {
+                if lower
+                    .as_ref()
+                    .is_some_and(|l| published.as_str() <= l.as_str())
+                {
+                    continue;
+                }
+                // Already an inbox row (spec T6): a note delivered to the
+                // viewer is held in their pod outside their own root. Their
+                // own tagged notes aren't inbox rows and do merge.
+                if !iri.starts_with(&own_root)
+                    && brolly_store::collection::read_record(&read, &iri).is_some()
+                {
+                    continue;
+                }
+                merged.push(timeline::Row {
+                    note: Value::String(iri),
+                    author_actor: String::new(),
+                    cursor: published,
+                    boost_of: None,
+                    activity: Value::Null,
+                });
+            }
+            merged.sort_by_key(|row| {
+                std::cmp::Reverse(brolly_mastodon::settings::fixed_width(&row.cursor))
+            });
+            if query.min_id.is_some() {
+                let excess = merged.len().saturating_sub(limit);
+                merged.drain(..excess);
+            } else {
+                merged.truncate(limit);
+            }
+            merged
         }
     };
 
     let mut renderer = crate::social::Renderer::new(&state, Some(&user)).in_context("home");
+    let limits = if followed_tags.is_empty() {
+        crate::moderation::LimitFilter::none()
+    } else {
+        crate::moderation::limit_filter(&state, Some(&user)).await
+    };
     let mut statuses = Vec::with_capacity(rows.len());
-    for row in rows {
+    for mut row in rows {
+        // A followed tag's hit is read now, through the access check.
+        if let Value::String(iri) = &row.note {
+            let Some((owner, note)) = renderer.readable(&iri.clone()).await else {
+                continue;
+            };
+            row.author_actor = webid::actor(&owner.username, &state.base_domain);
+            if limits.hides(&row.author_actor) {
+                continue;
+            }
+            row.note = note;
+        }
         // Mastodon Tier 2 (spec 2026-12-18, T2, T5): the follow's options
         // and exclusive lists.
         if let Some(viewer) = renderer.viewer_state()
@@ -983,6 +1079,9 @@ pub async fn home_timeline(
     }
     Json(statuses).into_response()
 }
+
+/// How many followed-tag hits home reads per request (spec T6).
+const TAG_HITS: usize = 400;
 
 /// The paging cursor of the row a status id names, compared by ULID alone
 /// (spec U5), against each row's note id. `None` when the id doesn't decode
@@ -3462,6 +3561,22 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
         .route(
             "/api/v1/statuses/{id}/unmute",
             only(post(crate::mastodon_tier_2::unmute_thread), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/followed_tags",
+            only(get(crate::mastodon_tier_2::followed_tags), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/tags/{name}",
+            only(get(crate::mastodon_tier_2::get_tag), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/tags/{name}/follow",
+            only(post(crate::mastodon_tier_2::follow_tag), &[Method::POST]),
+        )
+        .route(
+            "/api/v1/tags/{name}/unfollow",
+            only(post(crate::mastodon_tier_2::unfollow_tag), &[Method::POST]),
         )
         .route(
             "/api/v1/featured_tags",

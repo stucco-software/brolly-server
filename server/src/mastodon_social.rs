@@ -664,7 +664,7 @@ fn truthy(value: Option<&str>) -> bool {
 
 /// The `published` of the note a status id names, as the tag timeline's
 /// cursor.
-async fn published_of(state: &AppState, id: &str) -> Option<String> {
+pub(crate) async fn published_of(state: &AppState, id: &str) -> Option<String> {
     let (note_id, owner) = status_id::decode(id)?;
     let owner = db::find_by_id(&state.pool, owner).await.ok().flatten()?;
     let iri = status_id::note_iri(&note_id, &owner.username, &state.base_domain);

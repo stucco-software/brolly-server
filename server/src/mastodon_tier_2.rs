@@ -521,3 +521,201 @@ async fn involved(state: &AppState, user: &User, iri: &str, note: &Value, root: 
     }
     false
 }
+
+// --- followed tags (spec T6) -----------------------------------------------------------
+
+/// How many tags a member may follow (spec S3).
+pub const MAX_FOLLOWED_TAGS: usize = 1000;
+
+/// The `Tag` entity (spec T6), with `following` for the viewer.
+/// A Tag entity. `following` is left out for an anonymous viewer, as
+/// Mastodon does.
+fn tag_json(state: &AppState, name: &str, following: Option<bool>) -> Value {
+    let mut tag = serde_json::json!({
+        "name": name,
+        "url": format!("https://{}/tags/{name}", state.base_domain),
+        "history": [],
+    });
+    if let Some(following) = following {
+        tag["following"] = Value::Bool(following);
+    }
+    tag
+}
+
+/// The tag key of a path segment, or `None` for an invalid tag (404).
+fn tag_key(raw: &str) -> Option<String> {
+    let name = brolly_mastodon::mention::tag_name(raw);
+    brolly_mastodon::mention::valid_tag(&name).then_some(name)
+}
+
+fn follows_tag(state: &AppState, user: &User, tag: &str) -> bool {
+    match state.stores.pod(user.id) {
+        Ok(pod) => social::mastodon_settings(&pod.read_store(), &social::root_of(state, user))
+            .followed_tags
+            .iter()
+            .any(|t| t.tag == tag),
+        Err(_) => false,
+    }
+}
+
+/// `GET /api/v1/tags/{name}` (spec T6).
+pub async fn get_tag(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(name): Path<String>,
+) -> Response {
+    if !state.mastodon_tier_2 || wrong_host(&state, &headers) {
+        return not_found();
+    }
+    let viewer = match crate::mastodon_social::maybe_signed_in(
+        &state, &headers, &method, &uri, None,
+    )
+    .await
+    {
+        Ok(viewer) => viewer,
+        Err(refused) => return refused,
+    };
+    let Some(tag) = tag_key(&name) else {
+        return not_found();
+    };
+    let following = viewer.as_ref().map(|v| follows_tag(&state, v, &tag));
+    Json(tag_json(&state, &tag, following)).into_response()
+}
+
+/// `POST /api/v1/tags/{name}/follow` (spec T6).
+pub async fn follow_tag(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(name): Path<String>,
+) -> Response {
+    tag_follow(&state, &headers, &method, &uri, &name, true).await
+}
+
+/// `POST /api/v1/tags/{name}/unfollow` (spec T6).
+pub async fn unfollow_tag(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(name): Path<String>,
+) -> Response {
+    tag_follow(&state, &headers, &method, &uri, &name, false).await
+}
+
+async fn tag_follow(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    name: &str,
+    on: bool,
+) -> Response {
+    let user = match tier_2_member(state, headers, method, uri, "write:follows").await {
+        Ok(user) => user,
+        Err(refused) => return refused,
+    };
+    let Some(tag) = tag_key(name) else {
+        return not_found();
+    };
+    let now = social::now_stamp();
+    let written = tier_2::update_settings(state, &user, |s| {
+        let held = s.followed_tags.iter().any(|t| t.tag == tag);
+        if on && !held {
+            if s.followed_tags.len() >= MAX_FOLLOWED_TAGS {
+                return Err(limit_reached());
+            }
+            s.followed_tags.insert(
+                0,
+                brolly_mastodon::settings::FollowedTag {
+                    tag: tag.clone(),
+                    created: now,
+                },
+            );
+        } else if !on {
+            s.followed_tags.retain(|t| t.tag != tag);
+        }
+        Ok(())
+    });
+    if let Err(refused) = written {
+        return refused;
+    }
+    social::emit(
+        state,
+        social::Event::SettingsChanged {
+            member: user.id,
+            filters: false,
+        },
+    );
+    Json(tag_json(state, &tag, Some(on))).into_response()
+}
+
+/// A cap exceeded (spec S3, T16).
+pub(crate) fn limit_reached() -> Response {
+    error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Validation failed: Limit reached",
+    )
+}
+
+#[derive(Deserialize, Default)]
+pub struct OffsetQuery {
+    limit: Option<usize>,
+    max_id: Option<usize>,
+}
+
+/// `GET /api/v1/followed_tags` (spec T6): newest first, Link paged.
+pub async fn followed_tags(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Query(query): Query<OffsetQuery>,
+) -> Response {
+    let user = match tier_2_member(&state, &headers, &method, &uri, "read:follows").await {
+        Ok(user) => user,
+        Err(refused) => return refused,
+    };
+    let tags: Vec<String> = match state.stores.pod(user.id) {
+        Ok(pod) => social::mastodon_settings(&pod.read_store(), &social::root_of(&state, &user))
+            .followed_tags
+            .into_iter()
+            .map(|t| t.tag)
+            .collect(),
+        Err(_) => return tier_2::failed(),
+    };
+    let limit = query.limit.unwrap_or(100).clamp(1, 200);
+    paged_by_offset(
+        &state,
+        "/api/v1/followed_tags",
+        tags.iter()
+            .map(|t| tag_json(&state, t, Some(true)))
+            .collect(),
+        query.max_id,
+        limit,
+    )
+}
+
+/// One page of `all`, from offset `start`, with a `Link` to the next.
+pub(crate) fn paged_by_offset(
+    state: &AppState,
+    path: &str,
+    all: Vec<Value>,
+    start: Option<usize>,
+    limit: usize,
+) -> Response {
+    let start = start.unwrap_or(0).min(all.len());
+    let total = all.len();
+    let page: Vec<Value> = all.into_iter().skip(start).take(limit).collect();
+    let next = (start + limit < total).then(|| {
+        format!(
+            "https://{}{path}?limit={limit}&max_id={}",
+            state.base_domain,
+            start + limit
+        )
+    });
+    with_links(Json(page).into_response(), next, None)
+}
