@@ -142,6 +142,21 @@ fn visibility(note: &Value) -> &'static str {
 /// Returns null rather than a default when absent: clients use `language` to
 /// offer translation and to filter, and labelling every undeclared post "en"
 /// would be worse than admitting we do not know.
+/// Is this object a poll vote (Mastodon Tier 2, spec T4)? A `Note` with a
+/// `name`, no `content`, and an `inReplyTo`: the federated shape Mastodon
+/// sends, which never renders as a status.
+pub fn is_vote(object: &Value) -> bool {
+    object["type"] == "Note"
+        && object["name"].is_string()
+        && object.get("content").is_none_or(Value::is_null)
+        && object["inReplyTo"].is_string()
+}
+
+/// A note's language tag, if it carries one (`contentMap`'s first key).
+pub fn note_language(note: &Value) -> Option<String> {
+    language(note).as_str().map(str::to_string)
+}
+
 fn language(note: &Value) -> Value {
     note.get("contentMap")
         .and_then(Value::as_object)

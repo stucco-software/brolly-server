@@ -699,3 +699,191 @@ async fn notes_and_thread_mutes_off_are_404() {
     .json();
     assert_eq!(status["muted"], false);
 }
+
+// --- Task 2.3: follow options ---------------------------------------------------------
+
+async fn follow_with(h: &Harness, follower: &Member, followee: &Member, form: &str) -> Value {
+    let reply = post(
+        h,
+        &format!("/api/v1/accounts/{}/follow", followee.account_id()),
+        &follower.token,
+        form,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "follow: {}", reply.body);
+    reply.json()
+}
+
+async fn home_ids(h: &Harness, m: &Member) -> Vec<String> {
+    get(h, "/api/v1/timelines/home", Some(&m.token)).await.ids()
+}
+
+#[tokio::test]
+async fn follow_with_reblogs_false_hides_their_boosts() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow_with(&h, &alice, &bob, "reblogs=false").await;
+    let own = post_status(&h, &bob, "status=mine").await;
+    let theirs = post_status(&h, &carol, "status=carols").await;
+    let boost = post(
+        &h,
+        &format!("/api/v1/statuses/{}/reblog", id_of(&theirs)),
+        &bob.token,
+        "",
+    )
+    .await;
+    assert_eq!(boost.status, StatusCode::OK, "{}", boost.body);
+    let home = home_ids(&h, &alice).await;
+    assert_eq!(home, vec![id_of(&own)]);
+}
+
+#[tokio::test]
+async fn follow_with_notify_true_gives_status_notifications() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow_with(&h, &alice, &bob, "notify=true").await;
+    let st = post_status(&h, &bob, "status=news").await;
+    // A reply isn't a `status` notification.
+    post_status(
+        &h,
+        &bob,
+        &format!("status=more&in_reply_to_id={}", id_of(&st)),
+    )
+    .await;
+    let notifications = get(
+        &h,
+        "/api/v1/notifications?types[]=status",
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    let list = notifications.as_array().unwrap();
+    assert_eq!(list.len(), 1, "{notifications}");
+    assert_eq!(list[0]["type"], "status");
+    assert_eq!(list[0]["status"]["id"], id_of(&st));
+}
+
+#[tokio::test]
+async fn follow_with_languages_keeps_only_those() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow_with(&h, &alice, &bob, "languages[]=en").await;
+    let en = post_status(&h, &bob, "status=hello&language=en").await;
+    post_status(&h, &bob, "status=hallo&language=de").await;
+    let none = post_status(&h, &bob, "status=plain").await;
+    let home = home_ids(&h, &alice).await;
+    assert_eq!(home, vec![id_of(&none), id_of(&en)]);
+}
+
+#[tokio::test]
+async fn following_again_updates_options_without_a_new_follow() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow_with(&h, &alice, &bob, "").await;
+    let again = follow_with(&h, &alice, &bob, "notify=true&reblogs=false").await;
+    assert_eq!(again["notifying"], true);
+    assert_eq!(again["showing_reblogs"], false);
+    let follows: Vec<String> = members_of(&h, &alice, &alice.outbox())
+        .into_iter()
+        .filter(|a| {
+            brolly_store::collection::record_type(&h.stores.pod(alice.id).unwrap().read_store(), a)
+                .as_deref()
+                == Some("Follow")
+        })
+        .collect();
+    assert_eq!(follows.len(), 1);
+}
+
+#[tokio::test]
+async fn options_survive_a_request_being_accepted() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let locked = call(
+        &h,
+        "PATCH",
+        "/api/v1/accounts/update_credentials",
+        Some(&bob.token),
+        Some("locked=true"),
+    )
+    .await;
+    assert_eq!(locked.status, StatusCode::OK, "{}", locked.body);
+    let requested = follow_with(&h, &alice, &bob, "notify=true").await;
+    assert_eq!(requested["requested"], true);
+    let accepted = post(
+        &h,
+        &format!("/api/v1/follow_requests/{}/authorize", alice.account_id()),
+        &bob.token,
+        "",
+    )
+    .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    let relationship = relationship_with(&h, &alice, &bob).await;
+    assert_eq!(relationship["following"], true);
+    assert_eq!(relationship["notifying"], true);
+}
+
+#[tokio::test]
+async fn the_relationship_reports_the_options() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow_with(
+        &h,
+        &alice,
+        &bob,
+        "reblogs=false&notify=true&languages[]=en&languages[]=fr",
+    )
+    .await;
+    let relationship = relationship_with(&h, &alice, &bob).await;
+    assert_eq!(relationship["showing_reblogs"], false);
+    assert_eq!(relationship["notifying"], true);
+    assert_eq!(relationship["languages"], json!(["en", "fr"]));
+    // JSON bodies too.
+    let reply = post_json(
+        &h,
+        &format!("/api/v1/accounts/{}/follow", bob.account_id()),
+        &alice.token,
+        &json!({"reblogs": true, "notify": false}),
+    )
+    .await;
+    assert_eq!(reply.json()["showing_reblogs"], true);
+    assert_eq!(reply.json()["notifying"], false);
+}
+
+#[tokio::test]
+async fn follow_options_off_are_ignored_as_today() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    let answer = follow_with(&h, &alice, &bob, "reblogs=false&notify=true").await;
+    assert_eq!(answer["showing_reblogs"], true);
+    assert_eq!(answer["notifying"], false);
+    assert!(answer.get("languages").is_none());
+    let theirs = post_status(&h, &carol, "status=carols").await;
+    post(
+        &h,
+        &format!("/api/v1/statuses/{}/reblog", id_of(&theirs)),
+        &bob.token,
+        "",
+    )
+    .await;
+    assert_eq!(
+        home_ids(&h, &alice).await.len(),
+        1,
+        "the boost shows, as today"
+    );
+    let pod = h.stores.pod(alice.id).unwrap();
+    let options =
+        brolly_activitypub::follows::options(&pod.read_store(), &alice.actor(), &bob.actor());
+    assert_eq!(
+        options,
+        brolly_activitypub::follows::FollowOptions::default()
+    );
+}

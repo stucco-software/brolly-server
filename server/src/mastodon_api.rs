@@ -716,8 +716,14 @@ pub async fn follow_account(
     method: Method,
     uri: Uri,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Response {
-    follow_or_unfollow(&state, &headers, &method, &uri, &id, true).await
+    // Mastodon Tier 2 (spec 2026-12-18, T2): the follow's options. Off,
+    // they are ignored, as before.
+    let options = state
+        .mastodon_tier_2
+        .then(|| crate::tier_2::follow_options_from(&headers, &body));
+    follow_or_unfollow_with(&state, &headers, &method, &uri, &id, true, options).await
 }
 
 /// `POST /api/v1/accounts/{id}/unfollow` — Undo the Follow behind the
@@ -744,6 +750,21 @@ async fn follow_or_unfollow(
     uri: &Uri,
     id: &str,
     follow: bool,
+) -> Response {
+    follow_or_unfollow_with(state, headers, method, uri, id, follow, None).await
+}
+
+/// [`follow_or_unfollow`], with a follow's options (Tier 2, spec T2): set
+/// on the viewer's edge, and, when already following or requested, the
+/// only change (no new `Follow`).
+async fn follow_or_unfollow_with(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    id: &str,
+    follow: bool,
+    options: Option<follows::FollowOptions>,
 ) -> Response {
     if wrong_host(state, headers) {
         return not_found();
@@ -836,6 +857,29 @@ async fn follow_or_unfollow(
             return error(StatusCode::INTERNAL_SERVER_ERROR, "Delivery failed");
         }
     }
+    if follow && let Some(options) = options {
+        let held = {
+            let read = pod.read_store();
+            follows::edge(&read, &me, Role::Following, &them).is_some()
+                || follows::edge(&read, &me, Role::Requested, &them).is_some()
+        };
+        if held {
+            if let Err(e) = pod.write(|w| follows::set_options(w, &me, &them, &options)) {
+                tracing::error!(error = %e, "writing the follow's options failed");
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Something went wrong. Try again.",
+                );
+            }
+            crate::social::emit(
+                state,
+                crate::social::Event::SettingsChanged {
+                    member: user.id,
+                    filters: false,
+                },
+            );
+        }
+    }
     Json(relationship(state, &user, Some(&pod), id, Some(&target))).into_response()
 }
 
@@ -923,9 +967,16 @@ pub async fn home_timeline(
         }
     };
 
-    let mut renderer = crate::social::Renderer::new(&state, Some(&user));
+    let mut renderer = crate::social::Renderer::new(&state, Some(&user)).in_context("home");
     let mut statuses = Vec::with_capacity(rows.len());
     for row in rows {
+        // Mastodon Tier 2 (spec 2026-12-18, T2, T5): the follow's options
+        // and exclusive lists.
+        if let Some(viewer) = renderer.viewer_state()
+            && !crate::tier_2::home_keeps(viewer, &row)
+        {
+            continue;
+        }
         if let Some(status) = renderer.timeline_row(&row).await {
             statuses.push(status);
         }
@@ -2874,6 +2925,18 @@ pub(crate) async fn notifications_for(
             }
         }
         if tier_1 {
+            // Mastodon Tier 2 (spec 2026-12-18, T2): who the member follows
+            // with notifications on.
+            let notify: std::collections::HashSet<String> =
+                if state.mastodon_tier_2 && wanted("status") {
+                    follows::edges(&read, &me, Role::Following)
+                        .into_iter()
+                        .filter(|e| follows::options(&read, &me, &e.actor).notify)
+                        .map(|e| e.actor)
+                        .collect()
+                } else {
+                    Default::default()
+                };
             let inbox = webid::inbox(&user.username, &state.base_domain);
             let own_notes = format!("https://{}.{}/~/notes/", user.username, state.base_domain);
             let entries = brolly_store::collection::timeline(
@@ -2884,13 +2947,14 @@ pub(crate) async fn notifications_for(
                 None,
             );
             for entry in entries {
-                let kind = match entry.activity_type.as_str() {
+                let mut kind = match entry.activity_type.as_str() {
                     "Create" => "mention",
                     "Like" => "favourite",
                     "Announce" => "reblog",
                     _ => continue,
                 };
-                if !wanted(kind) {
+                let maybe_status = kind == "mention" && !notify.is_empty();
+                if !wanted(kind) && !maybe_status {
                     continue;
                 }
                 let Some(activity) = brolly_store::collection::read_record(&read, &entry.activity)
@@ -2905,13 +2969,25 @@ pub(crate) async fn notifications_for(
                 }
                 let status = if kind == "mention" {
                     let note = &activity["object"];
+                    // Votes are never statuses (Tier 2, spec T4).
+                    if brolly_mastodon::translate::is_vote(note) {
+                        continue;
+                    }
                     let names_me = note["tag"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .any(|t| t["type"] == "Mention" && t["href"] == me.as_str());
-                    if !names_me {
-                        continue;
+                    if !names_me || !wanted("mention") {
+                        // Tier 2 (spec T2): a post by someone followed with
+                        // notifications on, not a reply, is a `status`.
+                        if notify.contains(actor)
+                            && note.get("inReplyTo").is_none_or(Value::is_null)
+                        {
+                            kind = "status";
+                        } else {
+                            continue;
+                        }
                     }
                     note["id"].as_str().map(str::to_string)
                 } else {

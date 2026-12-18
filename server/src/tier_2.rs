@@ -443,3 +443,70 @@ pub(crate) async fn drop_muted_threads(
     }
     kept
 }
+
+/// A follow's options from the request body (spec T2): `reblogs` (default
+/// true), `notify` (default false), `languages[]`. Form or JSON.
+pub fn follow_options_from(headers: &axum::http::HeaderMap, body: &[u8]) -> FollowOptions {
+    let json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|c| c.contains("json"));
+    let truthy = |v: &str| matches!(v, "true" | "1" | "on");
+    if json {
+        let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        let flag = |name: &str, default: bool| match &value[name] {
+            serde_json::Value::Bool(b) => *b,
+            serde_json::Value::String(s) => truthy(s),
+            _ => default,
+        };
+        let mut languages: Vec<String> = value["languages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str().map(str::to_string))
+            .collect();
+        languages.sort();
+        languages.dedup();
+        return FollowOptions {
+            show_reblogs: flag("reblogs", true),
+            notify: flag("notify", false),
+            languages,
+        };
+    }
+    let text = std::str::from_utf8(body).ok();
+    let one = |name: &str| crate::mastodon_api::repeated(text, name).into_iter().next();
+    let mut languages = crate::mastodon_api::repeated(text, "languages");
+    languages.retain(|l| !l.is_empty());
+    languages.sort();
+    languages.dedup();
+    FollowOptions {
+        show_reblogs: one("reblogs").is_none_or(|v| truthy(&v)),
+        notify: one("notify").is_some_and(|v| truthy(&v)),
+        languages,
+    }
+}
+
+/// Does home keep this row, under the viewer's follow options and
+/// exclusive lists (spec T2, T5)?
+pub fn home_keeps(viewer: &ViewerState, row: &brolly_mastodon::timeline::Row) -> bool {
+    if viewer.in_exclusive_list(&row.author_actor) {
+        return false;
+    }
+    let options = viewer.options_for(&row.author_actor);
+    if row.boost_of.is_some() {
+        return options.show_reblogs;
+    }
+    language_kept(&options, &row.note)
+}
+
+/// Is `note` in one of the follow's languages (or the list empty, or the
+/// note without a language)?
+pub fn language_kept(options: &FollowOptions, note: &serde_json::Value) -> bool {
+    if options.languages.is_empty() {
+        return true;
+    }
+    match brolly_mastodon::translate::note_language(note) {
+        Some(language) => options.languages.contains(&language),
+        None => true,
+    }
+}
