@@ -25,6 +25,7 @@ pub mod appview;
 pub mod atproto_identity;
 pub mod atproto_oauth;
 pub mod auth;
+pub mod bluesky_account;
 pub mod client_metadata;
 pub mod consent;
 mod follow_lifecycle;
@@ -44,14 +45,17 @@ pub mod pod;
 pub mod profile;
 pub mod profile_sync;
 pub mod provision;
+pub mod push;
 pub mod ratelimit;
 pub mod record_write;
 pub mod recovery;
 pub mod relay;
 pub mod send_file;
 pub mod social;
-mod solid_records;
 pub mod solid_oidc;
+mod solid_records;
+pub mod streaming;
+pub mod tier_2;
 pub mod tls;
 pub mod upload;
 pub mod xrpc;
@@ -156,6 +160,34 @@ pub struct AppState {
     /// `BROLLY_TEST_INSTANCE_MODERATION=1`. Never a global: the hold's
     /// enforcement points read it from here.
     pub instance_moderation: bool,
+    /// Whether Mastodon Tier 2 answers (spec 2026-12-18, S1). `main` sets
+    /// it from [`tier_2::MASTODON_TIER_2`] AND Tier 1; tests from
+    /// `BROLLY_TEST_MASTODON_TIER_2=1`.
+    pub mastodon_tier_2: bool,
+    /// Whether the streaming WebSocket answers (spec 2026-12-18, T13).
+    /// `main` sets it from [`streaming::MASTODON_STREAMING`] AND Tier 1.
+    pub mastodon_streaming: bool,
+    /// Whether Web Push answers and its worker runs (spec 2026-12-18,
+    /// T14). `main` sets it from [`push::MASTODON_PUSH`] AND Tier 1.
+    pub mastodon_push: bool,
+    /// Whether `updateHandle` and the account methods' answers are on (spec
+    /// 2026-12-18, T15). `main` sets it from
+    /// [`bluesky_account::BLUESKY_ACCOUNT`]. Reads honour a custom handle
+    /// whatever it says (R13).
+    pub bluesky_account: bool,
+    /// The in-process bus of social event pointers (spec 2026-12-18, S2):
+    /// always present; producers send only with streaming or push on.
+    pub events: tokio::sync::broadcast::Sender<social::Event>,
+    /// The live streaming connections (spec T13's limits).
+    pub streaming: streaming::Connections,
+    /// The push transport tests install (spec T14's seam); `None` sends
+    /// through the hardened HTTP client.
+    #[cfg(feature = "test-hooks")]
+    pub push_client: Option<std::sync::Arc<dyn push::seam::Client>>,
+    /// The handle resolver tests install (spec T15's seam); `None` resolves
+    /// through DNS and the hardened HTTP client.
+    #[cfg(feature = "test-hooks")]
+    pub handle_resolver: Option<std::sync::Arc<dyn bluesky_account::seam::Resolve>>,
     /// The limited accounts, cached for thirty seconds (spec M6). See
     /// [`moderation::limited`].
     pub limited_cache: moderation::LimitedCache,

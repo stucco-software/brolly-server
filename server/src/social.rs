@@ -22,6 +22,72 @@ use crate::AppState;
 /// test.brolly.cc with Phanpy, Elk and Ivory.
 pub const MASTODON_TIER_1: bool = false;
 
+// --- the event bus (spec 2026-12-18, S2) -----------------------------------------
+
+/// One social event, a pointer and never content (spec 2026-12-18, S2):
+/// every consumer re-renders through the REST path, as its viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// An activity landed in a member's inbox (after the pod write).
+    Delivered {
+        recipient: uuid::Uuid,
+        activity: String,
+        kind: Kind,
+        received: String,
+    },
+    /// A public note was indexed: the public and tag streams.
+    Public {
+        note: String,
+        author: String,
+        tags: Vec<String>,
+        has_media: bool,
+    },
+    /// A status was deleted: `id` is the status id; `recipients` the
+    /// members whose inboxes held it (`None`: public, every stream).
+    Deleted {
+        id: String,
+        recipients: Option<Vec<uuid::Uuid>>,
+    },
+    /// A status was edited (T3).
+    Edited {
+        note: String,
+        recipients: Option<Vec<uuid::Uuid>>,
+    },
+    /// A member's filters, mutes, blocks, lists or follow options changed
+    /// (R9's `SettingsChanged`); `filters` when the filters did.
+    SettingsChanged { member: uuid::Uuid, filters: bool },
+    /// A follow or request arrived (the follows graph, not the inbox).
+    Followed {
+        recipient: uuid::Uuid,
+        follower: String,
+        pending: bool,
+    },
+    /// A moderation warning or an admin report notification.
+    Notice {
+        recipient: uuid::Uuid,
+        notification_id: String,
+    },
+}
+
+/// What kind of activity a [`Event::Delivered`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Create,
+    Like,
+    Announce,
+    Update,
+    Vote,
+    Other,
+}
+
+/// How many events the bus holds for a slow receiver (spec S2).
+pub const EVENTS_CAPACITY: usize = 4096;
+
+/// A new bus (spec S2): `main.rs` makes one, and so does every test state.
+pub fn events() -> tokio::sync::broadcast::Sender<Event> {
+    tokio::sync::broadcast::channel(EVENTS_CAPACITY).0
+}
+
 /// One active member as the directory sees them (spec T10): what the
 /// listing, its two orders and display-name search read, from their pod.
 #[derive(Debug, Clone)]

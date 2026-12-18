@@ -80,6 +80,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let instance_moderation = brolly_server::moderation::INSTANCE_MODERATION;
     tracing::info!(instance_moderation, "instance moderation");
 
+    // Tiers 2–3 and the Bluesky account items (spec 2026-12-18, S1), read
+    // once. The three Mastodon switches need Tier 1: they render through its
+    // path and filter through its blocks and mutes.
+    let mastodon_tier_2 = brolly_server::tier_2::MASTODON_TIER_2 && mastodon_tier_1;
+    tracing::info!(mastodon_tier_2, "Mastodon Tier 2");
+    let mastodon_streaming = brolly_server::streaming::MASTODON_STREAMING && mastodon_tier_1;
+    tracing::info!(mastodon_streaming, "Mastodon streaming");
+    let mastodon_push = brolly_server::push::MASTODON_PUSH && mastodon_tier_1;
+    tracing::info!(mastodon_push, "Mastodon Web Push");
+    let bluesky_account = brolly_server::bluesky_account::BLUESKY_ACCOUNT;
+    tracing::info!(bluesky_account, "Bluesky account items");
+
     let data_dir = std::env::var("BROLLY_DATA_DIR").unwrap_or_else(|_| "data".to_string());
     // The ATProto layout's guard installed (stage 4c, H0).
     let stores = brolly_server::open_stores(
@@ -239,6 +251,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mastodon_tier_1,
         // Instance moderation's switch (spec M10).
         instance_moderation,
+        mastodon_tier_2,
+        mastodon_streaming,
+        mastodon_push,
+        bluesky_account,
+        events: brolly_server::social::events(),
+        streaming: Default::default(),
+        #[cfg(feature = "test-hooks")]
+        push_client: None,
+        #[cfg(feature = "test-hooks")]
+        handle_resolver: None,
         limited_cache: Default::default(),
         directory: brolly_server::social::Directory::default(),
         max_blob_bytes,

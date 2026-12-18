@@ -40,6 +40,73 @@ pub async fn harness(tier_1: bool) -> Harness {
 /// The app with both switches named by the test: Tier 1 and instance
 /// moderation (spec 2026-12-18).
 pub async fn harness_with(tier_1: bool, moderation: bool) -> Harness {
+    harness_switched(Switches {
+        tier_1,
+        moderation,
+        ..Switches::from_env()
+    })
+    .await
+}
+
+/// Every switch a harness names (spec 2026-12-18, S1).
+#[derive(Debug, Clone, Copy)]
+pub struct Switches {
+    pub tier_1: bool,
+    pub moderation: bool,
+    pub tier_2: bool,
+    pub streaming: bool,
+    pub push: bool,
+    pub bluesky: bool,
+}
+
+impl Switches {
+    /// What the environment says, as before.
+    pub fn from_env() -> Self {
+        Switches {
+            tier_1: brolly_test_support::mastodon_tier_1(),
+            moderation: brolly_test_support::instance_moderation(),
+            tier_2: brolly_test_support::mastodon_tier_2(),
+            streaming: brolly_test_support::mastodon_streaming(),
+            push: brolly_test_support::mastodon_push(),
+            bluesky: brolly_test_support::bluesky_account(),
+        }
+    }
+
+    /// Tier 1 and Tier 2 on, moderation from the environment, the rest off.
+    pub fn tier_2() -> Self {
+        Switches {
+            tier_1: true,
+            moderation: brolly_test_support::instance_moderation(),
+            tier_2: true,
+            streaming: false,
+            push: false,
+            bluesky: false,
+        }
+    }
+
+    /// Tier 1 on, every Tiers 2–3 switch off: today's answers.
+    pub fn off() -> Self {
+        Switches {
+            tier_1: true,
+            moderation: brolly_test_support::instance_moderation(),
+            tier_2: false,
+            streaming: false,
+            push: false,
+            bluesky: false,
+        }
+    }
+}
+
+/// The app with every switch named by the test.
+pub async fn harness_switched(switches: Switches) -> Harness {
+    let Switches {
+        tier_1,
+        moderation,
+        tier_2,
+        streaming,
+        push,
+        bluesky,
+    } = switches;
     let db = brolly_test_support::postgres().await;
     db::MIGRATOR.run(&db.pool).await.expect("migrations");
     let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
@@ -65,6 +132,14 @@ pub async fn harness_with(tier_1: bool, moderation: bool) -> Harness {
         media_sync: brolly_test_support::media_sync(),
         mastodon_tier_1: tier_1,
         instance_moderation: moderation,
+        mastodon_tier_2: tier_2 && tier_1,
+        mastodon_streaming: streaming && tier_1,
+        mastodon_push: push && tier_1,
+        bluesky_account: bluesky,
+        events: brolly_server::social::events(),
+        streaming: Default::default(),
+        push_client: None,
+        handle_resolver: None,
         limited_cache: Default::default(),
         directory: Default::default(),
         max_blob_bytes: brolly_domain::media::DEFAULT_MAX_BLOB_BYTES,
@@ -113,9 +188,33 @@ impl Harness {
     pub fn switched(&self, tier_1: bool) -> Harness {
         let state = AppState {
             mastodon_tier_1: tier_1,
+            mastodon_tier_2: self.state.mastodon_tier_2 && tier_1,
+            mastodon_streaming: self.state.mastodon_streaming && tier_1,
+            mastodon_push: self.state.mastodon_push && tier_1,
             directory: Default::default(),
             ..self.state.clone()
         };
+        self.with_state(state)
+    }
+
+    /// The same database, stores and bus with every switch as `switches`
+    /// names: a new state, and a router built from it.
+    pub fn reswitched(&self, switches: Switches) -> Harness {
+        let state = AppState {
+            mastodon_tier_1: switches.tier_1,
+            instance_moderation: switches.moderation,
+            mastodon_tier_2: switches.tier_2 && switches.tier_1,
+            mastodon_streaming: switches.streaming && switches.tier_1,
+            mastodon_push: switches.push && switches.tier_1,
+            bluesky_account: switches.bluesky,
+            directory: Default::default(),
+            ..self.state.clone()
+        };
+        self.with_state(state)
+    }
+
+    /// This harness's database and stores under `state`.
+    pub fn with_state(&self, state: AppState) -> Harness {
         Harness {
             db: brolly_test_support::TestDb {
                 url: self.db.url.clone(),

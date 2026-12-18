@@ -52,6 +52,33 @@ pub fn instance_moderation() -> bool {
     std::env::var("BROLLY_TEST_INSTANCE_MODERATION").is_ok_and(|value| value == "1")
 }
 
+/// Whether this run turns on Mastodon Tier 2 (spec 2026-12-18):
+/// `BROLLY_TEST_MASTODON_TIER_2=1`, and only with Tier 1 on, as `main.rs`
+/// sets it from `tier_2::MASTODON_TIER_2`.
+pub fn mastodon_tier_2() -> bool {
+    mastodon_tier_1()
+        && std::env::var("BROLLY_TEST_MASTODON_TIER_2").is_ok_and(|value| value == "1")
+}
+
+/// Whether this run turns on Mastodon streaming (spec 2026-12-18):
+/// `BROLLY_TEST_MASTODON_STREAMING=1`, and only with Tier 1 on.
+pub fn mastodon_streaming() -> bool {
+    mastodon_tier_1()
+        && std::env::var("BROLLY_TEST_MASTODON_STREAMING").is_ok_and(|value| value == "1")
+}
+
+/// Whether this run turns on Mastodon Web Push (spec 2026-12-18):
+/// `BROLLY_TEST_MASTODON_PUSH=1`, and only with Tier 1 on.
+pub fn mastodon_push() -> bool {
+    mastodon_tier_1() && std::env::var("BROLLY_TEST_MASTODON_PUSH").is_ok_and(|value| value == "1")
+}
+
+/// Whether this run turns on the Bluesky account items (spec 2026-12-18):
+/// `BROLLY_TEST_BLUESKY_ACCOUNT=1`. Stands alone.
+pub fn bluesky_account() -> bool {
+    std::env::var("BROLLY_TEST_BLUESKY_ACCOUNT").is_ok_and(|value| value == "1")
+}
+
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
