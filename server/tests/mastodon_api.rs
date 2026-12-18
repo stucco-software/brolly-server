@@ -249,7 +249,13 @@ async fn the_instance_advertises_what_it_cannot_do() {
     let h = harness().await;
     let config = get(&h, "/api/v2/instance", None).await.json()["configuration"].clone();
 
-    assert_eq!(config["polls"]["max_options"], 0);
+    // Polls arrive with Mastodon Tier 2 (spec 2026-12-18, T4, T10).
+    let polls = if brolly_test_support::mastodon_tier_2() {
+        4
+    } else {
+        0
+    };
+    assert_eq!(config["polls"]["max_options"], polls);
     assert_eq!(config["media_attachments"]["video_size_limit"], 0);
     assert_eq!(config["statuses"]["max_characters"], 500);
 }

@@ -72,7 +72,8 @@ async fn a_wrong_method_on_a_new_route_is_404_not_405() {
         for (method, path) in [
             ("DELETE", "/api/v1/favourites"),
             ("PUT", "/api/v1/markers"),
-            ("POST", "/api/v1/featured_tags"),
+            // Tier 2 (spec 2026-12-18, T6) gives featured_tags a POST.
+            ("PUT", "/api/v1/featured_tags"),
             ("PATCH", "/api/v1/conversations"),
         ] {
             let reply = call(&h, method, path, Some(&alice.token), None).await;
