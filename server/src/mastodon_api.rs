@@ -339,7 +339,7 @@ async fn tiers(state: &AppState) -> instance::Tiers {
         streaming: state
             .mastodon_streaming
             .then(|| format!("wss://{}", state.base_domain)),
-        vapid_key: None,
+        vapid_key: crate::push::vapid_public(state).await,
     }
 }
 
@@ -4076,6 +4076,16 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
             only(
                 get(crate::mastodon_tier_2::account_endorsements),
                 &[Method::GET],
+            ),
+        )
+        .route(
+            "/api/v1/push/subscription",
+            only(
+                get(crate::push::current)
+                    .post(crate::push::subscribe)
+                    .put(crate::push::change)
+                    .delete(crate::push::unsubscribe),
+                &[Method::GET, Method::POST, Method::PUT, Method::DELETE],
             ),
         )
         .route(

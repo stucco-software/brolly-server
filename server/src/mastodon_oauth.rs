@@ -142,7 +142,7 @@ pub async fn register_app(
     {
         Ok(registered) => (
             StatusCode::OK,
-            Json(json!({
+            Json(with_vapid(&state, json!({
                 // Mastodon returns a numeric-looking id; clients treat it as
                 // opaque and mostly ignore it in favour of client_id.
                 "id": registered.app.client_id,
@@ -154,7 +154,7 @@ pub async fn register_app(
                 "client_id": registered.app.client_id,
                 // The only time this is ever visible. It is stored hashed.
                 "client_secret": registered.client_secret,
-            })),
+            })).await),
         )
             .into_response(),
         Err(e) => {
@@ -619,6 +619,14 @@ pub async fn revoke(
 /// a mounted route that disagrees with it breaks clients that trust it.
 pub fn mastodon_paths() -> Vec<&'static str> {
     oauth_layout::endpoints_for(Protocol::Mastodon)
+}
+
+/// An Application with `vapid_key` when Web Push is on (spec T14).
+async fn with_vapid(state: &AppState, mut app: serde_json::Value) -> serde_json::Value {
+    if let Some(key) = crate::push::vapid_public(state).await {
+        app["vapid_key"] = json!(key);
+    }
+    app
 }
 
 #[cfg(test)]

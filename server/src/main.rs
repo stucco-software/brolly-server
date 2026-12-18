@@ -332,6 +332,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // lost announcements with one #sync and catches up pods left behind
     // their mirror.
     brolly_server::recovery::spawn(state.clone());
+    // Mastodon Web Push (spec 2026-12-18, T14): the key is made on first
+    // start with the switch on, and the worker listens on the bus.
+    if state.mastodon_push {
+        if let Err(e) = brolly_server::push::vapid(&state.pool).await {
+            tracing::error!(error = %e, "making the VAPID key failed");
+        }
+        brolly_server::push::spawn(state.clone());
+    }
 
     // `requestCrawl` (stage 3, E): off unless `BROLLY_RELAY_URL` is set.
     // After the bind, so a relay that crawls straight back finds the port

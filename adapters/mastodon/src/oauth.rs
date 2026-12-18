@@ -202,19 +202,28 @@ pub async fn verify_token(pool: &PgPool, token: &str) -> Result<Option<Grant>, D
 }
 
 /// Revoke one token (`POST /oauth/revoke`).
+///
+/// Its Web Push subscription goes with it (Mastodon Tier 2, spec R7): a
+/// revoked token's row is kept, so the cascade never fires.
 pub async fn revoke_token(pool: &PgPool, token: &str) -> Result<bool, DbError> {
+    let hash = hash_secret(token);
     let result = sqlx::query(
         "UPDATE mastodon_tokens SET revoked_at = now()
          WHERE token_hash = $1 AND revoked_at IS NULL",
     )
-    .bind(hash_secret(token))
+    .bind(&hash)
     .execute(pool)
     .await?;
+    sqlx::query("DELETE FROM push_subscriptions WHERE token_hash = $1")
+        .bind(&hash)
+        .execute(pool)
+        .await?;
     Ok(result.rows_affected() > 0)
 }
 
 /// Revoke every token a member holds — the "log out everywhere" of the
 /// dashboard's security page.
+/// Their Web Push subscriptions go too (spec R7).
 pub async fn revoke_all_for_user(pool: &PgPool, user_id: Uuid) -> Result<u64, DbError> {
     let result = sqlx::query(
         "UPDATE mastodon_tokens SET revoked_at = now()
@@ -223,6 +232,10 @@ pub async fn revoke_all_for_user(pool: &PgPool, user_id: Uuid) -> Result<u64, Db
     .bind(user_id)
     .execute(pool)
     .await?;
+    sqlx::query("DELETE FROM push_subscriptions WHERE user_id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await?;
     Ok(result.rows_affected())
 }
 

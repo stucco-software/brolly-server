@@ -503,6 +503,8 @@ const REVOKE_EVERYTHING: &[&str] = &[
     "UPDATE atproto_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
     "UPDATE atproto_legacy_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
     "UPDATE mastodon_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+    // Web Push (Mastodon Tier 2, spec R7): a revoked token's subscription.
+    "DELETE FROM push_subscriptions WHERE user_id = $1",
     "UPDATE solid_client_credentials SET revoked_at = now()
       WHERE revoked_at IS NULL
         AND webid IN (SELECT webid FROM solid_webid_links WHERE user_id = $1)",
