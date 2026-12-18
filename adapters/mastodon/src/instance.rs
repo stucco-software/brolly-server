@@ -33,9 +33,6 @@ pub const MAX_MEDIA_ATTACHMENTS: usize = 4;
 /// Each entry is `(path, empty body)`. They are deleted one by one as real
 /// implementations land — none of them fakes a *write*.
 pub const EMPTY_READS: &[(&str, &str)] = &[
-    ("/api/v1/lists", "[]"),
-    ("/api/v1/filters", "[]"),
-    ("/api/v2/filters", "[]"),
     ("/api/v1/announcements", "[]"),
     ("/api/v1/trends/tags", "[]"),
     ("/api/v1/trends/statuses", "[]"),
@@ -53,6 +50,13 @@ pub const CONVERSATIONS_OFF: &str = "[]";
 /// `GET /api/v1/bookmarks` with Tier 2 off (spec 2026-12-18, T11): the old
 /// stub, served by the routed handler.
 pub const BOOKMARKS_OFF: &str = "[]";
+/// `GET /api/v1/lists` with Tier 2 off: the old stub, served by the routed
+/// handler (spec 2026-12-18, T5).
+pub const LISTS_OFF: &str = "[]";
+/// `GET /api/v1/filters` and `/api/v2/filters` with Tier 2 off (T7).
+pub const FILTERS_OFF: &str = "[]";
+/// `GET /api/v1/scheduled_statuses` with Tier 2 off (T8).
+pub const SCHEDULED_OFF: &str = "[]";
 /// `GET /api/v1/markers` with Tier 1 off, as above. An object, not an array:
 /// clients index into it by timeline name.
 pub const MARKERS_OFF: &str = "{}";
@@ -400,14 +404,12 @@ mod tests {
     #[test]
     fn the_stub_list_is_pinned() {
         // Favourites, conversations and markers are routed now (spec T14),
-        // so a path cannot be stubbed and routed both.
+        // and lists and filters (Tier 2, spec 2026-12-18, T5, T7), so a path
+        // cannot be stubbed and routed both.
         let paths: Vec<&str> = EMPTY_READS.iter().map(|(path, _)| *path).collect();
         assert_eq!(
             paths,
             [
-                "/api/v1/lists",
-                "/api/v1/filters",
-                "/api/v2/filters",
                 "/api/v1/announcements",
                 "/api/v1/trends/tags",
                 "/api/v1/trends/statuses",

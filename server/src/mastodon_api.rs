@@ -835,9 +835,14 @@ async fn follow_or_unfollow_with(
             .or(requested.as_ref())
             .is_some_and(|e| e.via.is_none());
     if legacy {
+        let root = crate::social::root_of(state, &user);
         let mine = pod.write(|w| {
             follows::remove(w, &me, Role::Following, &them)?;
-            follows::remove(w, &me, Role::Requested, &them)
+            follows::remove(w, &me, Role::Requested, &them)?;
+            if state.mastodon_tier_2 {
+                crate::tier_2::drop_from_lists(w, &root, &them)?;
+            }
+            Ok(())
         });
         let theirs = state.stores.pod(target.id).map(|theirs| {
             theirs.write(|w| {
@@ -3921,6 +3926,104 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
             only(
                 get(crate::mastodon_tier_2::account_endorsements),
                 &[Method::GET],
+            ),
+        )
+        .route(
+            "/api/v1/lists",
+            only(
+                get(crate::mastodon_lists::lists).post(crate::mastodon_lists::create_list),
+                &[Method::GET, Method::POST],
+            ),
+        )
+        .route(
+            "/api/v1/lists/{id}",
+            only(
+                get(crate::mastodon_lists::get_list)
+                    .put(crate::mastodon_lists::update_list)
+                    .delete(crate::mastodon_lists::delete_list),
+                &[Method::GET, Method::PUT, Method::DELETE],
+            ),
+        )
+        .route(
+            "/api/v1/lists/{id}/accounts",
+            only(
+                get(crate::mastodon_lists::list_accounts)
+                    .post(crate::mastodon_lists::add_accounts)
+                    .delete(crate::mastodon_lists::remove_accounts),
+                &[Method::GET, Method::POST, Method::DELETE],
+            ),
+        )
+        .route(
+            "/api/v1/accounts/{id}/lists",
+            only(get(crate::mastodon_lists::account_lists), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/timelines/list/{id}",
+            only(get(crate::mastodon_lists::list_timeline), &[Method::GET]),
+        )
+        .route(
+            "/api/v2/filters",
+            only(
+                get(crate::mastodon_filters::v2_filters).post(crate::mastodon_filters::v2_create),
+                &[Method::GET, Method::POST],
+            ),
+        )
+        .route(
+            "/api/v2/filters/{id}",
+            only(
+                get(crate::mastodon_filters::v2_get)
+                    .put(crate::mastodon_filters::v2_update)
+                    .delete(crate::mastodon_filters::v2_delete),
+                &[Method::GET, Method::PUT, Method::DELETE],
+            ),
+        )
+        .route(
+            "/api/v2/filters/{id}/keywords",
+            only(
+                get(crate::mastodon_filters::v2_keywords)
+                    .post(crate::mastodon_filters::v2_add_keyword),
+                &[Method::GET, Method::POST],
+            ),
+        )
+        .route(
+            "/api/v2/filters/keywords/{id}",
+            only(
+                get(crate::mastodon_filters::v2_get_keyword)
+                    .put(crate::mastodon_filters::v2_update_keyword)
+                    .delete(crate::mastodon_filters::v2_delete_keyword),
+                &[Method::GET, Method::PUT, Method::DELETE],
+            ),
+        )
+        .route(
+            "/api/v2/filters/{id}/statuses",
+            only(
+                get(crate::mastodon_filters::v2_statuses)
+                    .post(crate::mastodon_filters::v2_add_status),
+                &[Method::GET, Method::POST],
+            ),
+        )
+        .route(
+            "/api/v2/filters/statuses/{id}",
+            only(
+                get(crate::mastodon_filters::v2_get_status)
+                    .delete(crate::mastodon_filters::v2_delete_status),
+                &[Method::GET, Method::DELETE],
+            ),
+        )
+        .route(
+            "/api/v1/filters",
+            only(
+                get(crate::mastodon_filters::v1_filters).post(crate::mastodon_filters::v1_create),
+                &[Method::GET, Method::POST],
+            ),
+        )
+        .route(
+            "/api/v1/filters/{id}",
+            only(
+                get(crate::mastodon_filters::v1_get)
+                    .put(crate::mastodon_filters::v1_update)
+                    .delete(crate::mastodon_filters::v1_delete),
+                &[Method::GET, Method::PUT, Method::DELETE],
             ),
         );
 

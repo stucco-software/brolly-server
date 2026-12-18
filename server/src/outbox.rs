@@ -394,6 +394,9 @@ pub async fn deliver(
     // loop's first `.await`, and no member's delivery waits on the author's
     // lock.
     let deleting = activity["type"] == "Delete";
+    let tier_2_lists = state.mastodon_tier_1 && state.mastodon_tier_2;
+    let lists_root = crate::social::root_of(state, author);
+    let mut lists_changed = false;
     // Mastodon Tier 1 (spec T4): an Undo of the author's own Like or
     // Announce removes it, in the same write, and stores nothing else. The
     // undone activity is read first, so its object routes the Undo.
@@ -472,9 +475,33 @@ pub async fn deliver(
                 check_media,
                 tier_1,
             )?;
-            follow_lifecycle::on_sent(w, actor, activity)
+            // Mastodon Tier 2 (spec T5): an unfollow leaves no list
+            // holding the account.
+            let unfollowed = (tier_2_lists && activity["type"] == "Undo")
+                .then(|| {
+                    activity["object"]
+                        .as_str()
+                        .and_then(|follow| follow_lifecycle::sent_follow(&*w, follow, actor))
+                })
+                .flatten();
+            follow_lifecycle::on_sent(w, actor, activity)?;
+            if let Some(followee) = unfollowed
+                && crate::tier_2::drop_from_lists(w, &lists_root, &followee)?
+            {
+                lists_changed = true;
+            }
+            Ok(())
         }
     });
+    if lists_changed {
+        crate::social::emit(
+            state,
+            crate::social::Event::SettingsChanged {
+                member: author.id,
+                filters: false,
+            },
+        );
+    }
     if let Err(StoreError::Invalid(why)) = &stored
         && why == MEDIA_GONE
     {

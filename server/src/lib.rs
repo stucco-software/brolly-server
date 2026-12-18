@@ -37,6 +37,8 @@ pub mod mastodon_search;
 pub mod mastodon_social;
 pub mod mastodon_state;
 pub mod mastodon_edits;
+pub mod mastodon_filters;
+pub mod mastodon_lists;
 pub mod mastodon_polls;
 pub mod mastodon_tier_2;
 pub mod media;

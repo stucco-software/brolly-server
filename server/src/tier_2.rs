@@ -78,6 +78,23 @@ pub fn write_lists(w: &mut PodWrite<'_>, root: &str, lists: &Lists) -> Result<()
     )
 }
 
+/// Drop `actor` from every one of the member's lists (spec T5: an unfollow
+/// or a block leaves no list holding them), inside the caller's write.
+/// Whether any list changed.
+pub fn drop_from_lists(w: &mut PodWrite<'_>, root: &str, actor: &str) -> Result<bool, StoreError> {
+    let mut held = lists(&*w, root);
+    let mut changed = false;
+    for list in &mut held.lists {
+        let before = list.members.len();
+        list.members.retain(|m| m != actor);
+        changed |= list.members.len() != before;
+    }
+    if changed {
+        write_lists(w, root, &held)?;
+    }
+    Ok(changed)
+}
+
 /// Replace the filters document, registering it the first time.
 pub fn write_filters(
     w: &mut PodWrite<'_>,

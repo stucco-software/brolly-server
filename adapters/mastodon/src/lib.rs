@@ -9,6 +9,7 @@
 
 pub mod compose;
 pub mod edits;
+pub mod filter;
 pub mod instance;
 pub mod mention;
 pub mod oauth;

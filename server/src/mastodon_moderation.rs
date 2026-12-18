@@ -86,6 +86,7 @@ fn sever(
     let pod = state.stores.pod(owner.id)?;
     let me = webid::actor(&owner.username, &state.base_domain);
     let inbox_iri = webid::inbox(&owner.username, &state.base_domain);
+    let root = social::root_of(state, owner);
     pod.write(|w| {
         for role in [
             Role::Following,
@@ -97,6 +98,9 @@ fn sever(
         }
         inbox::purge_actor(w, &inbox_iri, other_actor)
             .map_err(|e| brolly_store::StoreError::Backend(e.to_string()))?;
+        if state.mastodon_tier_2 {
+            crate::tier_2::drop_from_lists(w, &root, other_actor)?;
+        }
         Ok(())
     })
 }
