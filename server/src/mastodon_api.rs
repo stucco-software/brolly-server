@@ -1796,7 +1796,7 @@ pub async fn get_media(
 
 // --- composition -----------------------------------------------------------------
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 pub struct StatusForm {
     pub(crate) status: Option<String>,
     pub(crate) spoiler_text: Option<String>,
@@ -1804,6 +1804,99 @@ pub struct StatusForm {
     pub(crate) language: Option<String>,
     pub(crate) visibility: Option<String>,
     pub(crate) in_reply_to_id: Option<String>,
+}
+
+/// A compose request, parsed (plan conflict 5): what `create_status`, a
+/// scheduled post's publication and nothing else hand to [`post_status`].
+#[derive(Default, Clone)]
+pub(crate) struct ComposeParams {
+    pub(crate) form: StatusForm,
+    pub(crate) media_ids: Vec<String>,
+    /// Mastodon Tier 2 (spec T4): the poll asked for, dropped with the
+    /// switch off.
+    pub(crate) poll: Option<brolly_mastodon::poll::PollParams>,
+    /// Mastodon Tier 2 (spec T8): when to publish instead of now.
+    #[allow(dead_code)]
+    pub(crate) scheduled_at: Option<String>,
+}
+
+fn flag_of(value: &Value) -> bool {
+    match value {
+        Value::Bool(b) => *b,
+        Value::String(s) => matches!(s.as_str(), "true" | "1" | "on"),
+        _ => false,
+    }
+}
+
+fn seconds_of(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Parse a compose body, JSON or form, as today, plus Tier 2's `poll` and
+/// `scheduled_at`.
+pub(crate) fn compose_params(headers: &HeaderMap, body: &[u8]) -> ComposeParams {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default();
+    let json = content_type.contains("json");
+    let form: StatusForm = if json {
+        serde_json::from_slice(body).unwrap_or_default()
+    } else {
+        serde_urlencoded::from_bytes(body).unwrap_or_default()
+    };
+    let media_ids = repeated(std::str::from_utf8(body).ok(), "media_ids");
+    let (poll, scheduled_at) = if json {
+        let value: Value = serde_json::from_slice(body).unwrap_or_default();
+        let poll = value.get("poll").filter(|p| p.is_object()).map(|p| {
+            brolly_mastodon::poll::PollParams {
+                options: p["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                expires_in: seconds_of(&p["expires_in"]),
+                multiple: flag_of(&p["multiple"]),
+                hide_totals: flag_of(&p["hide_totals"]),
+            }
+        });
+        let scheduled_at = value["scheduled_at"].as_str().map(str::to_string);
+        (poll, scheduled_at)
+    } else {
+        let mut poll = brolly_mastodon::poll::PollParams::default();
+        let mut asked = false;
+        let mut scheduled_at = None;
+        for (key, value) in form_urlencoded::parse(body) {
+            let value = value.into_owned();
+            match key.as_ref() {
+                "poll[options][]" | "poll[options]" => {
+                    asked = true;
+                    poll.options.push(value);
+                }
+                "poll[expires_in]" => {
+                    asked = true;
+                    poll.expires_in = seconds_of(&Value::String(value));
+                }
+                "poll[multiple]" => poll.multiple = flag_of(&Value::String(value)),
+                "poll[hide_totals]" => poll.hide_totals = flag_of(&Value::String(value)),
+                "scheduled_at" => scheduled_at = Some(value),
+                _ => {}
+            }
+        }
+        (asked.then_some(poll), scheduled_at)
+    };
+    ComposeParams {
+        form,
+        media_ids,
+        poll,
+        scheduled_at,
+    }
 }
 
 /// `POST /api/v1/statuses`
@@ -1828,26 +1921,41 @@ pub async fn create_status(
     if !oauth::has_scope(&grant.scopes, "write:statuses") {
         return error(StatusCode::FORBIDDEN, "This action requires write scope");
     }
+    let params = compose_params(&headers, &body);
+    match post_status(&state, &user, params, None).await {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(refused) => refused,
+    }
+}
 
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or_default();
-    let form: StatusForm = if content_type.contains("json") {
-        serde_json::from_slice(&body).unwrap_or_default()
-    } else {
-        serde_urlencoded::from_bytes(&body).unwrap_or_default()
-    };
-    let media_ids = repeated(std::str::from_utf8(&body).ok(), "media_ids");
-
+/// Compose and publish a status as `user` (plan conflict 5): the body of
+/// `create_status`, shared with scheduled posts. `note_id` is the note's
+/// ULID when the caller chose it (a scheduled post's), else one is minted.
+/// The Status back, or the refusal.
+pub(crate) async fn post_status(
+    state: &AppState,
+    user: &User,
+    params: ComposeParams,
+    note_id: Option<String>,
+) -> Result<Value, Response> {
+    let ComposeParams {
+        form,
+        media_ids,
+        poll,
+        ..
+    } = params;
     let Ok(pod) = state.stores.pod(user.id) else {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable");
+        return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "Pod unavailable"));
     };
-
-    let attachments = match resolve_attachments(&state, &user, &pod, &media_ids) {
-        Ok(attachments) => attachments,
-        Err(refused) => return refused,
-    };
+    let attachments = resolve_attachments(state, user, &pod, &media_ids)?;
+    // Mastodon Tier 2 (spec T4): a poll, refused with media; dropped, as
+    // today, with the switch off.
+    let poll = poll.filter(|_| state.mastodon_tier_2);
+    if let Some(poll) = &poll
+        && let Err(why) = brolly_mastodon::poll::validate(poll, !attachments.is_empty())
+    {
+        return Err(error(StatusCode::UNPROCESSABLE_ENTITY, &why));
+    }
 
     let in_reply_to = form.in_reply_to_id.as_deref().and_then(|id| {
         let (note, owner) = status_id::decode(id)?;
@@ -1870,11 +1978,11 @@ pub async fn create_status(
     // query, and the member's posting defaults from their pod.
     let (mentions, preferences) = if state.mastodon_tier_1 {
         let preferences = {
-            let root = crate::social::root_of(&state, &user);
+            let root = crate::social::root_of(state, user);
             crate::social::mastodon_settings(&pod.read_store(), &root).preferences
         };
         (
-            crate::social::resolve_mentions(&state, &text).await,
+            crate::social::resolve_mentions(state, &text).await,
             preferences,
         )
     } else {
@@ -1897,7 +2005,7 @@ pub async fn create_status(
     };
 
     if let Err(e) = compose::validate(&composition) {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string());
+        return Err(error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()));
     }
 
     let actor = webid::actor(&user.username, &state.base_domain);
@@ -1908,8 +2016,16 @@ pub async fn create_status(
 
     let mut note = compose::note(&composition, &actor, &followers, &published);
     let base = format!("https://{}.{}", user.username, state.base_domain);
-    let note_id = status_id::mint_note_id();
+    let note_id = note_id.unwrap_or_else(status_id::mint_note_id);
     note["id"] = json!(format!("{base}/~/notes/{note_id}"));
+    if let Some(poll) = &poll {
+        brolly_mastodon::poll::into_question(
+            &mut note,
+            poll,
+            time::OffsetDateTime::now_utc(),
+            None,
+        );
+    }
 
     let activity = json!({
         "type": "Create",
@@ -1921,31 +2037,34 @@ pub async fn create_status(
         "object": note.clone(),
     });
 
-    match crate::outbox::deliver(&state, &user, &actor, &activity).await {
+    match crate::outbox::deliver(state, user, &actor, &activity).await {
         Ok(()) => {}
         Err(crate::outbox::DeliverError::Refused(refusal)) => {
-            return error(StatusCode::BAD_REQUEST, refusal.describe());
+            return Err(error(StatusCode::BAD_REQUEST, refusal.describe()));
         }
         // Stage 4d, P8: the cleanup took an attachment since it resolved.
         Err(crate::outbox::DeliverError::MediaGone) => {
-            return error(
+            return Err(error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Validation failed: Media attachment not found",
-            );
+            ));
         }
         Err(crate::outbox::DeliverError::Failed) => {
-            return error(
+            return Err(error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Something went wrong. Try again.",
-            );
+            ));
         }
     }
 
-    let mut renderer = crate::social::Renderer::new(&state, Some(&user));
-    let author = renderer.author_of_user(&user).await;
+    let mut renderer = crate::social::Renderer::new(state, Some(user));
+    let author = renderer.author_of_user(user).await;
     match renderer.status(&note, &author).await {
-        Some(status) => (StatusCode::OK, Json(status)).into_response(),
-        None => error(StatusCode::INTERNAL_SERVER_ERROR, "Could not render status"),
+        Some(status) => Ok(status),
+        None => Err(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not render status",
+        )),
     }
 }
 
@@ -3109,7 +3228,7 @@ pub(crate) async fn notifications_for(
                 let status = if kind == "mention" {
                     let note = &activity["object"];
                     // Votes are never statuses (Tier 2, spec T4).
-                    if brolly_mastodon::translate::is_vote(note) {
+                    if state.mastodon_tier_2 && brolly_mastodon::translate::is_vote(note) {
                         continue;
                     }
                     let names_me = note["tag"]
@@ -3149,6 +3268,40 @@ pub(crate) async fn notifications_for(
                 let time = brolly_mastodon::settings::fixed_width(&entry.received_at);
                 found.push((time, kind, username, Some((local, status))));
             }
+            // Tier 2 (spec T4): the member's own polls that have ended.
+            if state.mastodon_tier_2 && wanted("poll") {
+                let outbox = webid::outbox(&user.username, &state.base_domain);
+                let now = brolly_mastodon::settings::fixed_width(&crate::social::now_stamp());
+                for entry in brolly_store::collection::timeline(
+                    &read,
+                    &outbox,
+                    &["Create"],
+                    NOTIFICATION_WINDOW,
+                    None,
+                ) {
+                    let Some(record) =
+                        brolly_store::collection::read_record(&read, &entry.activity)
+                    else {
+                        continue;
+                    };
+                    let note = &record["object"];
+                    let (Some(iri), Some(end)) = (note["id"].as_str(), note["endTime"].as_str())
+                    else {
+                        continue;
+                    };
+                    let end = brolly_mastodon::settings::fixed_width(end);
+                    if !brolly_mastodon::poll::is_question(note) || end > now {
+                        continue;
+                    }
+                    let local = iri.rsplit('/').next().unwrap_or_default().to_string();
+                    found.push((
+                        end,
+                        "poll",
+                        user.username.clone(),
+                        Some((local, iri.to_string())),
+                    ));
+                }
+            }
             // Tier 2 (spec T3): the member's own boosts, to learn below
             // whether their note was edited since.
             if state.mastodon_tier_2 && wanted("update") {
@@ -3174,6 +3327,41 @@ pub(crate) async fn notifications_for(
             None
         }
     };
+    // Tier 2 (spec T4): a poll the member voted in that has ended, from its
+    // author, at its end.
+    if state.mastodon_tier_2 && wanted("poll") {
+        let voted: Vec<String> = settings
+            .as_ref()
+            .map(|s| s.votes.iter().map(|v| v.question.clone()).collect())
+            .unwrap_or_default();
+        let now = brolly_mastodon::settings::fixed_width(&crate::social::now_stamp());
+        for question in voted {
+            let Some(username) = url::Url::parse(&question).ok().and_then(|url| {
+                url.host_str()
+                    .and_then(|host| extract::subdomain_user(host, &state.base_domain))
+            }) else {
+                continue;
+            };
+            if username == user.username {
+                continue;
+            }
+            let Ok(Some(owner)) = db::find_by_username(&state.pool, &username).await else {
+                continue;
+            };
+            let Some(end) = state.stores.pod(owner.id).ok().and_then(|pod| {
+                brolly_store::collection::read_record(&pod.read_store(), &question)
+                    .and_then(|n| n["endTime"].as_str().map(str::to_string))
+            }) else {
+                continue;
+            };
+            let end = brolly_mastodon::settings::fixed_width(&end);
+            if end > now {
+                continue;
+            }
+            let local = question.rsplit('/').next().unwrap_or_default().to_string();
+            found.push((end, "poll", username, Some((local, question))));
+        }
+    }
     // Tier 2 (spec T3): a boosted note edited after the boost is an
     // `update`, from its author, at the edit's time.
     for (note, boosted_at) in boosted {
@@ -3503,6 +3691,14 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
             get(status)
                 .delete(delete_status)
                 .put(crate::mastodon_edits::edit_status),
+        )
+        .route(
+            "/api/v1/polls/{id}",
+            only(get(crate::mastodon_polls::get_poll), &[Method::GET]),
+        )
+        .route(
+            "/api/v1/polls/{id}/votes",
+            only(post(crate::mastodon_polls::vote), &[Method::POST]),
         )
         .route(
             "/api/v1/statuses/{id}/history",

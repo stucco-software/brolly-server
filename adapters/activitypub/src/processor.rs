@@ -129,7 +129,10 @@ pub struct Flags {
 
 /// The fields an edit changes (spec 2026-12-18, R2). Everything else on a
 /// stored copy, its `to` and `cc` first, is kept.
-pub const CONTENT_FIELDS: [&str; 13] = [
+pub const CONTENT_FIELDS: [&str; 16] = [
+    "type",
+    "brolly:hideTotals",
+    "brolly:pollStartedAt",
     "content",
     "contentMap",
     "summary",
@@ -306,6 +309,18 @@ pub struct Social {
     pub replies: bool,
     /// Record a public note's hashtags as filter keys on its pointer.
     pub tags: bool,
+    /// Mastodon Tier 2 (spec T4, R5): a poll vote is never indexed, as a
+    /// reply or anything else.
+    pub votes: bool,
+}
+
+/// A poll vote's shape (spec T4): a `Note` with a `name`, no `content`,
+/// `inReplyTo` set. The same rule as the Mastodon adapter's `is_vote`.
+fn vote_shaped(object: &Value) -> bool {
+    object["type"] == "Note"
+        && object["name"].is_string()
+        && object.get("content").is_none_or(Value::is_null)
+        && object["inReplyTo"].is_string()
 }
 
 /// [`process_instance`], with Tier 1's pointers as `social` says.
@@ -315,6 +330,9 @@ pub fn process_instance_with(
     social: Social,
 ) -> Result<(), ProcessError> {
     let actor = owning_actor(activity)?;
+    if social.votes && activity["type"] == "Create" && vote_shaped(&activity["object"]) {
+        return Ok(());
+    }
     match activity["type"].as_str() {
         Some("Create") if social.replies => {
             if let Some(note) = activity.get("object").filter(|o| o.is_object())

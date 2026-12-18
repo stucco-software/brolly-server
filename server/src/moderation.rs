@@ -487,6 +487,7 @@ async fn delete_note_everywhere(state: &AppState, user: &User, iri: &str) -> Res
     let social = brolly_activitypub::processor::Social {
         replies: state.mastodon_tier_1,
         tags: state.mastodon_tier_1,
+        votes: state.mastodon_tier_2,
     };
     if let Err(e) = brolly_activitypub::processor::process_instance_with(
         state.stores.instance(),
@@ -1270,6 +1271,7 @@ async fn restore_steps(
             let social = brolly_activitypub::processor::Social {
                 replies: state.mastodon_tier_1,
                 tags: state.mastodon_tier_1,
+                votes: state.mastodon_tier_2,
             };
             if let Err(e) = brolly_activitypub::processor::process_instance_with(
                 state.stores.instance(),

@@ -690,3 +690,604 @@ async fn an_edit_before_the_boost_does_not_notify() {
     .await;
     assert!(update_notifications(&h, &bob).await.is_empty());
 }
+
+// --- Task 4.1: creating polls --------------------------------------------------------
+
+const POLL: &str = "status=which&poll[options][]=yes&poll[options][]=no&poll[expires_in]=3600";
+
+async fn poll_status(h: &Harness, m: &Member, form: &str) -> Value {
+    post_status(h, m, form).await
+}
+
+#[tokio::test]
+async fn a_status_with_a_poll_is_a_question() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    let note = record(&h, &alice, &iri_of(&st)).unwrap();
+    assert_eq!(note["type"], "Question");
+    let names: Vec<&str> = note["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["yes", "no"]);
+    assert!(note["endTime"].is_string());
+    assert_eq!(st["poll"]["id"], st["id"]);
+    assert_eq!(st["poll"]["multiple"], false);
+    assert_eq!(st["poll"]["expired"], false);
+    assert_eq!(st["poll"]["votes_count"], 0);
+    assert_eq!(st["poll"]["options"][0]["title"], "yes");
+    assert_eq!(st["poll"]["voted"], false);
+    assert_eq!(st["poll"]["own_votes"], json!([]));
+}
+
+#[tokio::test]
+async fn multiple_uses_any_of() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = poll_status(&h, &alice, &format!("{POLL}&poll[multiple]=true")).await;
+    let note = record(&h, &alice, &iri_of(&st)).unwrap();
+    assert!(note["anyOf"].is_array());
+    assert!(note.get("oneOf").is_none());
+    assert_eq!(st["poll"]["multiple"], true);
+    // JSON bodies too.
+    let reply = post_json(
+        &h,
+        "/api/v1/statuses",
+        &alice.token,
+        &json!({"status": "json", "poll": {"options": ["a", "b", "c"], "expires_in": "600",
+                 "multiple": true}}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["poll"]["options"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn poll_with_media_is_422() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let (media, _) = upload(&h, &alice).await;
+    let reply = post(
+        &h,
+        "/api/v1/statuses",
+        &alice.token,
+        &format!("{POLL}&media_ids[]={media}"),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.body
+    );
+}
+
+#[tokio::test]
+async fn one_option_or_five_is_422() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    for options in [
+        "poll[options][]=a",
+        "poll[options][]=a&poll[options][]=b&poll[options][]=c&poll[options][]=d&poll[options][]=e",
+    ] {
+        let reply = post(
+            &h,
+            "/api/v1/statuses",
+            &alice.token,
+            &format!("status=x&{options}&poll[expires_in]=600"),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{options}");
+    }
+}
+
+#[tokio::test]
+async fn expiry_out_of_range_is_422() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    for seconds in ["299", "2629747"] {
+        let reply = post(
+            &h,
+            "/api/v1/statuses",
+            &alice.token,
+            &format!("status=x&poll[options][]=a&poll[options][]=b&poll[expires_in]={seconds}"),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{seconds}");
+    }
+}
+
+#[tokio::test]
+async fn a_question_renders_in_home_public_account_and_context() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &bob, &alice).await;
+    let st = poll_status(&h, &alice, POLL).await;
+    let home = home(&h, &bob).await;
+    assert_eq!(home[0]["id"], st["id"]);
+    assert!(home[0]["poll"].is_object());
+    let public = get(&h, "/api/v1/timelines/public", None).await.json();
+    assert_eq!(public[0]["id"], st["id"]);
+    assert!(public[0]["poll"].is_object());
+    let account = get(
+        &h,
+        &format!("/api/v1/accounts/{}/statuses", alice.account_id()),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(account[0]["id"], st["id"]);
+    assert!(account[0]["poll"].is_object());
+    let reply = post_status(
+        &h,
+        &bob,
+        &format!("status=answer&in_reply_to_id={}", id_of(&st)),
+    )
+    .await;
+    let context = get(
+        &h,
+        &format!("/api/v1/statuses/{}/context", id_of(&reply)),
+        Some(&bob.token),
+    )
+    .await
+    .json();
+    assert_eq!(context["ancestors"][0]["id"], st["id"]);
+    assert!(context["ancestors"][0]["poll"].is_object());
+}
+
+#[tokio::test]
+async fn polls_off_are_ignored_as_today() {
+    let h = off().await;
+    let alice = member(&h, "alice").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    let note = record(&h, &alice, &iri_of(&st)).unwrap();
+    assert_eq!(note["type"], "Note");
+    assert!(note.get("oneOf").is_none());
+    assert_eq!(st["poll"], Value::Null);
+    let reply = post(
+        &h,
+        &format!("/api/v1/polls/{}/votes", id_of(&st)),
+        &alice.token,
+        "choices[]=0",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(
+            &h,
+            &format!("/api/v1/polls/{}", id_of(&st)),
+            Some(&alice.token)
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+// --- Task 4.2: voting and counting ---------------------------------------------------
+
+async fn vote(h: &Harness, m: &Member, status: &Value, choices: &str) -> Reply {
+    post(
+        h,
+        &format!("/api/v1/polls/{}/votes", id_of(status)),
+        &m.token,
+        choices,
+    )
+    .await
+}
+
+async fn poll_of(h: &Harness, m: Option<&Member>, status: &Value) -> Value {
+    get(
+        h,
+        &format!("/api/v1/polls/{}", id_of(status)),
+        m.map(|m| m.token.as_str()),
+    )
+    .await
+    .json()
+}
+
+/// End the poll now, in the author's pod (the note and its outbox copy).
+fn end_poll(h: &Harness, author: &Member, status: &Value) {
+    let iri = iri_of(status);
+    let pod = h.stores.pod(author.id).unwrap();
+    let mut note = record(h, author, &iri).unwrap();
+    note["endTime"] = json!(
+        time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    );
+    pod.write(|w| {
+        brolly_activitypub::inbox::write_record(w, &iri, &note).unwrap();
+        for carrier in brolly_activitypub::inbox::embedding(&*w, &author.outbox(), &iri) {
+            brolly_activitypub::inbox::replace_embedded(w, &carrier, &note).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_vote_counts_for_the_author_and_the_voter_sees_own_votes() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    let reply = vote(&h, &bob, &st, "choices[]=1").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let poll = reply.json();
+    assert_eq!(poll["voted"], true);
+    assert_eq!(poll["own_votes"], json!([1]));
+    assert_eq!(poll["votes_count"], 1);
+    assert_eq!(poll["options"][1]["votes_count"], 1);
+    let seen = poll_of(&h, Some(&alice), &st).await;
+    assert_eq!(seen["votes_count"], 1);
+    assert_eq!(seen["voters_count"], 1);
+    assert_eq!(seen["voted"], false);
+    let anonymous = poll_of(&h, None, &st).await;
+    assert_eq!(anonymous["votes_count"], 1);
+    assert!(anonymous.get("voted").is_none());
+}
+
+#[tokio::test]
+async fn a_second_vote_is_422() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    assert_eq!(
+        vote(&h, &bob, &st, "choices[]=0").await.status,
+        StatusCode::OK
+    );
+    let again = vote(&h, &bob, &st, "choices[]=1").await;
+    assert_eq!(again.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        again.json()["error"],
+        "Validation failed: You have already voted on this poll"
+    );
+    assert_eq!(poll_of(&h, Some(&alice), &st).await["votes_count"], 1);
+}
+
+#[tokio::test]
+async fn a_vote_on_an_ended_poll_is_422() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    end_poll(&h, &alice, &st);
+    let reply = vote(&h, &bob, &st, "choices[]=0").await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        reply.json()["error"],
+        "Validation failed: The poll has already ended"
+    );
+}
+
+#[tokio::test]
+async fn two_choices_on_a_single_choice_poll_is_422() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    assert_eq!(
+        vote(&h, &bob, &st, "choices[]=0&choices[]=1").await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        vote(&h, &bob, &st, "choices[]=7").await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+#[tokio::test]
+async fn multiple_choice_counts_voters_once() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    let st = poll_status(&h, &alice, &format!("{POLL}&poll[multiple]=true")).await;
+    assert_eq!(
+        vote(&h, &bob, &st, "choices[]=0&choices[]=1").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        vote(&h, &carol, &st, "choices[]=1").await.status,
+        StatusCode::OK
+    );
+    let poll = poll_of(&h, Some(&alice), &st).await;
+    assert_eq!(poll["votes_count"], 3);
+    assert_eq!(poll["voters_count"], 2);
+    assert_eq!(poll["options"][0]["votes_count"], 1);
+    assert_eq!(poll["options"][1]["votes_count"], 2);
+}
+
+#[tokio::test]
+async fn votes_received_after_the_end_are_ignored() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    end_poll(&h, &alice, &st);
+    // A vote arriving late, as another server might send one.
+    let late = json!({
+        "type": "Create",
+        "id": format!("https://bob.{BASE}/~/activities/01JLATEVOTE0000000000000000"),
+        "actor": bob.actor(),
+        "to": [alice.actor()],
+        "object": {"type": "Note", "name": "yes", "inReplyTo": iri_of(&st),
+                   "attributedTo": bob.actor(), "to": [alice.actor()]},
+    });
+    let later = (time::OffsetDateTime::now_utc() + time::Duration::minutes(5))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let pod = h.stores.pod(alice.id).unwrap();
+    pod.write(|w| {
+        brolly_activitypub::inbox::deliver(w, &alice.inbox(), &late, &later).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(poll_of(&h, Some(&alice), &st).await["votes_count"], 0);
+}
+
+#[tokio::test]
+async fn hide_totals_hides_counts_until_the_end_except_for_the_author() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, &format!("{POLL}&poll[hide_totals]=true")).await;
+    vote(&h, &bob, &st, "choices[]=0").await;
+    let theirs = poll_of(&h, Some(&bob), &st).await;
+    assert_eq!(theirs["votes_count"], Value::Null);
+    assert_eq!(theirs["options"][0]["votes_count"], Value::Null);
+    assert_eq!(poll_of(&h, Some(&alice), &st).await["votes_count"], 1);
+    end_poll(&h, &alice, &st);
+    assert_eq!(poll_of(&h, Some(&bob), &st).await["votes_count"], 1);
+}
+
+#[tokio::test]
+async fn a_vote_never_shows_in_any_timeline_or_notification_as_a_status() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    follow(&h, &alice, &bob).await;
+    follow(&h, &bob, &alice).await;
+    let st = poll_status(&h, &alice, POLL).await;
+    vote(&h, &bob, &st, "choices[]=0").await;
+    for m in [&alice, &bob] {
+        let ids: Vec<String> = home(&h, m).await.iter().map(id_of).collect();
+        assert!(ids.iter().all(|id| *id == id_of(&st)), "{ids:?}");
+        let notifications = get(&h, "/api/v1/notifications", Some(&m.token))
+            .await
+            .json();
+        assert!(
+            notifications
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| n["type"] != "mention" && n["type"] != "status"),
+            "{notifications}"
+        );
+        let conversations = get(&h, "/api/v1/conversations", Some(&m.token))
+            .await
+            .json();
+        assert_eq!(conversations, json!([]), "{conversations}");
+        let found = get(&h, "/api/v2/search?q=yes&type=statuses", Some(&m.token))
+            .await
+            .json();
+        assert_eq!(found["statuses"], json!([]), "{found}");
+    }
+    assert!(
+        get(&h, "/api/v1/timelines/public", None)
+            .await
+            .ids()
+            .iter()
+            .all(|id| *id == id_of(&st))
+    );
+}
+
+#[tokio::test]
+async fn a_vote_is_not_in_the_voters_outbox() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    vote(&h, &bob, &st, "choices[]=0").await;
+    assert!(members_of(&h, &bob, &bob.outbox()).is_empty());
+    let statuses = get(
+        &h,
+        &format!("/api/v1/accounts/{}/statuses", bob.account_id()),
+        Some(&bob.token),
+    )
+    .await
+    .json();
+    assert_eq!(statuses, json!([]));
+}
+
+#[tokio::test]
+async fn a_vote_goes_only_to_the_author() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &bob).await;
+    let st = poll_status(&h, &alice, POLL).await;
+    vote(&h, &bob, &st, "choices[]=0").await;
+    assert!(!inbox_types(&h, &carol).iter().any(|t| t == "Create"));
+    assert_eq!(inbox_types(&h, &alice), vec!["Create"]);
+}
+
+#[tokio::test]
+async fn an_unreadable_polls_vote_is_404() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, &format!("{POLL}&visibility=private")).await;
+    assert_eq!(
+        vote(&h, &bob, &st, "choices[]=0").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn the_author_may_vote() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    let reply = vote(&h, &alice, &st, "choices[]=0").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["votes_count"], 1);
+    assert_eq!(reply.json()["own_votes"], json!([0]));
+}
+
+#[tokio::test]
+async fn a_vote_does_not_change_replies_count() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    vote(&h, &bob, &st, "choices[]=0").await;
+    let shown = get(
+        &h,
+        &format!("/api/v1/statuses/{}", id_of(&st)),
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert_eq!(shown["replies_count"], 0);
+}
+
+#[tokio::test]
+async fn a_vote_is_not_a_reply_pointer() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    vote(&h, &bob, &st, "choices[]=0").await;
+    let context = get(
+        &h,
+        &format!("/api/v1/statuses/{}/context", id_of(&st)),
+        Some(&alice.token),
+    )
+    .await
+    .json();
+    assert_eq!(context["descendants"], json!([]));
+}
+
+#[tokio::test]
+async fn a_vote_shaped_c2s_create_is_refused() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    let cookie = session(&h, &bob).await;
+    let body = json!({
+        "type": "Create",
+        "actor": bob.actor(),
+        "to": [alice.actor()],
+        "object": {"type": "Note", "name": "yes", "inReplyTo": iri_of(&st),
+                   "attributedTo": bob.actor(), "to": [alice.actor()]},
+    });
+    let reply = send(
+        &h,
+        Request::builder()
+            .method("POST")
+            .uri("/outbox")
+            .header(header::HOST, format!("bob.{BASE}"))
+            .header(
+                header::COOKIE,
+                format!("{}={cookie}", brolly_identity::extract::SESSION_COOKIE),
+            )
+            .header(header::CONTENT_TYPE, "application/activity+json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(poll_of(&h, Some(&alice), &st).await["votes_count"], 0);
+}
+
+// --- Task 4.3: poll notifications and edit resets ------------------------------------
+
+async fn poll_notifications(h: &Harness, m: &Member) -> Vec<Value> {
+    get(h, "/api/v1/notifications?types[]=poll", Some(&m.token))
+        .await
+        .json()
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn an_ended_poll_notifies_the_author_and_voters() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    vote(&h, &bob, &st, "choices[]=0").await;
+    end_poll(&h, &alice, &st);
+    for m in [&alice, &bob] {
+        let found = poll_notifications(&h, m).await;
+        assert_eq!(found.len(), 1, "{}: {found:?}", m.username);
+        assert_eq!(found[0]["type"], "poll");
+        assert_eq!(found[0]["status"]["id"], st["id"]);
+        assert_eq!(found[0]["account"]["id"], alice.account_id());
+    }
+}
+
+#[tokio::test]
+async fn an_open_poll_notifies_nobody() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    vote(&h, &bob, &st, "choices[]=0").await;
+    assert!(poll_notifications(&h, &alice).await.is_empty());
+    assert!(poll_notifications(&h, &bob).await.is_empty());
+}
+
+#[tokio::test]
+async fn editing_the_options_resets_the_votes() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    vote(&h, &bob, &st, "choices[]=0").await;
+    let after = edited(
+        &h,
+        &alice,
+        &st,
+        "status=which&poll[options][]=yes&poll[options][]=maybe&poll[expires_in]=3600",
+    )
+    .await;
+    assert_eq!(after["poll"]["votes_count"], 0);
+    assert_eq!(after["poll"]["options"][1]["title"], "maybe");
+    let theirs = poll_of(&h, Some(&bob), &st).await;
+    assert_eq!(theirs["voted"], false);
+    // And they may vote again.
+    assert_eq!(
+        vote(&h, &bob, &st, "choices[]=1").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(poll_of(&h, Some(&alice), &st).await["votes_count"], 1);
+}
+
+#[tokio::test]
+async fn editing_only_the_text_keeps_the_votes() {
+    let h = on().await;
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let st = poll_status(&h, &alice, POLL).await;
+    vote(&h, &bob, &st, "choices[]=0").await;
+    let after = edited(
+        &h,
+        &alice,
+        &st,
+        "status=which+one&poll[options][]=yes&poll[options][]=no&poll[expires_in]=3600",
+    )
+    .await;
+    assert_eq!(after["poll"]["votes_count"], 1);
+    assert_eq!(poll_of(&h, Some(&bob), &st).await["own_votes"], json!([0]));
+}

@@ -175,6 +175,7 @@ pub async fn edit_status(
     }
 
     let form = edit_form(&headers, &body);
+    let poll = crate::mastodon_api::compose_params(&headers, &body).poll;
     let media_ids = form.media_ids.clone().unwrap_or_default();
     let mut attachments =
         match crate::mastodon_api::resolve_attachments(&state, &user, &pod, &media_ids) {
@@ -192,6 +193,11 @@ pub async fn edit_status(
         if let Some(attachment) = attachments.iter_mut().find(|a| a.url == url) {
             attachment.description = attribute.description.clone();
         }
+    }
+    if let Some(poll) = &poll
+        && let Err(why) = brolly_mastodon::poll::validate(poll, !attachments.is_empty())
+    {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, &why);
     }
     let text = form.status.clone().unwrap_or_default();
     let mentions = social::resolve_mentions(&state, &text).await;
@@ -222,6 +228,26 @@ pub async fn edit_status(
     let now = social::now_stamp();
     let mut fresh = compose::note(&composition, &actor, &followers, &published);
     fresh["updated"] = json!(now);
+    // Polls (spec T4): the same options keep the poll and its votes; new
+    // options start it again, and votes from before are ignored.
+    if let Some(poll) = &poll {
+        let at = time::OffsetDateTime::now_utc();
+        if brolly_mastodon::poll::is_question(&note)
+            && brolly_mastodon::poll::same_options(&note, poll)
+        {
+            brolly_mastodon::poll::into_question(
+                &mut fresh,
+                poll,
+                at,
+                brolly_mastodon::poll::started_at(&note),
+            );
+            fresh["endTime"] = note["endTime"].clone();
+            fresh[brolly_mastodon::poll::HIDE_TOTALS] =
+                note[brolly_mastodon::poll::HIDE_TOTALS].clone();
+        } else {
+            brolly_mastodon::poll::into_question(&mut fresh, poll, at, Some(&now));
+        }
+    }
     // The audience is the post's (Mastodon's rule); a newly mentioned
     // member is added so they receive it.
     let mut edited = brolly_activitypub::processor::with_content_of(&note, &fresh);

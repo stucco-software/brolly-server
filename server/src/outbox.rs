@@ -273,6 +273,20 @@ pub async fn publish(
     let actor = webid::actor(&username, &state.base_domain);
     let activity = as_activity(&payload, &actor, &base, &now(), state.mastodon_tier_1);
 
+    // Mastodon Tier 2 (spec 2026-12-18, R6): a vote is cast through
+    // `POST /api/v1/polls/{id}/votes`, which checks and records it. A
+    // vote-shaped post here would be counted unchecked.
+    if state.mastodon_tier_2
+        && activity["type"] == "Create"
+        && brolly_mastodon::translate::is_vote(&activity["object"])
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Vote in polls through /api/v1/polls/{id}/votes.",
+        )
+            .into_response();
+    }
+
     match deliver(&state, &caller, &actor, &activity).await {
         Ok(()) => (
             StatusCode::CREATED,
@@ -500,6 +514,7 @@ pub async fn deliver(
     let social = processor::Social {
         replies: state.mastodon_tier_1,
         tags: state.mastodon_tier_1,
+        votes: state.mastodon_tier_2,
     };
     match processor::process_instance_with(state.stores.instance(), activity, social) {
         Ok(()) => {}
@@ -701,6 +716,7 @@ pub async fn deliver_update(
     let social = processor::Social {
         replies: state.mastodon_tier_1,
         tags: state.mastodon_tier_1,
+        votes: state.mastodon_tier_2,
     };
     if let Err(e) = processor::process_instance_with(state.stores.instance(), update, social) {
         tracing::error!(error = %e, "re-indexing an edit failed");
@@ -755,6 +771,20 @@ pub async fn deliver_update(
         },
     );
     Ok(())
+}
+
+/// Hand a vote to its poll's author, and only to them (Mastodon Tier 2,
+/// spec T4, R5): the voter's copy is already written, outside their outbox,
+/// and the instance never sees it.
+pub(crate) async fn deliver_vote(state: &AppState, author: &User, vote: &Value) {
+    let inbox = webid::inbox(&author.username, &state.base_domain);
+    let Ok(url) = url::Url::parse(&inbox) else {
+        return;
+    };
+    if !brolly_activitypub::should_deliver(&url, &state.base_domain) {
+        return;
+    }
+    deliver_locally(state, &inbox, vote, &now()).await;
 }
 
 /// The `StoreError` that makes `Pod::write` roll back, keeping the failure's

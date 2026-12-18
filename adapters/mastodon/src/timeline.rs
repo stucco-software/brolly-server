@@ -113,6 +113,10 @@ pub fn home_kinds(
                 });
             }
             let note = embedded_object(&activity)?;
+            // Tier 2 (spec T4): a poll vote is never a post.
+            if updates && crate::translate::is_vote(&note) {
+                return None;
+            }
             if updates
                 && let Some(id) = note["id"].as_str()
                 && !seen.insert(id.to_string())

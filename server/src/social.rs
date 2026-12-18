@@ -564,6 +564,14 @@ impl<'a> Renderer<'a> {
             context.bookmarked = crate::tier_2::bookmarked(self.state, &viewer, &iri);
             context.muted = self.in_muted_thread(&iri, note).await;
         }
+        // Polls (spec T4): counted from the author's pod at read.
+        if brolly_mastodon::poll::is_question(note)
+            && let Some(owner) = self.owner_of(&iri).await
+        {
+            let viewer = self.viewer.clone();
+            context.poll =
+                crate::mastodon_polls::poll_for(self.state, viewer.as_ref(), &owner, note);
+        }
     }
 
     /// Does the viewer mute `actor` (spec T11)?

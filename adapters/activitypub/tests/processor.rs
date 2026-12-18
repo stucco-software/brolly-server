@@ -911,6 +911,7 @@ fn a_followers_only_reply_gets_a_reply_pointer_and_no_public_row() {
     let social = processor::Social {
         replies: true,
         tags: true,
+        votes: false,
     };
     processor::process_instance_with(
         index_store,
