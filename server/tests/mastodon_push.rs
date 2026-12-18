@@ -88,12 +88,16 @@ struct Sent {
     url: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    at: std::time::Instant,
 }
 
 #[derive(Default)]
 struct Recorder {
     sent: Mutex<Vec<Sent>>,
-    answers: Mutex<Vec<u16>>,
+    /// Answers to give, in order, then 201: a status and `Retry-After`.
+    answers: Mutex<Vec<(u16, Option<u64>)>>,
+    /// How long each send takes.
+    slow: Option<Duration>,
 }
 
 impl Client for Recorder {
@@ -104,27 +108,35 @@ impl Client for Recorder {
         body: Vec<u8>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send + 'a>> {
         Box::pin(async move {
+            if let Some(slow) = self.slow {
+                tokio::time::sleep(slow).await;
+            }
             self.sent.lock().unwrap().push(Sent {
                 url: url.to_string(),
                 headers,
                 body,
+                at: std::time::Instant::now(),
             });
-            let status = {
+            let answer = {
                 let mut answers = self.answers.lock().unwrap();
                 if answers.is_empty() {
-                    201
+                    (201, None)
                 } else {
                     answers.remove(0)
                 }
             };
-            Ok((status, None))
+            Ok(answer)
         })
     }
 }
 
 /// The harness with the recorder installed and the worker running.
 fn with_worker(h: &Harness) -> (Harness, Arc<Recorder>) {
-    let recorder = Arc::new(Recorder::default());
+    with_recorder(h, Recorder::default())
+}
+
+fn with_recorder(h: &Harness, recorder: Recorder) -> (Harness, Arc<Recorder>) {
+    let recorder = Arc::new(recorder);
     let state = AppState {
         push_client: Some(recorder.clone()),
         ..h.state.clone()
@@ -135,7 +147,7 @@ fn with_worker(h: &Harness) -> (Harness, Arc<Recorder>) {
 }
 
 async fn sent_after(recorder: &Recorder, n: usize) -> Vec<Sent> {
-    for _ in 0..60 {
+    for _ in 0..200 {
         let sent = recorder.sent.lock().unwrap().clone();
         if sent.len() >= n {
             return sent;
@@ -562,7 +574,7 @@ async fn a_hide_filtered_mention_pushes_nothing() {
 async fn a_410_deletes_the_subscription() {
     let h = on().await;
     let (h, recorder) = with_worker(&h);
-    recorder.answers.lock().unwrap().push(410);
+    recorder.answers.lock().unwrap().push((410, None));
     let alice = member(&h, "alice").await;
     let bob = member(&h, "bob").await;
     subscribe_with(&h, &alice.token, &form_for(&device(), ENDPOINT, ALL, "all")).await;
@@ -581,7 +593,7 @@ async fn a_410_deletes_the_subscription() {
 async fn fifty_failures_delete_it() {
     let h = on().await;
     let (h, recorder) = with_worker(&h);
-    recorder.answers.lock().unwrap().push(500);
+    recorder.answers.lock().unwrap().push((500, None));
     let alice = member(&h, "alice").await;
     let bob = member(&h, "bob").await;
     subscribe_with(&h, &alice.token, &form_for(&device(), ENDPOINT, ALL, "all")).await;
@@ -638,4 +650,109 @@ async fn a_members_pushes_arrive_in_order() {
     for (n, body) in bodies.iter().enumerate() {
         assert!(body.contains(&format!("number {n}")), "{bodies:?}");
     }
+}
+
+#[tokio::test]
+async fn an_unreadable_mention_pushes_nothing() {
+    let h = on().await;
+    let (h, recorder) = with_worker(&h);
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    let carol = member(&h, "carol").await;
+    follow(&h, &carol, &bob).await;
+    subscribe_with(&h, &alice.token, &form_for(&device(), ENDPOINT, ALL, "all")).await;
+    // A followers-only post alice may not read, named to her on the bus as
+    // if it had been delivered: nothing in her inbox, nothing pushed.
+    let st = post_status(&h, &bob, "status=for+followers&visibility=private").await;
+    let note = iri_of(&st);
+    h.state
+        .events
+        .send(brolly_server::social::Event::Delivered {
+            recipient: alice.id,
+            activity: note,
+            kind: brolly_server::social::Kind::Create,
+            received: "2026-12-18T00:00:00Z".into(),
+        })
+        .unwrap();
+    nothing_sent(&recorder).await;
+}
+
+#[tokio::test]
+async fn a_legacy_ip_literal_endpoint_is_refused_at_send_time() {
+    let h = on().await;
+    let (h, recorder) = with_worker(&h);
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    subscribe_with(&h, &alice.token, &form_for(&device(), ENDPOINT, ALL, "all")).await;
+    // A row stored before the rule.
+    sqlx::query("UPDATE push_subscriptions SET endpoint = 'https://10.0.0.7/x' WHERE user_id = $1")
+        .bind(alice.id)
+        .execute(&h.db.pool)
+        .await
+        .unwrap();
+    post_status(&h, &bob, "status=%40alice+hi").await;
+    nothing_sent(&recorder).await;
+    assert_eq!(subscription_count(&h, &alice).await, 0);
+}
+
+#[tokio::test]
+async fn a_burst_of_events_loses_no_push() {
+    let h = on().await;
+    let (h, recorder) = with_recorder(
+        &h,
+        Recorder {
+            slow: Some(Duration::from_millis(150)),
+            ..Recorder::default()
+        },
+    );
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    subscribe_with(&h, &alice.token, &form_for(&device(), ENDPOINT, ALL, "all")).await;
+    post_status(&h, &bob, "status=%40alice+one").await;
+    post_status(&h, &bob, "status=%40alice+two").await;
+    // More events than the bus holds, while the endpoint is slow.
+    let capacity = brolly_server::social::EVENTS_CAPACITY;
+    for n in 0..capacity + 500 {
+        let _ = h.state.events.send(brolly_server::social::Event::Public {
+            note: format!("https://{BASE}/x/{n}"),
+            author: String::new(),
+            tags: vec![],
+            has_media: false,
+        });
+        if n % 256 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    post_status(&h, &bob, "status=%40alice+three").await;
+    let sent = sent_after(&recorder, 3).await;
+    assert_eq!(sent.len(), 3);
+}
+
+#[tokio::test]
+async fn retry_after_is_honoured() {
+    brolly_server::push::RETRY_FLOOR_MILLIS.store(100, std::sync::atomic::Ordering::Relaxed);
+    let h = on().await;
+    let (h, recorder) = with_worker(&h);
+    recorder.answers.lock().unwrap().push((503, Some(2)));
+    let alice = member(&h, "alice").await;
+    let bob = member(&h, "bob").await;
+    subscribe_with(&h, &alice.token, &form_for(&device(), ENDPOINT, ALL, "all")).await;
+    post_status(&h, &bob, "status=%40alice+hi").await;
+    let first = sent_after(&recorder, 1).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        recorder.sent.lock().unwrap().len(),
+        1,
+        "not before Retry-After"
+    );
+    let both = sent_after(&recorder, 2).await;
+    assert_eq!(both.len(), 2);
+    assert!(both[1].at.duration_since(first[0].at) >= Duration::from_secs(2));
+    let failures: i32 =
+        sqlx::query_scalar("SELECT failures FROM push_subscriptions WHERE user_id = $1")
+            .bind(alice.id)
+            .fetch_one(&h.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(failures, 0, "the retry's success resets the count");
 }

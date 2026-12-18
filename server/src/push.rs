@@ -60,6 +60,11 @@ const QUEUE: usize = 256;
 /// The wait before the one retry of a push that failed.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 
+/// The least wait before a retry, in milliseconds: [`RETRY_AFTER`], lowered
+/// only by tests.
+pub static RETRY_FLOOR_MILLIS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(RETRY_AFTER.as_millis() as u64);
+
 /// The push transport's test seam (spec T14): tests install a recording
 /// client through `AppState::push_client`. Compiled only with `test-hooks`.
 #[cfg(feature = "test-hooks")]
@@ -1030,11 +1035,13 @@ async fn failure(
         let _ = delete_subscription(state, &subscription.token_hash).await;
         return None;
     }
+    let floor =
+        Duration::from_millis(RETRY_FLOOR_MILLIS.load(std::sync::atomic::Ordering::Relaxed));
     Some(
         retry_after
             .map(Duration::from_secs)
-            .unwrap_or(RETRY_AFTER)
-            .max(RETRY_AFTER),
+            .unwrap_or(floor)
+            .max(floor),
     )
 }
 
