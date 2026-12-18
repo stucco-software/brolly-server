@@ -27,6 +27,7 @@ pub mod preferences;
 pub mod profile;
 pub mod profile_pending;
 pub mod record;
+pub mod record_body;
 pub mod relocate;
 pub mod repo;
 pub mod resync;
