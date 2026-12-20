@@ -18,7 +18,6 @@ use brolly_identity::db::{self, DbError, User};
 use brolly_identity::{routing, webid};
 use brolly_solid::oidc::store as oidc_store;
 use brolly_solid::profile::{self, Profile};
-use brolly_store::resources::PodRead;
 use serde::Deserialize;
 
 use crate::ratelimit::{Gate, too_many};
@@ -724,10 +723,8 @@ pub async fn revoke_app(
 
 /// `GET /account/export`
 ///
-/// The whole pod as N-Quads. Complete, because D7's promise is that export is
-/// complete — and N-Quads because it is the syntax that carries named graphs,
-/// and the graphs are what make the dump re-importable rather than a pile of
-/// triples with their resource identity lost.
+/// The whole pod — graph and bytes — as one zip; [`crate::export`] says
+/// what is in it and why.
 pub async fn export(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let session = match require_session(&state, &headers, "/account/export").await {
         Ok(s) => s,
@@ -737,34 +734,17 @@ pub async fn export(State(state): State<AppState>, headers: HeaderMap) -> Respon
     let Ok(pod) = state.stores.pod(session.user.id) else {
         return server_error();
     };
-    // Every graph in the pod, through a read of the committed store.
-    let quads: Vec<_> = pod
-        .read_store()
-        .quads_for_pattern(None, None, None, None)
-        .filter_map(Result::ok)
-        .collect();
-
-    let body = match brolly_domain::syntax::serialize(
-        &quads,
-        brolly_domain::syntax::WriteFormat::NQuads,
-    ) {
-        Ok(body) => body,
-        Err(e) => {
-            tracing::error!(error = %e, "export serialization failed");
-            return server_error();
-        }
-    };
 
     (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, "application/n-quads".to_string()),
+            (header::CONTENT_TYPE, "application/zip".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{}-pod.nq\"", session.user.username),
+                format!("attachment; filename=\"{}-pod.zip\"", session.user.username),
             ),
         ],
-        body,
+        crate::export::archive(pod),
     )
         .into_response()
 }

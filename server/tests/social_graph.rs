@@ -1637,8 +1637,10 @@ async fn the_export_carries_the_social_graph() {
     let h = harness().await;
     follow(&h, "bob", "alice").await;
     let cookie = h.login("alice").await;
-    let (status, body, _) = h
-        .send(
+    let response = h
+        .router
+        .clone()
+        .oneshot(
             Request::builder()
                 .method("GET")
                 .uri("/account/export")
@@ -1647,9 +1649,14 @@ async fn the_export_carries_the_social_graph() {
                 .body(Body::empty())
                 .unwrap(),
         )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let body = body.as_str().unwrap();
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    // The graph is the archive's `pod.nq`.
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a zip");
+    let mut body = String::new();
+    std::io::Read::read_to_string(&mut archive.by_name("pod.nq").unwrap(), &mut body).unwrap();
     assert!(
         body.contains(&format!("<{}#social>", actor("alice"))),
         "the #social graph is missing: {body}"

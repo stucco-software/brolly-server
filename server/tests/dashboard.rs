@@ -855,10 +855,53 @@ async fn one_member_cannot_revoke_anothers_app() {
 
 // --- export -----------------------------------------------------------------
 
+impl Harness {
+    /// `GET /account/export`'s archive, unpacked: every entry's name and bytes.
+    async fn export(&self, cookie: &str) -> (Reply, std::collections::BTreeMap<String, Vec<u8>>) {
+        let response = self
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/account/export")
+                    .header(header::HOST, BASE)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let reply = Reply {
+            status: response.status(),
+            body: String::new(),
+            location: None,
+            content_type: response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            headers: response.headers().clone(),
+        };
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a zip");
+        let mut entries = std::collections::BTreeMap::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let mut content = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut content).unwrap();
+            entries.insert(entry.name().unwrap().to_string(), content);
+        }
+        (reply, entries)
+    }
+}
+
 #[tokio::test]
 async fn export_hands_back_the_whole_pod() {
-    // D7: "export is complete". N-Quads because it is the only syntax that
-    // carries the named graphs, and the graphs are what make it re-importable.
+    // D7: "export is complete". The graph as N-Quads, because it is the only
+    // syntax that carries the named graphs, and the graphs are what make it
+    // re-importable. And the bytes: the graph names a binary's digest, not
+    // its content, so an export of the graph alone left every upload behind.
     let h = harness().await;
     let cookie = h.login().await;
     h.post(
@@ -867,18 +910,50 @@ async fn export_hands_back_the_whole_pod() {
         Some(&cookie),
     )
     .await;
+    let pod = h.stores.pod(h.user).unwrap();
+    let picture = b"\x89PNG not really a picture".as_slice();
+    let meta = brolly_store::BlobMeta {
+        digest: pod.blobs().put(picture).unwrap(),
+        media_type: "image/png".into(),
+        byte_size: picture.len() as u64,
+    };
+    let resource = format!("{ROOT}photos/at%20the%20beach.png");
+    pod.write(|w| w.put(&resource, brolly_store::Content::Binary(meta)))
+        .unwrap();
+    // Bytes on disk that no resource names (an ATProto blob, say) are the
+    // member's too.
+    let orphan = pod.blobs().put(b"held, but named by no resource").unwrap();
 
-    let reply = h.get("/account/export", Some(&cookie)).await;
+    let (reply, entries) = h.export(&cookie).await;
     assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.content_type.as_deref(), Some("application/zip"));
     assert_eq!(
-        reply.content_type.as_deref(),
-        Some("application/n-quads"),
-        "a lossy export is not an export"
+        reply
+            .headers
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"alice-pod.zip\"")
     );
-    assert!(reply.body.contains("Alice Example"));
+
+    let graph = String::from_utf8(entries["pod.nq"].clone()).unwrap();
+    assert!(graph.contains("Alice Example"));
     assert!(
-        reply.body.contains(ROOT),
+        graph.contains(ROOT),
         "the storage root and its containment must be in the export"
+    );
+    assert_eq!(
+        entries
+            .get("files/~/photos/at the beach.png")
+            .map(Vec::as_slice),
+        Some(picture),
+        "a binary's bytes sit at its path: {:?}",
+        entries.keys()
+    );
+    assert_eq!(
+        entries.get(&format!("blobs/{orphan}")).map(Vec::as_slice),
+        Some(b"held, but named by no resource".as_slice()),
+        "{:?}",
+        entries.keys()
     );
 }
 

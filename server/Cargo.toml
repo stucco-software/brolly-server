@@ -97,6 +97,10 @@ rand = "0.10.2"
 hickory-resolver = "0.26.4"
 # hickory-proto's atomics take a critical section; `std` provides it.
 critical-section = { version = "1", features = ["std"] }
+# The member's export (server/src/export.rs): a streamed zip of the graph
+# and every blob. No default features: entries are stored, not deflated —
+# blobs are mostly compressed media — so no compression backends link.
+zip = { version = "9.10.0", default-features = false }
 
 [dev-dependencies]
 brolly-solid.workspace = true
