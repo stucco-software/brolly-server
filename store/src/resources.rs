@@ -320,6 +320,33 @@ pub enum Content<'a> {
 
 // --- the pod -------------------------------------------------------------------
 
+/// Flush a pod's store once its writes since the last flush have inserted
+/// this many quads.
+///
+/// RocksDB journals every write to a write-ahead log and can only let a log
+/// go once the memtables it covers are flushed to tables. Oxigraph sizes the
+/// memtables for one big database (a 512 MB budget), so a pod — small, one
+/// per member — never fills one, never flushes, and its log grows with every
+/// write it has ever taken, quota and all: on 2026-12-20 a pod measured
+/// 594 MB for 16 MB of data. A flush is the only lever Oxigraph exposes.
+///
+/// Flushing doesn't delete the log file: Oxigraph has RocksDB recycle up to
+/// ten, so a spent log stays on disk at its high-water size and is
+/// overwritten from the start when reused. What bounds the disk is therefore
+/// how much is written between flushes, and the file sizes can't say when
+/// that is — a recycled log is full-length from its first byte. Hence a
+/// count of our own. Inserts only, because every quad removed was once
+/// inserted: across a pod's life, removals cost no more log than inserts
+/// did. Measured at about 1 KB of log per quad written, so this holds a log
+/// near 4 MB of inserts plus their removals; each flush writes a small table
+/// per column family, so it can't be every write either.
+///
+/// Not on close, too: a closed pod's log is deleted by its next open anyway,
+/// and replaying a log held to this bound is cheap — while a slower `Drop`
+/// widens the window in which the cache has let a pod go, RocksDB still holds
+/// its lock, and a reopen is refused.
+const FLUSH_AFTER_INSERTS: usize = 4096;
+
 /// One member's pod: its store, its blobs, and the lock every write takes.
 ///
 /// No `Deref` to `Store` (R7). Cached by `StoreManager` as `Arc<Pod>`, with a
@@ -328,7 +355,9 @@ pub enum Content<'a> {
 pub struct Pod {
     store: Store,
     blobs: BlobStore,
-    write_lock: Mutex<()>,
+    /// The lock every write takes, guarding the count of quads inserted
+    /// since the store was last flushed (see [`FLUSH_AFTER_INSERTS`]).
+    write_lock: Mutex<usize>,
     /// The reserved-space guard (stage 4c, H0); `None` leaves every resource
     /// `Open`.
     reserved: Option<Arc<dyn ReservedSpace>>,
@@ -365,7 +394,7 @@ impl Pod {
         Ok(Self {
             store: Store::open(&rdf)?,
             blobs,
-            write_lock: Mutex::new(()),
+            write_lock: Mutex::new(0),
             reserved,
         })
     }
@@ -413,7 +442,7 @@ impl Pod {
     ) -> Result<T, StoreError> {
         // A poisoned lock means a closure panicked, and a panicking closure
         // never committed: there is nothing half-written to distrust.
-        let _held = self
+        let mut unflushed = self
             .write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -422,16 +451,33 @@ impl Pod {
             blobs: &self.blobs,
             released: Vec::new(),
             reserved: self.reserved.as_deref(),
+            inserted: 0,
         };
         let value = f(&mut writer)?;
         let PodWrite {
             transaction,
             released,
+            inserted,
             ..
         } = writer;
         transaction.commit()?;
+        *unflushed = unflushed.saturating_add(inserted);
+        if *unflushed >= FLUSH_AFTER_INSERTS {
+            self.flush();
+            *unflushed = 0;
+        }
         self.sweep(released);
         Ok(value)
+    }
+
+    /// Move the memtables into tables, so the write-ahead log behind them is
+    /// done with (see [`FLUSH_AFTER_INSERTS`]). The write has committed and
+    /// is durable in the log either way, so a failed flush is logged, not
+    /// returned: it costs disk until the next one, not data.
+    fn flush(&self) {
+        if let Err(error) = self.store.flush() {
+            tracing::warn!(%error, "the pod store did not flush; its write-ahead log keeps growing");
+        }
     }
 
     /// Delete each released blob that no resource references any more.
@@ -516,6 +562,8 @@ pub struct PodWrite<'a> {
     blobs: &'a BlobStore,
     released: Vec<String>,
     reserved: Option<&'a dyn ReservedSpace>,
+    /// Quads this write inserted, for [`FLUSH_AFTER_INSERTS`].
+    inserted: usize,
 }
 
 impl<'a> PodWrite<'a> {
@@ -544,7 +592,7 @@ impl<'a> PodWrite<'a> {
     /// Insert quads into outside-root graphs.
     pub fn insert(&mut self, quads: &[Quad]) -> Result<(), StoreError> {
         self.refuse_under_root(quads.iter().map(|quad| &quad.graph_name))?;
-        insert_quads_in(&mut self.transaction, quads);
+        self.inserted += insert_quads_in(&mut self.transaction, quads);
         Ok(())
     }
 
@@ -560,7 +608,7 @@ impl<'a> PodWrite<'a> {
     pub fn replace_graph(&mut self, graph: &str, quads: &[Quad]) -> Result<(), StoreError> {
         check_graph(graph, quads)?;
         self.clear_graph(graph)?;
-        insert_quads_in(&mut self.transaction, quads);
+        self.inserted += insert_quads_in(&mut self.transaction, quads);
         Ok(())
     }
 
@@ -584,7 +632,7 @@ impl<'a> PodWrite<'a> {
                 "a metadata quad names another graph".into(),
             ));
         }
-        insert_quads_in(&mut self.transaction, quads);
+        self.inserted += insert_quads_in(&mut self.transaction, quads);
         Ok(())
     }
 
@@ -808,7 +856,7 @@ impl PodWrite<'_> {
         let previous = self.meta(resource)?;
         self.transaction
             .clear_graph(GraphNameRef::NamedNode(iri(resource).as_ref()))?;
-        insert_quads_in(&mut self.transaction, quads);
+        self.inserted += insert_quads_in(&mut self.transaction, quads);
         let meta = self.record(resource, kind, previous.as_ref(), blob)?;
         if let Some(old) = previous.and_then(|p| p.blob)
             && meta
@@ -862,7 +910,7 @@ impl PodWrite<'_> {
             None => (kind_for_iri(resource), None),
         };
         check_kind(resource, root, kind)?;
-        insert_quads_in(&mut self.transaction, quads);
+        self.inserted += insert_quads_in(&mut self.transaction, quads);
         let meta = self.record(resource, kind, previous.as_ref(), blob)?;
         if kind != Kind::Auxiliary {
             self.contain(resource, root)?;
@@ -904,7 +952,7 @@ impl PodWrite<'_> {
         let previous_meta = self.meta(&meta)?;
         self.transaction
             .clear_graph(GraphNameRef::NamedNode(iri(&meta).as_ref()))?;
-        insert_quads_in(&mut self.transaction, quads);
+        self.inserted += insert_quads_in(&mut self.transaction, quads);
         self.record(&meta, Kind::Auxiliary, previous_meta.as_ref(), None)
     }
 
@@ -1028,7 +1076,7 @@ impl PodWrite<'_> {
         }
         let previous = self.meta(root)?;
         self.record(root, Kind::Container, previous.as_ref(), None)?;
-        insert_quads_in(
+        self.inserted += insert_quads_in(
             &mut self.transaction,
             &[meta_quad(
                 root,
@@ -1120,7 +1168,7 @@ impl PodWrite<'_> {
         if let Some(blob) = &blob {
             quads.extend(blob_quads(resource, blob));
         }
-        insert_quads_in(&mut self.transaction, &quads);
+        self.inserted += insert_quads_in(&mut self.transaction, &quads);
         Ok(ResourceMeta {
             kind,
             modified,
@@ -1139,7 +1187,7 @@ impl PodWrite<'_> {
             self.record(&parent, Kind::Container, None, None)?;
             self.contain(&parent, root)?;
         }
-        insert_quads_in(&mut self.transaction, &[containment(&parent, resource)]);
+        self.inserted += insert_quads_in(&mut self.transaction, &[containment(&parent, resource)]);
         self.touch(&parent)
     }
 
