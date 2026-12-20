@@ -22,9 +22,11 @@
 //!
 //! See `docs/specs/2026-09-22-solid-resource-metadata.md`.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use brolly_domain::iri::canonicalize_quad;
 use brolly_domain::vocab;
 use oxigraph::model::{
     GraphName, GraphNameRef, Literal, NamedNode, NamedNodeRef, NamedOrBlankNode,
@@ -854,9 +856,7 @@ impl PodWrite<'_> {
         }
 
         let previous = self.meta(resource)?;
-        self.transaction
-            .clear_graph(GraphNameRef::NamedNode(iri(resource).as_ref()))?;
-        self.inserted += insert_quads_in(&mut self.transaction, quads);
+        self.replace_content(resource, quads)?;
         let meta = self.record(resource, kind, previous.as_ref(), blob)?;
         if let Some(old) = previous.and_then(|p| p.blob)
             && meta
@@ -870,6 +870,41 @@ impl PodWrite<'_> {
             self.contain(resource, root)?;
         }
         Ok(meta)
+    }
+
+    /// Make `resource`'s content graph hold exactly `quads`, by removing what
+    /// it holds that `quads` lacks and inserting what it lacks — not by
+    /// clearing it and writing it all again.
+    ///
+    /// The difference is the whole cost of a small change to a big document.
+    /// Every quad written lands in the write-ahead log once per index, and a
+    /// Solid `PATCH` arrives here as the patched document entire (it is solved
+    /// against a copy): an app appending one row an event to a monthly
+    /// document rewrote the month on every event, and the log grew with the
+    /// square of the month (see [`FLUSH_AFTER_INSERTS`]).
+    ///
+    /// Compared as stored, canonical IRIs and all. A blank node matches only
+    /// itself: a `PATCH` keeps the stored ones (its copy is seeded with them),
+    /// and a `PUT` body's are fresh, so those quads are replaced, as before.
+    fn replace_content(&mut self, resource: &str, quads: &[Quad]) -> Result<(), StoreError> {
+        let wanted: HashSet<Quad> = quads.iter().map(canonicalize_quad).collect();
+        let graph = iri(resource);
+        let mut held = HashSet::new();
+        let mut stale = Vec::new();
+        for quad in self.quads_for_pattern(None, None, None, Some(graph.as_ref().into())) {
+            let quad = quad?;
+            if !wanted.contains(&quad) {
+                stale.push(quad.clone());
+            }
+            held.insert(quad);
+        }
+        let fresh: Vec<Quad> = wanted
+            .into_iter()
+            .filter(|quad| !held.contains(quad))
+            .collect();
+        remove_quads_in(&mut self.transaction, &stale);
+        self.inserted += insert_quads_in(&mut self.transaction, &fresh);
+        Ok(())
     }
 
     /// Add quads to `resource`'s content graph, creating it if it doesn't

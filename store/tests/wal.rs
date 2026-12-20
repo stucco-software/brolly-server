@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use brolly_store::StoreManager;
+use brolly_store::{Content, PodRead, StoreManager};
 use oxigraph::model::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
 use uuid::Uuid;
 
@@ -60,5 +60,41 @@ fn rewriting_one_document_does_not_grow_the_pod_without_bound() {
     assert!(
         used < 24 * 1024 * 1024,
         "a pod holding one 300-row document measures {used} bytes ({log} of them log)"
+    );
+}
+
+/// A `PUT` of a document that differs from the stored one by a row writes
+/// that row, not the document: what a Solid `PATCH` does underneath, since a
+/// patch is solved against a copy and stored back whole. Appending a row an
+/// event to a 1000-row document 100 times costs ~1100 rows of log this way,
+/// and a full rewrite each time — 100,000 rows in, as many out — before.
+#[test]
+fn a_put_writes_what_changed_not_the_whole_document() {
+    const ROOT: &str = "https://alice.brolly.test/";
+    let dir = tempfile::tempdir().unwrap();
+    let stores = StoreManager::open(dir.path(), 8, 60).unwrap();
+    let alice = Uuid::new_v4();
+    let pod = stores.pod(alice).unwrap();
+    pod.write(|w| w.create_root(ROOT)).unwrap();
+
+    let mut doc = rows(0, 1000);
+    for event in 0..100 {
+        doc.push(rows(event + 1, 1).remove(0));
+        pod.write(|w| w.put(DOC, Content::Rdf(&doc))).unwrap();
+    }
+
+    let held = pod
+        .read_store()
+        .quads_for_pattern(None, None, None, None)
+        .filter_map(Result::ok)
+        .filter(|q| q.graph_name == GraphName::NamedNode(NamedNode::new_unchecked(DOC)))
+        .count();
+    // `rows(n, 1)` is row 0 of round n: a distinct value each event.
+    assert_eq!(held, 1100);
+    let used = stores.pod_bytes(alice).unwrap();
+    let log = wal_bytes(&dir.path().join("users").join(alice.to_string()));
+    assert!(
+        log < 4 * 1024 * 1024,
+        "100 one-row appends left {log} bytes of log (pod: {used})"
     );
 }
