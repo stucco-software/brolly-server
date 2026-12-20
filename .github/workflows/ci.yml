@@ -34,7 +34,7 @@ jobs:
       - name: Test
         run: cargo test --workspace
         env:
-          BROLLY_TEST_ONE_WRITE_PATH: "0"
+          BROLLY_TEST_ONE_WRITE_PATH: "1"
           BROLLY_TEST_PROFILE_SYNC: "1"
           BROLLY_TEST_MEDIA_SYNC: "1"
           BROLLY_TEST_MASTODON_TIER_1: "1"

@@ -59,7 +59,7 @@ use crate::xrpc::{self, WRITE_ATTEMPTS};
 /// when it is on. Plan (b) flips it once, after Solid writes go through it
 /// too and the full suite passes with it on (`BROLLY_TEST_ONE_WRITE_PATH=1`).
 /// Only `main.rs` reads it, into `AppState::one_write_path`.
-pub const ONE_WRITE_PATH: bool = false;
+pub const ONE_WRITE_PATH: bool = true;
 
 /// A write as it landed: the applied batch and the commit it replaced.
 #[derive(Debug, Clone)]
